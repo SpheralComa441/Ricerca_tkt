@@ -1,6 +1,6 @@
 # Ricerca TKT — Estensione Chrome / Edge (v5.2)
 
-Applicazione dedicata in una scheda del browser per cercare e leggere **ticket**, **Knowledge Base** e **FAQ** di **HDA TOUCH** (`https://zucchetti.support/HDAPortal/`) — più Vecchio Cruscotto e Ricerca avanzata dell'Area Riservata — con interfaccia Helpdesk in **tema scuro (blu notte)** o **tema chiaro (bianco e blu)** intercambiabile con un clic, barra rapida delle **Date** sopra i risultati e **aggiornamenti automatici**.
+Applicazione dedicata in una scheda del browser per cercare e leggere **ticket**, **Knowledge Base** e **FAQ** di **HDA TOUCH** (`https://zucchetti.support/HDAPortal/`) — più Vecchio Cruscotto e Ricerca avanzata dell'Area Riservata — con interfaccia Helpdesk in **tema scuro (nero e blu ad alto contrasto)** o **tema chiaro (bianco e blu)** intercambiabile con un clic, barra rapida delle **Date** sopra i risultati e **aggiornamenti automatici**.
 
 Parla in **sola lettura** con gli stessi servizi dati che usa l'interfaccia di Touch (`WSCView/ListData`, `WSCView/List`, `WSCView/HTMLPreview`, `WSC/Projection`, `WSCView/GetStaticList`, `WSCView/GetStaticSimpleList`, `WSCView/TreeData`), usando la sessione già aperta nel browser. Non chiama mai `Detail`, `DoLockObject`, `Save`, `Delete` o `Close`: leggere un ticket, un articolo KB o una FAQ qui **non blocca mai il record** in Touch per gli altri operatori.
 

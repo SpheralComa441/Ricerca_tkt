@@ -1,110 +1,109 @@
-/* Ricerca TKT v5.1 — Dark Navy & Royal Blue + Light Clean & Royal Blue Helpdesk UI
-   Ispirata fedelmente alla struttura e gerarchia visiva dello stamp Helpdesk:
-   barra laterale sinistra con pillola attiva blu, colonna filtri apribile (Opzione B),
-   intestazione pulita con schede sottolineate + badge conteggio + barra ricerca + tasto Filtri,
-   card arrotondate con pillole semantiche, pannello Attività recente e Lettore. */
+/* Ricerca TKT v5.2.4 — Tema Scuro Nero & Blu ad alto contrasto + Tema Chiaro Bianco & Blu
+   Ottimizzato per massima leggibilità anche su monitor datati / a basso contrasto:
+   superfici nero profondo e antracite nettamente separate da bordi nitidi, accenti blu elettrico
+   e gerarchia testuale ad alto contrasto su riquadri, filtri, card, messaggi e allegati. */
 
 :root {
   color-scheme: dark;
-  /* Superfici scure (deep navy / slate — zero viola) */
-  --bg: #090e1a;
-  --rail: #0d1424;
-  --sidebar: #0f172a;
-  --surface: #131d33;
-  --card: #162138;
-  --card-hover: #1b2844;
-  --card-sel: #192b4d;
-  --elevated: #1c2942;
-  --input-bg: #0b1222;
-  --search-focus-bg: #15213a;
-  --suggest-bg: #131e36;
-  --reader-bg: #0d1526;
-  --reader-head-bg: rgba(13, 21, 38, .94);
-  --empty-bg: rgba(19, 29, 51, .45);
-  --quoted-bg: rgba(9, 14, 26, .45);
-  --log-bg: #060a14;
-  --log-fg: #cbd5e1;
+  /* Superfici nero profondo e antracite (nessun blu melmoso, stacco netto tra sfondo e riquadri) */
+  --bg: #050608;
+  --rail: #0a0c10;
+  --sidebar: #0c0e13;
+  --surface: #141821;
+  --card: #131720;
+  --card-hover: #192130;
+  --card-sel: #0d2144;
+  --elevated: #1d2433;
+  --input-bg: #050608;
+  --search-focus-bg: #080d18;
+  --suggest-bg: #131822;
+  --reader-bg: #080a0e;
+  --reader-head-bg: rgba(8, 10, 14, .97);
+  --empty-bg: #10131b;
+  --quoted-bg: #0c0f16;
+  --log-bg: #040507;
+  --log-fg: #e2e8f0;
 
-  /* Bordi sottili e gerarchia testuale */
-  --line: rgba(148, 163, 184, .12);
-  --line-strong: rgba(148, 163, 184, .22);
-  --hover-tint: rgba(148, 163, 184, .08);
-  --hover-tint-strong: rgba(148, 163, 184, .15);
+  /* Bordi nitidi e gerarchia testuale ad alto contrasto (leggibile su monitor vecchi) */
+  --line: #303b50;
+  --line-strong: #4a5976;
+  --hover-tint: rgba(255, 255, 255, .08);
+  --hover-tint-strong: rgba(255, 255, 255, .16);
   --text-strong: #ffffff;
-  --text: #f1f5f9;
-  --text-2: #cbd5e1;
-  --muted: #94a3b8;
-  --faint: #64748b;
+  --text: #f4f7fb;
+  --text-2: #e5ecf6;
+  --muted: #bac6d8;
+  --faint: #95a5bc;
 
-  /* Accento primario: Blu vivido (zero viola) */
+  /* Accento primario: Blu elettrico / royal ad alto contrasto su nero */
   --accent: #3b82f6;
   --accent-solid: #2563eb;
-  --accent-hover: #1d4ed8;
-  --accent-soft: rgba(59, 130, 246, .16);
-  --accent-border: rgba(59, 130, 246, .38);
-  --accent-text: #93c5fd;
+  --accent-hover: #3b82f6;
+  --accent-soft: rgba(37, 99, 235, .24);
+  --accent-border: rgba(59, 130, 246, .68);
+  --accent-text: #bfdbfe;
   --accent-link: #60a5fa;
-  --notice-fg: #bfdbfe;
-  --err-banner-fg: #fecdd3;
-  --conn-err-fg: #fca5a5;
-  --mark-bg: rgba(250, 204, 21, .28);
-  --mark-fg: #fef08a;
+  --notice-fg: #dbeafe;
+  --err-banner-fg: #ffe4e6;
+  --conn-err-fg: #fecaca;
+  --mark-bg: #facc15;
+  --mark-fg: #050608;
 
-  /* Badge semantici pastello-su-scuro (leggibilissimi) */
+  /* Badge semantici ad alto contrasto su nero */
   --open: #7dd3fc;
-  --open-bg: rgba(56, 189, 248, .15);
-  --waiting: #fcd34d;
-  --waiting-bg: rgba(245, 158, 11, .16);
-  --closed: #cbd5e1;
-  --closed-bg: rgba(148, 163, 184, .14);
+  --open-bg: rgba(14, 165, 233, .24);
+  --waiting: #fde047;
+  --waiting-bg: rgba(234, 179, 8, .24);
+  --closed: #e2e8f0;
+  --closed-bg: rgba(148, 163, 184, .22);
   --pub: #6ee7b7;
-  --pub-bg: rgba(16, 185, 129, .16);
+  --pub-bg: rgba(16, 185, 129, .24);
   --int: #fdba74;
-  --int-bg: rgba(249, 115, 22, .16);
+  --int-bg: rgba(249, 115, 22, .25);
   --err: #fda4af;
-  --err-bg: rgba(244, 63, 94, .18);
+  --err-bg: rgba(244, 63, 94, .26);
 
   /* Estensioni allegati */
-  --att-pdf-fg: #fda4af;
-  --att-img-fg: #7dd3fc;
-  --att-xls-fg: #6ee7b7;
-  --att-doc-fg: #93c5fd;
-  --att-zip-fg: #fcd34d;
+  --att-pdf-fg: #fecdd3;
+  --att-img-fg: #bae6fd;
+  --att-xls-fg: #a7f3d0;
+  --att-doc-fg: #bfdbfe;
+  --att-zip-fg: #fef08a;
 
-  /* Ruoli conversazione nel lettore */
+  /* Ruoli conversazione nel lettore (superfici antracite ben staccate dal fondo nero) */
   --customer: #2dd4bf;
-  --customer-bg: rgba(20, 184, 166, .08);
+  --customer-bg: #0d181a;
   --operator: #60a5fa;
-  --operator-bg: rgba(59, 130, 246, .08);
-  --system: #94a3b8;
-  --system-bg: rgba(148, 163, 184, .07);
+  --operator-bg: #0f1624;
+  --system: #cbd5e1;
+  --system-bg: #13161d;
   --internal: #fbbf24;
-  --internal-bg: rgba(245, 158, 11, .09);
+  --internal-bg: #1c160a;
   --solution: #34d399;
-  --solution-bg: rgba(16, 185, 129, .09);
+  --solution-bg: #0b1b14;
   --question-fg: #38bdf8;
   --danger: #f87171;
 
-  /* Colori identificativi delle 5 fonti (nessun viola) */
-  --src-touch: #3b82f6;
-  --src-touch-bg: rgba(59, 130, 246, .16);
-  --src-ar: #f59e0b;
-  --src-ar-bg: rgba(245, 158, 11, .16);
-  --src-storico: #06b6d4;
-  --src-storico-bg: rgba(6, 182, 212, .16);
-  --src-kb: #10b981;
-  --src-kb-bg: rgba(16, 185, 129, .16);
-  --src-faq: #38bdf8;
-  --src-faq-bg: rgba(56, 189, 248, .16);
+  /* Colori identificativi delle 5 fonti (brillanti su nero) */
+  --src-touch: #60a5fa;
+  --src-touch-bg: rgba(37, 99, 235, .26);
+  --src-ar: #fbbf24;
+  --src-ar-bg: rgba(245, 158, 11, .24);
+  --src-storico: #22d3ee;
+  --src-storico-bg: rgba(6, 182, 212, .24);
+  --src-kb: #34d399;
+  --src-kb-bg: rgba(16, 185, 129, .24);
+  --src-faq: #7dd3fc;
+  --src-faq-bg: rgba(56, 189, 248, .24);
 
-  --scroll-thumb: rgba(148, 163, 184, .18);
-  --scroll-thumb-hover: rgba(148, 163, 184, .32);
-  --backdrop: rgba(2, 6, 23, .72);
+  --scroll-thumb: rgba(148, 163, 184, .34);
+  --scroll-thumb-hover: rgba(148, 163, 184, .54);
+  --backdrop: rgba(0, 0, 0, .80);
   --radius: 12px;
   --radius-sm: 8px;
-  --shadow-card: 0 1px 2px rgba(2, 6, 23, .38), 0 4px 12px rgba(2, 6, 23, .22);
-  --shadow-sel: 0 0 0 1px var(--accent), 0 8px 24px rgba(2, 6, 23, .4);
-  --shadow-pop: 0 16px 40px rgba(2, 6, 23, .65);
+  --shadow-card: 0 2px 6px rgba(0, 0, 0, .55);
+  --shadow-sel: inset 4px 0 0 #60a5fa, 0 0 0 1px #3b82f6, 0 8px 24px rgba(0, 0, 0, .65);
+  --shadow-pop: 0 18px 46px rgba(0, 0, 0, .82);
   --font: "Inter", "Segoe UI", system-ui, -apple-system, "Helvetica Neue", Arial, sans-serif;
 }
 
@@ -1716,6 +1715,223 @@ body.solo .reader { border-left: 0; }
 body.solo .rd-head, body.solo .rd-body {
   padding-left: max(22px, calc((100% - 1040px) / 2));
   padding-right: max(22px, calc((100% - 1040px) / 2));
+}
+
+/* ------------------------------------------------------------------ Alto contrasto Tema Scuro (Nero & Blu)
+   Rende netti i contorni di riquadri, card, filtri, allegati e messaggi anche su monitor datati. */
+:root:not([data-theme="light"]) mark { font-weight: 650; padding: 0 3px; }
+
+:root:not([data-theme="light"]) .nav-item.on,
+:root:not([data-theme="light"]) .btn-primary,
+:root:not([data-theme="light"]) .search-go {
+  border: 1px solid rgba(147, 197, 253, .45);
+  box-shadow: inset 0 1px 0 rgba(219, 234, 254, .28), 0 3px 14px rgba(37, 99, 235, .42);
+}
+:root:not([data-theme="light"]) .nav-item .nav-n {
+  background: #1b2230;
+  color: #dbeafe;
+  border: 1px solid #354259;
+}
+:root:not([data-theme="light"]) .nav-item.on .nav-n {
+  background: rgba(255, 255, 255, .24);
+  border-color: rgba(255, 255, 255, .35);
+  color: #fff;
+}
+:root:not([data-theme="light"]) .nav-diag {
+  background: #121620;
+  border-color: #3a475e;
+  color: #e5ecf6;
+}
+:root:not([data-theme="light"]) .nav-diag:hover {
+  background: #1a2335;
+  border-color: #3b82f6;
+  color: #ffffff;
+}
+:root:not([data-theme="light"]) .nav-ver { color: #b4c3d8; }
+
+:root:not([data-theme="light"]) .searchbox {
+  background: #050608;
+  border-color: rgba(59, 130, 246, .64);
+  box-shadow: 0 0 0 1px rgba(37, 99, 235, .25);
+}
+:root:not([data-theme="light"]) .searchbox:focus-within {
+  border-color: #60a5fa;
+  box-shadow: 0 0 0 3px rgba(59, 130, 246, .34);
+}
+:root:not([data-theme="light"]) .list-filter {
+  background: #050608;
+  border-color: #3e4d67;
+  color: #b8c6d8;
+}
+:root:not([data-theme="light"]) .side-note {
+  background: #0d1a30;
+  border-color: rgba(59, 130, 246, .55);
+  color: #dbeafe;
+}
+
+:root:not([data-theme="light"]) .item {
+  border-color: #3d4b64;
+}
+:root:not([data-theme="light"]) .item:hover {
+  border-color: #60a5fa;
+}
+:root:not([data-theme="light"]) .item.sel {
+  background: #0d2144;
+  border-color: #3b82f6;
+}
+:root:not([data-theme="light"]) .item .snip { color: #cbd5e1; }
+:root:not([data-theme="light"]) .item.seen .subj { color: #dbeafe; }
+
+:root:not([data-theme="light"]) .pill.open { border: 1px solid rgba(125, 211, 252, .50); }
+:root:not([data-theme="light"]) .pill.waiting { border: 1px solid rgba(253, 224, 71, .52); }
+:root:not([data-theme="light"]) .pill.closed,
+:root:not([data-theme="light"]) .pill.draft,
+:root:not([data-theme="light"]) .pill.arch { border: 1px solid rgba(203, 213, 225, .42); }
+:root:not([data-theme="light"]) .pill.pub { border: 1px solid rgba(110, 231, 183, .50); }
+:root:not([data-theme="light"]) .pill.int { border: 1px solid rgba(253, 186, 116, .55); }
+:root:not([data-theme="light"]) .pill.err { border: 1px solid rgba(253, 164, 175, .55); }
+:root:not([data-theme="light"]) .code-pill {
+  background: #0a101b;
+  border-color: #465674;
+  color: #f1f5f9;
+}
+:root:not([data-theme="light"]) .src-badge {
+  border: 1px solid color-mix(in srgb, var(--src) 54%, transparent);
+}
+:root:not([data-theme="light"]) .tag-mini {
+  background: #0f141f;
+  border-color: #3c4a64;
+  color: #d6e0ee;
+}
+
+:root:not([data-theme="light"]) .act-card {
+  background: #10141d;
+  border-color: #38455c;
+}
+:root:not([data-theme="light"]) .rd-num {
+  background: #0f1b33;
+  border-color: rgba(59, 130, 246, .68);
+  color: #dbeafe;
+}
+:root:not([data-theme="light"]) .facts {
+  background: #10141d;
+  border: 1px solid rgba(59, 130, 246, .52);
+  border-top: 2px solid #2563eb;
+}
+:root:not([data-theme="light"]) .fact dt { color: #93c5fd; }
+:root:not([data-theme="light"]) .fact dd { color: #ffffff; font-weight: 500; }
+
+:root:not([data-theme="light"]) .export-bar {
+  background: #0c192f;
+  border: 1px solid #3b82f6;
+  box-shadow: inset 3px 0 0 #3b82f6;
+}
+:root:not([data-theme="light"]) .export-bar-meta { color: #cbd5e1; }
+
+:root:not([data-theme="light"]) .att-box {
+  background: #10141d;
+  border: 1px solid rgba(59, 130, 246, .62);
+}
+:root:not([data-theme="light"]) .att-head {
+  background: #10244a;
+  border-bottom-color: rgba(59, 130, 246, .48);
+}
+:root:not([data-theme="light"]) .att-head-title { color: #dbeafe; }
+:root:not([data-theme="light"]) .att-item { border-top-color: #283347; }
+:root:not([data-theme="light"]) .related-box {
+  background: #10141d;
+  border-color: #3a475e;
+}
+
+:root:not([data-theme="light"]) .timeline::before { background: #36445d; }
+:root:not([data-theme="light"]) .msg-card {
+  background: var(--operator-bg);
+  border: 1px solid #3a4b68;
+  border-left: 4px solid #3b82f6;
+}
+:root:not([data-theme="light"]) .msg-h {
+  background: rgba(37, 99, 235, .18);
+  border-bottom-color: rgba(59, 130, 246, .35);
+}
+:root:not([data-theme="light"]) .msg-b { color: #f1f5f9; }
+:root:not([data-theme="light"]) .msg.customer .msg-card {
+  background: var(--customer-bg);
+  border-color: rgba(45, 212, 191, .52);
+  border-left: 4px solid #2dd4bf;
+}
+:root:not([data-theme="light"]) .msg.customer .msg-h {
+  background: rgba(20, 184, 166, .18);
+  border-bottom-color: rgba(45, 212, 191, .35);
+}
+:root:not([data-theme="light"]) .msg.internal .msg-card {
+  background: var(--internal-bg);
+  border-color: rgba(251, 191, 36, .65);
+  border-left: 4px solid #fbbf24;
+}
+:root:not([data-theme="light"]) .msg.internal .msg-h {
+  background: rgba(245, 158, 11, .22);
+  border-bottom-color: rgba(251, 191, 36, .40);
+}
+:root:not([data-theme="light"]) .msg.solution .msg-card {
+  background: var(--solution-bg);
+  border-color: rgba(52, 211, 153, .60);
+  border-left: 4px solid #34d399;
+}
+:root:not([data-theme="light"]) .msg.solution .msg-h {
+  background: rgba(16, 185, 129, .22);
+  border-bottom-color: rgba(52, 211, 153, .38);
+}
+:root:not([data-theme="light"]) .msg.question .msg-card {
+  background: #0c1724;
+  border-color: rgba(56, 189, 248, .55);
+  border-left: 4px solid #38bdf8;
+}
+:root:not([data-theme="light"]) .msg.question .msg-h {
+  background: rgba(56, 189, 248, .18);
+  border-bottom-color: rgba(56, 189, 248, .35);
+}
+:root:not([data-theme="light"]) .msg.doc .msg-card {
+  background: #11151f;
+  border-color: rgba(59, 130, 246, .55);
+  border-left: 4px solid #3b82f6;
+}
+:root:not([data-theme="light"]) .msg.system .msg-card {
+  background: var(--system-bg);
+  border-color: #424f66;
+  border-left: 4px solid #94a3b8;
+}
+:root:not([data-theme="light"]) .msg.system .msg-h {
+  background: rgba(148, 163, 184, .14);
+  border-bottom-color: #364257;
+}
+
+:root:not([data-theme="light"]) .dialog {
+  background: #0e1118;
+  border: 1.5px solid rgba(59, 130, 246, .66);
+}
+:root:not([data-theme="light"]) .dlg-h {
+  background: #131825;
+  border-bottom-color: #313d54;
+}
+:root:not([data-theme="light"]) .upd-box {
+  background: #121723;
+  border-color: rgba(59, 130, 246, .52);
+}
+:root:not([data-theme="light"]) .update-bar,
+:root:not([data-theme="light"]) .notice {
+  background: #0d2040;
+  border-color: #3b82f6;
+  color: #dbeafe;
+}
+:root:not([data-theme="light"]) .err-box {
+  background: #2b0f17;
+  border-color: #f43f5e;
+  color: #ffe4e6;
+}
+:root:not([data-theme="light"]) .toast {
+  background: #111722;
+  border-color: #3b82f6;
+  color: #ffffff;
 }
 
 /* ------------------------------------------------------------------ Responsive */

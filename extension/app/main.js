@@ -2788,7 +2788,7 @@ function applyTheme(theme) {
     clear(btn);
     btn.appendChild(icon(icoName));
     btn.appendChild(h("span", null, nextLabel));
-    btn.title = isLight ? "Passa al tema scuro (blu notte)" : "Passa al tema chiaro (bianco e blu)";
+    btn.title = isLight ? "Passa al tema scuro (nero e blu)" : "Passa al tema chiaro (bianco e blu)";
   }
 }
 
@@ -2827,7 +2827,7 @@ function renderUpdateChrome() {
   const hasUpd = !!(lc && lc.status === "update_available");
 
   if (verEl) {
-    const curVer = (st && st.currentVersion) || (inExtension ? chrome.runtime.getManifest().version : "5.2.3");
+    const curVer = (st && st.currentVersion) || (inExtension ? chrome.runtime.getManifest().version : "5.2.4");
     verEl.textContent = hasUpd ? `↑ ${lc.remoteVersion}` : `v${curVer}`;
   }
   if (updBtn) updBtn.classList.toggle("has-update", hasUpd);

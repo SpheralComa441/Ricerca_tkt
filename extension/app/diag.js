@@ -316,7 +316,7 @@ function settingsSection(ctx) {
       toast(themeSel.value === "light" ? "Tema chiaro attivato" : "Tema scuro attivato", "ok", 1200);
     },
   },
-    [["dark", "Scuro (blu notte)"], ["light", "Chiaro (bianco e blu)"]].map(([v, l]) =>
+    [["dark", "Scuro (nero e blu)"], ["light", "Chiaro (bianco e blu)"]].map(([v, l]) =>
       h("option", { value: v, selected: (st.theme || "dark") === v ? true : null }, l)));
   const cb = h("input", { type: "checkbox", checked: st.archiveOnRead ? true : null, onchange: () => ctx.saveSettings({ archiveOnRead: cb.checked }) });
   return h("section", null,
