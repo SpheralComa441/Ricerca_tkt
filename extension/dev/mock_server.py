@@ -230,7 +230,9 @@ def conversation(t):
          "FirstUpdate": base + timedelta(hours=3), "SiteVisible": False},
         {"ID": t["ID"] + "-2b", "UserID": "U4", "User.FullName": "Marco Fontana", "Text": "Scambio 2° livello: anomalia confermata sul motore di calcolo, patch prevista nella prossima release.", "FirstUpdate": base + timedelta(hours=4), "SiteVisible": False, "OTHERDEPT": True, "REMOTETKT": "2L-9941"},
         {"ID": t["ID"] + "-3", "UserID": "#HDAMAIL#", "ContactID": t["ContactID"], "Contact.FirstName": t["Contact.FirstName"], "Contact.LastName": t["Contact.LastName"], "Account.CompanyName": t["Account.CompanyName"],
-         "Text": f"Versione 26.12.00, grazie.\n\nIl giorno {base:%d/%m/%Y} Assistenza ha scritto:\n> Buongiorno, abbiamo preso in carico la segnalazione.", "FirstUpdate": base + timedelta(hours=5), "SiteVisible": True},
+         "Text": f"Versione 26.12.00, grazie.\n\nIl giorno {base:%d/%m/%Y} Assistenza ha scritto:\n> Buongiorno, abbiamo preso in carico la segnalazione.",
+         "TextHTML": "&lt;p&gt;Versione 26.12.00, grazie. Vedi allegato e schermata:&lt;/p&gt;\r\n&lt;p&gt;&lt;img src=&quot;Image/InlineImage/0b6a1d8c-6e20-479a-b4b8-a54352a3dbcd&quot; data-mce-src=&quot;Image/InlineImage/0b6a1d8c-6e20-479a-b4b8-a54352a3dbcd&quot;&gt;&lt;/p&gt;",
+         "FirstUpdate": base + timedelta(hours=5), "SiteVisible": True},
     ]
 
 def val(v):

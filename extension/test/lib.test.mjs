@@ -1121,13 +1121,25 @@ test("asterisco: automatico per HDA Touch, scritto a mano ovunque", async () => 
 });
 
 test("immagini incollate: classificazione sicura, escape HTML con img, sniffing MIME e trasporto binario", async () => {
-  const { classifyInlineImageSrc, hasHtmlImages, unescapeIfEscapedHtml } = await import("../lib/richtext.js");
+  const { classifyInlineImageSrc, pickInlineImageInfo, hasHtmlImages, unescapeIfEscapedHtml } = await import("../lib/richtext.js");
   const { sniffImageMime } = await import("../lib/hda.js");
 
-  // Touch relative InlineImage GUID + URL completi + data URI sicuri + cid + Area Riservata
+  // Touch relative InlineImage GUID + varianti TinyMCE + URL completi + data URI sicuri + cid + Area Riservata
   assert.deepEqual(
-    classifyInlineImageSrc("Image/InlineImage/550e8400-e29b-41d4-a716-446655440000"),
-    { kind: "hda", path: "/Image/InlineImage/550e8400-e29b-41d4-a716-446655440000" },
+    classifyInlineImageSrc("Image/InlineImage/0b6a1d8c-6e20-479a-b4b8-a54352a3dbcd"),
+    { kind: "hda", path: "/Image/InlineImage/0b6a1d8c-6e20-479a-b4b8-a54352a3dbcd" },
+  );
+  assert.deepEqual(
+    classifyInlineImageSrc("../Image/InlineImage/0b6a1d8c-6e20-479a-b4b8-a54352a3dbcd"),
+    { kind: "hda", path: "/Image/InlineImage/0b6a1d8c-6e20-479a-b4b8-a54352a3dbcd" },
+  );
+  assert.deepEqual(
+    classifyInlineImageSrc("/Image/InlineImage/0b6a1d8c-6e20-479a-b4b8-a54352a3dbcd"),
+    { kind: "hda", path: "/Image/InlineImage/0b6a1d8c-6e20-479a-b4b8-a54352a3dbcd" },
+  );
+  assert.deepEqual(
+    classifyInlineImageSrc("HDAPortal/Image/InlineImage/0b6a1d8c-6e20-479a-b4b8-a54352a3dbcd"),
+    { kind: "hda", path: "/Image/InlineImage/0b6a1d8c-6e20-479a-b4b8-a54352a3dbcd" },
   );
   assert.deepEqual(
     classifyInlineImageSrc("https://zucchetti.support/HDAPortal/Attachment/GetThumbnailBlob?id=A1&width=80"),
@@ -1138,43 +1150,68 @@ test("immagini incollate: classificazione sicura, escape HTML con img, sniffing 
     { kind: "data", src: "data:image/png;base64,iVBORw0KGg==" },
   );
   assert.deepEqual(
+    classifyInlineImageSrc("data:image/png; charset=utf-8; base64,iVBORw=="),
+    { kind: "data", src: "data:image/png;base64,iVBORw==" },
+  );
+  assert.deepEqual(
+    classifyInlineImageSrc("data:image/pjpeg;base64,/9j/4AAQ"),
+    { kind: "data", src: "data:image/jpeg;base64,/9j/4AAQ" },
+  );
+  assert.deepEqual(
     classifyInlineImageSrc("cid:image001.png@01DB1234.5678"),
     { kind: "cid", cid: "image001.png@01DB1234.5678", cidName: "image001.png" },
+  );
+  assert.deepEqual(
+    classifyInlineImageSrc("cid:Immagine 1.png@01DB1234"),
+    { kind: "cid", cid: "Immagine 1.png@01DB1234", cidName: "Immagine 1.png" },
   );
   assert.deepEqual(
     classifyInlineImageSrc("../servlet/gsdm_btlk_openfile?p_VFCODICEID=1&p_VFAUTHCODE=abc", { source: "storico" }),
     { kind: "ar", path: "/servlet/gsdm_btlk_openfile?p_VFCODICEID=1&p_VFAUTHCODE=abc" },
   );
+  // Fallback automatico src="blob:..." → data-mce-src="Image/InlineImage/..."
+  assert.deepEqual(
+    pickInlineImageInfo(["blob:https://zucchetti.support/temp-1", "Image/InlineImage/0b6a1d8c-6e20-479a-b4b8-a54352a3dbcd"]),
+    { kind: "hda", path: "/Image/InlineImage/0b6a1d8c-6e20-479a-b4b8-a54352a3dbcd" },
+  );
   // Pixel spia 1x1 ExtJS → spacer; terze parti, path traversal e SVG data URI → blocked
   assert.equal(classifyInlineImageSrc("data:image/gif;base64,R0lGODlhAQABAID/AMDAwAAAACH5BAEAAAAALAAAAAABAAEAAAICRAEAOw==").kind, "spacer");
   assert.equal(classifyInlineImageSrc("https://tracker.esterna.example/pixel.png").kind, "blocked");
+  assert.equal(classifyInlineImageSrc("https://evil.example/Image/InlineImage/0b6a1d8c-6e20-479a-b4b8-a54352a3dbcd").kind, "blocked");
   assert.equal(classifyInlineImageSrc("data:image/svg+xml;base64,PHN2Zy8+").kind, "blocked");
   assert.equal(classifyInlineImageSrc("../../etc/passwd").kind, "blocked");
+  assert.equal(classifyInlineImageSrc("Image/InlineImage/../../etc/passwd").kind, "blocked");
   assert.equal(classifyInlineImageSrc("/HDAPortal/WSC/DeleteTicket?id=1").kind, "blocked");
 
-  // HTML escaped con <img> e rilevamento immagini reali
-  const escaped = "&lt;img src=&quot;Image/InlineImage/550e8400-e29b-41d4-a716-446655440000&quot;&gt;";
-  assert.match(unescapeIfEscapedHtml(escaped), /^<img src="Image\/InlineImage\//);
+  // HTML escaped con <img> (pattern reale da TextHTML HAR) e rilevamento immagini reali
+  const escaped = "&lt;p&gt;Ciao&lt;/p&gt;\r\n&lt;p&gt;&lt;img src=&quot;Image/InlineImage/0b6a1d8c-6e20-479a-b4b8-a54352a3dbcd&quot; data-mce-src=&quot;Image/InlineImage/0b6a1d8c-6e20-479a-b4b8-a54352a3dbcd&quot;&gt;&lt;/p&gt;";
+  assert.match(unescapeIfEscapedHtml(escaped), /<img src="Image\/InlineImage\/0b6a1d8c-6e20-479a-b4b8-a54352a3dbcd"/);
   assert.equal(hasHtmlImages(escaped), true);
+  assert.equal(hasHtmlImages("<p>Testo &lt;img src=&quot;Image/InlineImage/0b6a1d8c-6e20-479a-b4b8-a54352a3dbcd&quot;&gt;</p>"), true);
+  assert.match(unescapeIfEscapedHtml("<p>Testo &lt;img src=&quot;Image/InlineImage/0b6a1d8c-6e20-479a-b4b8-a54352a3dbcd&quot;&gt;</p>"), /<img src="Image\/InlineImage\/0b6a1d8c-6e20-479a-b4b8-a54352a3dbcd">/);
   assert.equal(hasHtmlImages('<img src="data:image/gif;base64,R0lGODlhAQABAID/AMDAwAAAACH5BAEAAAAALAAAAAABAAEAAAICRAEAOw==">'), false);
 
   // Sniffing MIME dai byte reali
   assert.equal(sniffImageMime(new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), "application/octet-stream"), "image/png");
   assert.equal(sniffImageMime(new Uint8Array([0xff, 0xd8, 0xff, 0xe0]), ""), "image/jpeg");
 
-  // transport.requestBinary: ripiego automatico sul ponte Touch quando diretto risponde con pagina login HTML
+  // transport.requestBinary: ripiego automatico sul ponte Touch quando diretto risponde con login HTML, 404/500 o JSON d'errore
   const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2]);
   const b64 = Buffer.from(pngBytes).toString("base64");
-  const t = makeTransport({
-    fetch: async () => new Response("<html>login</html>", { status: 200, headers: { "Content-Type": "text/html" } }),
-    sendMessage: async (m) => {
-      assert.equal(m.req.binary, true);
-      assert.equal(m.req.path, "/Image/InlineImage/550e8400-e29b-41d4-a716-446655440000");
-      return { status: 200, url: "", redirected: false, contentType: "image/png", base64: b64 };
-    },
-  });
-  const got = await t.requestBinary({ path: "/Image/InlineImage/550e8400-e29b-41d4-a716-446655440000" });
-  assert.equal(got.contentType, "image/png");
-  assert.deepEqual(got.bytes, pngBytes);
+  const mockProxy = async (m) => {
+    assert.equal(m.req.binary, true);
+    assert.equal(m.req.path, "/Image/InlineImage/0b6a1d8c-6e20-479a-b4b8-a54352a3dbcd");
+    return { status: 200, url: "", redirected: false, contentType: "image/png", base64: b64 };
+  };
+  for (const directResp of [
+    () => new Response("<html>login</html>", { status: 200, headers: { "Content-Type": "text/html" } }),
+    () => new Response("Not Found", { status: 404, headers: { "Content-Type": "text/plain" } }),
+    () => new Response('{"success":false,"result":{"desc":"underlying connection"}}', { status: 200, headers: { "Content-Type": "application/json" } }),
+  ]) {
+    const t = makeTransport({ fetch: async () => directResp(), sendMessage: mockProxy });
+    const got = await t.requestBinary({ path: "/Image/InlineImage/0b6a1d8c-6e20-479a-b4b8-a54352a3dbcd" });
+    assert.equal(got.contentType, "image/png");
+    assert.deepEqual(got.bytes, pngBytes);
+  }
 });
 

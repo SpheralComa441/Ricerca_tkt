@@ -25,6 +25,7 @@ const ROLE_LABEL = { customer: "Cliente", operator: "Operatore", system: "Sistem
 // Cache in memoria degli allegati e delle immagini inline già scaricate nella sessione
 const attCache = new Map();
 const inlineImgCache = new Map(); // key → { blobUrl, bytes, contentType, fileName }
+const inlineImgPending = new Map(); // key → Promise<{ blobUrl, bytes, contentType, fileName }>
 let activePreviewUrl = null;
 let previewSeq = 0;
 
@@ -48,6 +49,19 @@ function cacheInlineImage(key, entry) {
   }
   inlineImgCache.set(key, entry);
   return entry;
+}
+
+function loadInlineImageOnce(key, loader) {
+  if (inlineImgCache.has(key)) return Promise.resolve(inlineImgCache.get(key));
+  if (inlineImgPending.has(key)) return inlineImgPending.get(key);
+  const p = Promise.resolve()
+    .then(loader)
+    .then((item) => cacheInlineImage(key, item))
+    .finally(() => {
+      if (inlineImgPending.get(key) === p) inlineImgPending.delete(key);
+    });
+  inlineImgPending.set(key, p);
+  return p;
 }
 
 function revokePreviewUrl() {
@@ -287,7 +301,7 @@ function openInlineImagePreview(imgEl, item) {
 }
 
 function replaceImgWithFallback(img, label) {
-  if (!img || !img.isConnected) return;
+  if (!img || !img.parentNode) return;
   const ph = document.createElement("span");
   ph.className = "rt-img";
   ph.textContent = label;
@@ -321,16 +335,15 @@ function matchCidAttachment(cid, cidName, alt, entryAtts, allAtts, usedIds) {
   const isImgAtt = (a) => fileExtClass(fileExtLabel(a)) === "ext-img" || /^image\//i.test(String(a.contentType || ""));
   const entryImgs = (entryAtts || []).filter((a) => a && !a.url && isImgAtt(a) && !usedIds.has(a.id));
   if (entryImgs.length) return entryImgs[0];
-  if (!(entryAtts && entryAtts.length)) {
-    const allImgs = ordered.filter((a) => isImgAtt(a) && !usedIds.has(a.id));
-    if (allImgs.length === 1) return allImgs[0];
-  }
+  const allImgs = ordered.filter((a) => isImgAtt(a) && !usedIds.has(a.id));
+  if (allImgs.length) return allImgs[0];
   return null;
 }
 
 function bindHydratedImage(img, item, onOpen = null) {
-  if (!img || !img.isConnected) return;
+  if (!img) return;
   delete img.dataset.rtLoading;
+  img.onerror = () => replaceImgWithFallback(img, img.alt ? `[immagine: ${img.alt}]` : "[immagine non disponibile]");
   img.src = item.blobUrl;
   img.title = "Clicca per ingrandire l'immagine";
   img.onclick = (ev) => {
@@ -340,11 +353,14 @@ function bindHydratedImage(img, item, onOpen = null) {
   };
 }
 
-function hydrateInlineImages(root, ctx, { entry = null, parentId = "", allAttachments = [] } = {}) {
+function hydrateInlineImages(root, ctx, { entry = null, parentId = "", allAttachments = [], source = "touch" } = {}) {
   if (!root) return;
   const imgs = [...root.querySelectorAll("img.rt-inline-img")];
   if (!imgs.length) return;
   const usedCidAtts = new Set();
+  const isKb = source === "kb" || isKbId(parentId);
+  const isFaq = source === "faq" || isFaqId(parentId);
+  const warmedEntities = new Set();
 
   for (const img of imgs) {
     const kind = img.dataset.rtKind;
@@ -370,22 +386,72 @@ function hydrateInlineImages(root, ctx, { entry = null, parentId = "", allAttach
         bindHydratedImage(img, inlineImgCache.get(key));
         continue;
       }
-      ctx.hda
-        .fetchBinary(path)
-        .then((res) => {
-          if (!img.isConnected) return;
-          const rawLast = (path.split("/").pop() || "").split("?")[0];
-          const isGuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(rawLast);
-          const cleanAlt = (img.alt || "").trim().replace(/[^A-Za-z0-9._-]+/g, "_").replace(/^_+|_+$/g, "");
-          const fileName = (isGuid && cleanAlt ? cleanAlt : rawLast) || cleanAlt || "immagine";
-          const contentType = sniffImageMime(res.bytes, res.contentType, fileName);
-          const ext = contentType.split("/")[1] || "png";
-          const cleanName = /\.[a-z0-9]{2,5}$/i.test(fileName) ? fileName : `${fileName}.${ext === "jpeg" ? "jpg" : ext}`;
-          const blobUrl = URL.createObjectURL(new Blob([res.bytes], { type: contentType }));
-          const cached = cacheInlineImage(key, { blobUrl, bytes: res.bytes, contentType, fileName: cleanName });
-          bindHydratedImage(img, cached);
-        })
-        .catch(() => {
+      loadInlineImageOnce(key, async () => {
+        let res;
+        try {
+          res = await ctx.hda.fetchBinary(path);
+        } catch (err) {
+          if (/^\/Image\/InlineImage\//i.test(path) && typeof ctx.hda.wscGet === "function") {
+            const entName = entry && entry.id && entry.kind === "message"
+              ? "TicketConversationItem"
+              : parentId
+                ? isKb ? "KBArticle" : isFaq ? "Faq" : "Incident"
+                : "";
+            const entId = entry && entry.id && entry.kind === "message"
+              ? entry.id
+              : parentId
+                ? isKb ? kbNumericId(parentId) || parentId : isFaq ? faqNumericId(parentId) || parentId : parentId
+                : "";
+            if (entName && entId) {
+              const warmKey = `${entName}:${entId}`;
+              if (!warmedEntities.has(warmKey)) {
+                warmedEntities.add(warmKey);
+                await ctx.hda.wscGet(entName, entId).catch(() => null);
+                res = await ctx.hda.fetchBinary(path);
+              } else {
+                throw err;
+              }
+            } else {
+              throw err;
+            }
+          } else {
+            throw err;
+          }
+        }
+        const rawLast = (path.split("/").pop() || "").split("?")[0];
+        const isGuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(rawLast);
+        const cleanAlt = (img.alt || "").trim().replace(/[^A-Za-z0-9._-]+/g, "_").replace(/^_+|_+$/g, "");
+        const fileName = (isGuid && cleanAlt ? cleanAlt : rawLast) || cleanAlt || "immagine";
+        const contentType = sniffImageMime(res.bytes, res.contentType, fileName);
+        const ext = contentType.split("/")[1] || "png";
+        const cleanName = /\.[a-z0-9]{2,5}$/i.test(fileName) ? fileName : `${fileName}.${ext === "jpeg" ? "jpg" : ext}`;
+        const blobUrl = URL.createObjectURL(new Blob([res.bytes], { type: contentType }));
+        return { blobUrl, bytes: res.bytes, contentType, fileName: cleanName };
+      })
+        .then((cached) => bindHydratedImage(img, cached))
+        .catch((e) => {
+          const gm = /\/Image\/InlineImage\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i.exec(path);
+          if (gm) {
+            const entryAtts = (entry && entry.attachmentItems) || [];
+            const matched = matchCidAttachment(gm[1], gm[1], img.alt, entryAtts, allAttachments, usedCidAtts);
+            if (matched) {
+              usedCidAtts.add(matched.id);
+              const cidKey = `cid:${parentId || ""}:${matched.id}`;
+              loadInlineImageOnce(cidKey, async () => {
+                const data = await fetchAttachmentData(ctx, matched, parentId);
+                const contentType = sniffImageMime(data.bytes, data.contentType, data.fileName);
+                const blobUrl = URL.createObjectURL(new Blob([data.bytes], { type: contentType }));
+                return { blobUrl, bytes: data.bytes, contentType, fileName: data.fileName };
+              })
+                .then((cached) => bindHydratedImage(img, cached, () => openAttachmentPreview(ctx, matched, parentId)))
+                .catch((e2) => {
+                  ctx.log && ctx.log(`immagine inline ${path}: ${e2.message}`);
+                  replaceImgWithFallback(img, img.alt ? `[immagine: ${img.alt}]` : "[immagine non disponibile]");
+                });
+              return;
+            }
+          }
+          ctx.log && ctx.log(`immagine inline ${path}: ${e.message}`);
           replaceImgWithFallback(img, img.alt ? `[immagine: ${img.alt}]` : "[immagine non disponibile]");
         });
       continue;
@@ -402,17 +468,16 @@ function hydrateInlineImages(root, ctx, { entry = null, parentId = "", allAttach
         bindHydratedImage(img, inlineImgCache.get(key));
         continue;
       }
-      ctx.ar
-        .requestBinary(path, { fileName: img.alt || "immagine.png" })
-        .then((res) => {
-          if (!img.isConnected) return;
-          const contentType = sniffImageMime(res.bytes, res.contentType, res.fileName || img.alt || "immagine.png");
-          const fileName = res.fileName || img.alt || "immagine.png";
-          const blobUrl = URL.createObjectURL(new Blob([res.bytes], { type: contentType }));
-          const cached = cacheInlineImage(key, { blobUrl, bytes: res.bytes, contentType, fileName });
-          bindHydratedImage(img, cached);
-        })
-        .catch(() => {
+      loadInlineImageOnce(key, async () => {
+        const res = await ctx.ar.requestBinary(path, { fileName: img.alt || "immagine.png" });
+        const contentType = sniffImageMime(res.bytes, res.contentType, res.fileName || img.alt || "immagine.png");
+        const fileName = res.fileName || img.alt || "immagine.png";
+        const blobUrl = URL.createObjectURL(new Blob([res.bytes], { type: contentType }));
+        return { blobUrl, bytes: res.bytes, contentType, fileName };
+      })
+        .then((cached) => bindHydratedImage(img, cached))
+        .catch((e) => {
+          ctx.log && ctx.log(`immagine AR ${path}: ${e.message}`);
           replaceImgWithFallback(img, img.alt ? `[immagine: ${img.alt}]` : "[immagine non disponibile]");
         });
       continue;
@@ -433,15 +498,15 @@ function hydrateInlineImages(root, ctx, { entry = null, parentId = "", allAttach
         bindHydratedImage(img, inlineImgCache.get(key), () => openAttachmentPreview(ctx, matched, parentId));
         continue;
       }
-      fetchAttachmentData(ctx, matched, parentId)
-        .then((data) => {
-          if (!img.isConnected) return;
-          const contentType = sniffImageMime(data.bytes, data.contentType, data.fileName);
-          const blobUrl = URL.createObjectURL(new Blob([data.bytes], { type: contentType }));
-          const cached = cacheInlineImage(key, { blobUrl, bytes: data.bytes, contentType, fileName: data.fileName });
-          bindHydratedImage(img, cached, () => openAttachmentPreview(ctx, matched, parentId));
-        })
-        .catch(() => {
+      loadInlineImageOnce(key, async () => {
+        const data = await fetchAttachmentData(ctx, matched, parentId);
+        const contentType = sniffImageMime(data.bytes, data.contentType, data.fileName);
+        const blobUrl = URL.createObjectURL(new Blob([data.bytes], { type: contentType }));
+        return { blobUrl, bytes: data.bytes, contentType, fileName: data.fileName };
+      })
+        .then((cached) => bindHydratedImage(img, cached, () => openAttachmentPreview(ctx, matched, parentId)))
+        .catch((e) => {
+          ctx.log && ctx.log(`immagine cid ${cid}: ${e.message}`);
           replaceImgWithFallback(img, img.alt || cidName ? `[immagine: ${img.alt || cidName}]` : "[immagine non disponibile]");
         });
     }
@@ -557,8 +622,9 @@ async function openAttachmentPreview(ctx, att, parentId) {
       }
     } else if (isHtml) {
       const html = new TextDecoder("utf-8", { fatal: false }).decode(data.bytes);
-      const htmlBox = h("div", { class: "att-html" }, sanitizeHtml(html));
-      hydrateInlineImages(htmlBox, ctx, { parentId });
+      const src = att && att.arPath ? "storico" : att && att.parentObject === "KBArticle" ? "kb" : att && att.parentObject === "Faq" ? "faq" : "touch";
+      const htmlBox = h("div", { class: "att-html" }, sanitizeHtml(html, document, { source: src }));
+      hydrateInlineImages(htmlBox, ctx, { parentId, source: src });
       viewer.appendChild(htmlBox);
     } else if (isText) {
       const text = new TextDecoder("utf-8", { fatal: false }).decode(data.bytes);
@@ -799,7 +865,7 @@ function bodyOf(ctx, entry, parentId, allAttachments, source = "touch") {
   const box = h("div", { class: "msg-b" });
   if (entry.html) {
     box.appendChild(sanitizeHtml(entry.html, document, { source }));
-    hydrateInlineImages(box, ctx, { entry, parentId, allAttachments });
+    hydrateInlineImages(box, ctx, { entry, parentId, allAttachments, source });
     return box;
   }
   const { main, quoted } = splitQuoted(entry.text);

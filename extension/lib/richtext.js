@@ -16,10 +16,22 @@ export function decodeEntities(s) {
   });
 }
 
-/** HTML scritto come testo ("&lt;p&gt;ciao&lt;/p&gt;") → HTML vero */
+/** HTML scritto come testo ("&lt;p&gt;ciao&lt;/p&gt;") → HTML vero (anche doppio escape o <img> singolo) */
 export function unescapeIfEscapedHtml(s) {
-  const t = String(s ?? "");
-  if (/&lt;\/?(p|div|br|span|table|b|strong|ul|ol|li|font|em|i|u|img|a|h[1-6]|blockquote|pre|code|hr|tr|td|th)\b/i.test(t) && !/<\/?(p|div|br|span|img)\b/i.test(t)) return decodeEntities(t);
+  let t = String(s ?? "");
+  for (let pass = 0; pass < 2; pass++) {
+    if (/&lt;\/?(p|div|br|span|table|b|strong|ul|ol|li|font|em|i|u|img|a|h[1-6]|blockquote|pre|code|hr|tr|td|th)\b/i.test(t) && !/<\/?(p|div|br|span|img)\b/i.test(t)) {
+      const dec = decodeEntities(t);
+      if (dec === t) break;
+      t = dec;
+    } else {
+      break;
+    }
+  }
+  // Eventuale tag &lt;img ...&gt; rimasto codificato dentro un wrapper <p>/<div> già HTML
+  if (/&lt;img\b/i.test(t)) {
+    t = t.replace(/&lt;(img\b(?:(?!&gt;|[<>]).)*?(?:src|data-mce-src|data-src)\s*=\s*(?:&quot;|&#39;|&#x27;|["'])(?:(?!&gt;|[<>]).)*?)&gt;/gi, (_m, inner) => `<${decodeEntities(inner)}>`);
+  }
   return t;
 }
 
@@ -33,17 +45,22 @@ export function hasHtmlImages(html) {
   if (!/<img\b/i.test(s)) return false;
   for (const m of s.matchAll(/<img\b([^>]*)>/gi)) {
     const attrs = m[1] || "";
-    const srcMatch = /\b(?:src|data-mce-src)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i.exec(attrs);
-    const src = srcMatch ? (srcMatch[1] ?? srcMatch[2] ?? srcMatch[3] ?? "").trim() : "";
-    if (!src || /^data:image\/gif;base64,R0lGODlhAQAB/i.test(src)) continue;
+    const cands = [];
+    for (const attr of ["src", "data-mce-src", "data-src"]) {
+      const am = new RegExp(`(?:^|\\s)${attr}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s>]+))`, "i").exec(attrs);
+      const val = am ? (am[1] ?? am[2] ?? am[3] ?? "").trim() : "";
+      if (val) cands.push(decodeEntities(val));
+    }
+    if (!cands.length) continue;
+    if (cands.every((c) => /^data:image\/gif;base64,R0lGODlhAQAB/i.test(c))) continue;
     return true;
   }
   return false;
 }
 
-const DATA_IMG_RE = /^data:(image\/(?:png|jpe?g|gif|webp|bmp|x-icon|vnd\.microsoft\.icon|tiff?|avif))(?:;[a-z0-9._=-]+)*;base64,([a-z0-9+/=\s]+)$/i;
+const DATA_IMG_RE = /^data:\s*(image\/(?:png|x-png|jpe?g|pjpeg|gif|webp|bmp|x-icon|vnd\.microsoft\.icon|tiff?|avif))(?:\s*;\s*[a-z0-9._=-]+)*\s*;\s*base64\s*,([a-z0-9+/=\s]+)$/i;
 const BLANK_GIF_SRC = "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7";
-const HDA_IMG_PATH_RE = /^\/(Image\/InlineImage\/|EntityImage\/GetEntityImage\b|Attachment\/(GetThumbnailBlob|GetBlob|Download)\b)/i;
+const HDA_IMG_PATH_RE = /^\/(Image\/(InlineImage\/|GetInlineImage\b)|EntityImage\/GetEntityImage\b|Attachment\/(GetThumbnailBlob|GetBlob|Download|GetAttachment)\b)/i;
 const AR_IMG_PATH_RE = /^\/(servlet|jsp)\//i;
 
 function decodeSafe(s) {
@@ -71,19 +88,22 @@ export function classifyInlineImageSrc(rawSrc, { source = "touch" } = {}) {
   if (dm) {
     const cleanB64 = dm[2].replace(/\s+/g, "");
     if (!cleanB64) return { kind: "blocked" };
-    return { kind: "data", src: `data:${dm[1].toLowerCase()};base64,${cleanB64}` };
+    let mime = dm[1].toLowerCase();
+    if (mime === "image/pjpeg" || mime === "image/jpg") mime = "image/jpeg";
+    else if (mime === "image/x-png") mime = "image/png";
+    return { kind: "data", src: `data:${mime};base64,${cleanB64}` };
   }
 
   if (/^data:/i.test(s)) return { kind: "blocked" };
 
-  const cm = /^cid:([^\s]+)$/i.exec(s);
+  const cm = /^cid:([^\x00-\x1f<>]+)$/i.exec(s);
   if (cm) {
     const cid = cm[1].replace(/^<|>$/g, "").trim();
     if (!cid) return { kind: "blocked" };
     return { kind: "cid", cid, cidName: decodeSafe(cid.split("@")[0]) };
   }
 
-  if (/[\x00-\x1f\s\\]/.test(s) || /^(?:javascript|vbscript|file|blob|about):/i.test(s)) {
+  if (/[\x00-\x1f\\]/.test(s) || /^(?:javascript|vbscript|file|blob|about):/i.test(s)) {
     return { kind: "blocked" };
   }
 
@@ -122,8 +142,9 @@ export function classifyInlineImageSrc(rawSrc, { source = "touch" } = {}) {
       return { kind: "blocked" };
     }
 
-    // Percorso relativo di Touch (es. "Image/InlineImage/<uuid>") controllato sempre contro HDA_IMG_PATH_RE
-    const hdaUrl = new URL(s, "https://zucchetti.support/HDAPortal/");
+    // Percorso relativo di Touch (es. "Image/InlineImage/<guid>", "../Image/InlineImage/...", "/Image/InlineImage/...")
+    const relClean = s.replace(/^(?:\.\.?\/)+/, "").replace(/^\/+/, "").replace(/^HDAPortal\//i, "");
+    const hdaUrl = new URL(relClean, "https://zucchetti.support/HDAPortal/");
     if (hdaUrl.hostname === "zucchetti.support" && /^\/HDAPortal\//i.test(hdaUrl.pathname)) {
       const sub = hdaUrl.pathname.slice("/HDAPortal".length) + hdaUrl.search;
       if (HDA_IMG_PATH_RE.test(sub)) return { kind: "hda", path: sub };
@@ -141,6 +162,19 @@ export function classifyInlineImageSrc(rawSrc, { source = "touch" } = {}) {
   }
 
   return { kind: "blocked" };
+}
+
+/** Sceglie il primo riferimento immagine valido tra src / data-mce-src / data-src. */
+export function pickInlineImageInfo(candidates, opts = {}) {
+  const list = Array.isArray(candidates) ? candidates : [candidates];
+  let hasBlocked = false;
+  for (const raw of list) {
+    if (!String(raw || "").trim()) continue;
+    const info = classifyInlineImageSrc(raw, opts);
+    if (info.kind === "data" || info.kind === "hda" || info.kind === "ar" || info.kind === "cid") return info;
+    if (info.kind === "blocked") hasBlocked = true;
+  }
+  return { kind: hasBlocked ? "blocked" : "spacer" };
 }
 
 /** HTML → testo semplice leggibile (per ricerca, anteprime, copia) */
@@ -247,12 +281,14 @@ export function sanitizeHtml(html, doc = document, opts = {}) {
         const tag = ch.tagName.toLowerCase();
         if (DROP.has(tag)) continue;
         if (tag === "img") {
-          const rawSrc = ch.getAttribute("src") || ch.getAttribute("data-mce-src") || "";
           const alt = (ch.getAttribute("alt") || ch.getAttribute("title") || "").trim();
           const wAttr = parseInt(ch.getAttribute("width") || "", 10);
           const hAttr = parseInt(ch.getAttribute("height") || "", 10);
           if (wAttr === 1 && hAttr === 1) continue;
-          const info = classifyInlineImageSrc(rawSrc, { source });
+          const info = pickInlineImageInfo(
+            [ch.getAttribute("src"), ch.getAttribute("data-mce-src"), ch.getAttribute("data-src")],
+            { source },
+          );
           if (info.kind === "spacer") continue;
           if (info.kind === "blocked") {
             const ph = doc.createElement("span");
@@ -263,7 +299,6 @@ export function sanitizeHtml(html, doc = document, opts = {}) {
           }
           const img = doc.createElement("img");
           img.className = "rt-inline-img";
-          img.setAttribute("loading", "lazy");
           img.setAttribute("decoding", "async");
           if (alt) img.setAttribute("alt", alt);
           if (Number.isFinite(wAttr) && wAttr >= 16 && wAttr <= 1200) img.setAttribute("width", String(wAttr));

@@ -26,14 +26,14 @@ chrome.action.onClicked.addListener(openApp);
 
 async function touchTab() {
   const tabs = await chrome.tabs.query({ url: TOUCH_MATCH });
-  // preferisce la scheda attiva / usata più di recente
-  tabs.sort((a, b) => (b.active - a.active) || ((b.lastAccessed || 0) - (a.lastAccessed || 0)));
+  // preferisce le schede attive / non sospese da Edge e usate più di recente
+  tabs.sort((a, b) => ((a.discarded ? 1 : 0) - (b.discarded ? 1 : 0)) || (b.active - a.active) || ((b.lastAccessed || 0) - (a.lastAccessed || 0)));
   return tabs[0] || null;
 }
 
 async function arTab() {
   const tabs = await chrome.tabs.query({ url: AR_MATCH });
-  tabs.sort((a, b) => (b.active - a.active) || ((b.lastAccessed || 0) - (a.lastAccessed || 0)));
+  tabs.sort((a, b) => ((a.discarded ? 1 : 0) - (b.discarded ? 1 : 0)) || (b.active - a.active) || ((b.lastAccessed || 0) - (a.lastAccessed || 0)));
   return tabs[0] || null;
 }
 

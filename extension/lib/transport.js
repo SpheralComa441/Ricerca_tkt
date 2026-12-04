@@ -193,40 +193,78 @@ export function makeTransport(opts = {}) {
     return data;
   }
 
+  function hasImageMagicBytes(b) {
+    if (!b || b.length < 4) return false;
+    if (b.length >= 8 && b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47) return true; // PNG
+    if (b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff) return true; // JPEG
+    if (b.length >= 6 && b[0] === 0x47 && b[1] === 0x49 && b[2] === 0x46 && b[3] === 0x38) return true; // GIF
+    if (b.length >= 12 && b[0] === 0x52 && b[1] === 0x49 && b[2] === 0x46 && b[3] === 0x46 && b[8] === 0x57 && b[9] === 0x45 && b[10] === 0x42 && b[11] === 0x50) return true; // WebP
+    if (b[0] === 0x42 && b[1] === 0x4d) return true; // BMP
+    if (b[0] === 0x00 && b[1] === 0x00 && b[2] === 0x01 && b[3] === 0x00) return true; // ICO
+    if ((b[0] === 0x49 && b[1] === 0x49 && b[2] === 0x2a && b[3] === 0x00) || (b[0] === 0x4d && b[1] === 0x4d && b[2] === 0x00 && b[3] === 0x2a)) return true; // TIFF
+    if (b.length >= 12 && b[4] === 0x66 && b[5] === 0x74 && b[6] === 0x79 && b[7] === 0x70) return true; // AVIF/HEIF
+    return false;
+  }
+
+  function binaryProblem(r) {
+    if (!r) return "empty";
+    if (looksLikeLogin(r, "")) return "login";
+    if (!r.bytes || !r.bytes.byteLength) return "empty";
+    if (r.status >= 400) return "http";
+    if (hasImageMagicBytes(r.bytes)) return "";
+    const ct = String(r.contentType || "").toLowerCase();
+    const head = new TextDecoder("utf-8", { fatal: false }).decode(r.bytes.subarray(0, 256));
+    if (/text\/html/i.test(ct) || /^\s*<(?:!doctype|html|head|body|script)\b/i.test(head)) return "login";
+    if (/application\/(?:json|javascript)|text\/javascript/i.test(ct) || /^\s*\{\s*"success"\s*:\s*false\b/i.test(head)) return "error";
+    return "";
+  }
+
   /**
    * Scarica una risorsa binaria (es. immagine incollata Image/InlineImage/<guid>) in sola lettura,
-   * provando prima la strada attiva e ripiegando sull'altra se la sessione non viene vista.
+   * provando prima la strada attiva e ripiegando sull'altra su errori sessione/HTML/JSON/HTTP/timeout.
    */
-  async function requestBinary({ path, signal } = {}) {
+  async function requestBinary({ path, signal, timeoutMs = 20000 } = {}) {
     const t0 = Date.now();
+    const callerSignal = signal || null;
+    if (callerSignal && callerSignal.aborted) throw abortError();
     const canProxy = inExtension() || !!opts.sendMessage;
     const ways = mode === "proxy" ? ["proxy", "direct"] : canProxy ? ["direct", "proxy"] : ["direct"];
     let res = null;
     let used = null;
-    let isAuth = false;
+    let problem = "";
     let proxyError = null;
-    const binReq = { path, method: "GET", binary: true, signal };
     for (const way of ways) {
+      const attemptAc = new AbortController();
+      let timedOut = false;
+      const onCallerAbort = () => attemptAc.abort();
+      if (callerSignal) callerSignal.addEventListener("abort", onCallerAbort, { once: true });
+      const timer = timeoutMs > 0 ? setTimeout(() => { timedOut = true; attemptAc.abort(); }, timeoutMs) : null;
       let r;
       try {
-        r = way === "direct" ? await directBinary(binReq) : await viaProxy(binReq);
+        const attemptReq = { path, method: "GET", binary: true, signal: attemptAc.signal };
+        r = way === "direct" ? await directBinary(attemptReq) : await viaProxy(attemptReq);
       } catch (e) {
-        if (e.name === "AbortError") throw e;
-        if (way === "proxy") proxyError = e;
-        if (way === "direct" && !inExtension() && !opts.sendMessage) throw new HdaError("Portale non raggiungibile: " + e.message);
+        if (callerSignal && callerSignal.aborted) throw e.name === "AbortError" ? e : abortError();
+        const err = timedOut ? new HdaError(`Timeout caricamento immagine (${timeoutMs} ms)`, { path }) : e;
+        if (way === "proxy") proxyError = err;
+        log(`${way === "direct" ? "diretta" : "tramite la scheda Touch"} (binario): ${err.message}`);
+        if (way === "direct" && !inExtension() && !opts.sendMessage) throw new HdaError("Portale non raggiungibile: " + err.message);
         continue;
+      } finally {
+        if (timer) clearTimeout(timer);
+        if (callerSignal) callerSignal.removeEventListener("abort", onCallerAbort);
       }
       res = r;
       used = way;
-      isAuth = looksLikeLogin(r, "") || /text\/html/i.test(r.contentType || "");
-      if (!isAuth && r.status < 400) break;
-      if (!isAuth && r.status >= 400) break;
+      problem = binaryProblem(r);
+      if (!problem) break;
+      log(`${way === "direct" ? "diretta" : "tramite la scheda Touch"} (binario ${r.status}): ${problem}, provo l'altra strada`);
     }
     if (!res) {
       if (proxyError instanceof AuthError) throw proxyError;
       throw proxyError || new HdaError("Portale non raggiungibile");
     }
-    if (!isAuth && res.status < 400) {
+    if (!problem) {
       worked[used] += 1;
       if (used !== mode) {
         log(`da ora le richieste a Touch passano ${used === "proxy" ? "dalla scheda di HDA TOUCH" : "direttamente"}`);
@@ -235,9 +273,9 @@ export function makeTransport(opts = {}) {
       }
     }
     log(`GET ${String(path || "").split("?")[0]} → ${res.status} (${Date.now() - t0} ms, ${used})`);
-    if (isAuth) throw new AuthError();
+    if (problem === "login") throw proxyError instanceof AuthError ? proxyError : new AuthError();
     if (res.status >= 400) throw new HdaError(`Il portale ha risposto ${res.status}`, { status: res.status, path });
-    if (!res.bytes || !res.bytes.byteLength) throw new HdaError("Contenuto immagine vuoto", { path });
+    if (problem) throw new HdaError("Contenuto immagine non valido o vuoto", { status: res.status, path });
     return { bytes: res.bytes, contentType: res.contentType || "" };
   }
 

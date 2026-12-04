@@ -3,12 +3,18 @@
 // le richieste di lettura che l'app dell'estensione non riesce a fare direttamente.
 
 (() => {
-  if (window.__rtktBridge) return;
-  window.__rtktBridge = true;
+  if (window.__rtktBridgeListener) {
+    try {
+      chrome.runtime.onMessage.removeListener(window.__rtktBridgeListener);
+    } catch {
+      /* */
+    }
+  }
+  window.__rtktBridge = 2;
 
-  const ALLOWED = /^\/(WSCView\/(ListData|List|GetObjectAndDescription|GetObjectAndDescriptionHierarchy|GetMultiObjectAndDescription|GetMultiObjectAndDescriptionHierarchy|GetStaticList|GetStaticSimpleList|ObjectSearch|TreeData|GetHierarchyTree|HTMLPreview|GetAttachmentContentType|PreviewAttachment)|WSC\/(Projection|Get|RunAnalysis)|Image\/InlineImage\/|EntityImage\/GetEntityImage\b|Attachment\/(GetThumbnailBlob|GetBlob|Download)\b)/;
+  const ALLOWED = /^\/(WSCView\/(ListData|List|GetObjectAndDescription|GetObjectAndDescriptionHierarchy|GetMultiObjectAndDescription|GetMultiObjectAndDescriptionHierarchy|GetStaticList|GetStaticSimpleList|ObjectSearch|TreeData|GetHierarchyTree|HTMLPreview|GetAttachmentContentType|PreviewAttachment)|WSC\/(Projection|Get|RunAnalysis)|Image\/(InlineImage\/|GetInlineImage\b)|EntityImage\/GetEntityImage\b|Attachment\/(GetThumbnailBlob|GetBlob|Download|GetAttachment)\b)/;
 
-  chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+  const onMessage = (msg, _sender, sendResponse) => {
     if (!msg || msg.type !== "hda-fetch") return;
     const req = msg.req || {};
     const rawPath = String(req.path || "");
@@ -49,5 +55,8 @@
       .then(async (r) => sendResponse({ status: r.status, url: r.url, redirected: r.redirected, contentType: r.headers.get("content-type") || "", text: await r.text() }))
       .catch((e) => sendResponse({ error: String((e && e.message) || e) }));
     return true; // risposta asincrona
-  });
+  };
+
+  window.__rtktBridgeListener = onMessage;
+  chrome.runtime.onMessage.addListener(onMessage);
 })();
