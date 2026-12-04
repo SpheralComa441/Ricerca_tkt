@@ -33,11 +33,11 @@ Per disattivare l'helper locale in qualsiasi momento esegui `updater\disattiva_a
    - **Cliente e prodotto**: *Cliente* (per ragione sociale o codice), *Prodotto*, *Classificazione cliente*.
    - **Testo, tipo e priorità**: barra principale (numero ticket o parole), *L'oggetto contiene*, *Tag*, *Tipo di ticket*, *Priorità*.
 4. **Lettura del ticket**:
-   - Un'unica **timeline ordinata**: *Richiesta iniziale* → *Messaggi* (colorati per **Cliente**, **Operatore**, **Nota interna**, **Sistema**) → *Soluzione*, senza il messaggio automatico di creazione che ripete la richiesta e con l'HTML ripulito (niente tag o entità `&quot;` a vista).
+   - Un'unica **timeline ordinata**: *Richiesta iniziale* → *Messaggi* (colorati per **Cliente**, **Operatore**, **Nota interna**, **Sistema**) → *Soluzione*, senza il messaggio automatico di creazione che ripete la richiesta, con HTML ripulito e **immagini/schermate incollate** visualizzate direttamente nel testo (cliccabili per ingrandirle o scaricarle).
    - Le risposte email con lo storico citato sotto hanno il pulsante **Mostra il testo citato**.
    - I numeri di ticket citati nel testo (es. `tk 10500123`) sono cliccabili e aprono quel ticket direttamente nel lettore.
    - Barra strumenti della conversazione: mostra/nascondi **Note interne**, ordine **Dal più vecchio / Dal più recente**, **Cerca nel ticket** con evidenziazione immediata, **Copia** tutto il ticket come testo pulito, **Apri in Touch** (apre il dettaglio nella scheda di Touch).
-   - **Estrazione completa in `.txt`**: subito sopra il riquadro **Allegati** è presente il tasto **Esporta storia (.txt)** che scarica un file di testo leggibile con i metadati del ticket, l'elenco allegati e **tutta la cronologia in ordine cronologico** (incluse note interne e scambi con 2° livello non visibili a clienti e partner), indicando per ogni scambio data/ora, mittente, gruppo di appartenenza / nome partner, visibilità e testo completo.
+   - **Estrazione completa in `.txt` e allegati in `.zip`**: subito sopra il riquadro **Allegati** è presente il tasto **Esporta storia (.txt)** che scarica un file di testo leggibile con i metadati del ticket, l'elenco allegati e **tutta la cronologia in ordine cronologico** (incluse note interne e scambi con 2° livello non visibili a clienti e partner). Con più allegati, **Scarica ZIP (N)** li scarica tutti insieme in un unico archivio `.zip`.
 5. **Cercare dentro il testo delle conversazioni (Archivio locale)**:
    - Ogni ticket che apri viene salvato automaticamente nell'archivio locale del browser (`IndexedDB`) con **tutta la conversazione**.
    - Con **Archivia** puoi salvare in blocco i ticket della ricerca corrente (2 alla volta con pausa, saltando quelli non modificati).

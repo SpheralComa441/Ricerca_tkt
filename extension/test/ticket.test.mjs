@@ -281,3 +281,26 @@ test("formatTicketTxt: estrazione cronologica completa con note interne, 2° liv
   assert.match(txt.slice(i6), /Data e ora:\s+20\/11\/2026 16:00[\s\S]*Aggiornato parametro voce\./);
 });
 
+test("buildTimeline & formatTicketTxt: preserva messaggi con sola immagine incollata senza scartarli o deduplicarli", () => {
+  const tl = buildTimeline({
+    ticket: {
+      ID: "100Z",
+      Subject: "Solo schermate",
+      ProblemHTML: '<p><img src="Image/InlineImage/11111111-1111-1111-1111-111111111111"></p>',
+      Date: D("2026-12-04T09:00:00"),
+      SolutionHTML: '<p><img src="Image/InlineImage/22222222-2222-2222-2222-222222222222"></p>',
+      ClosureDate: D("2026-12-04T10:00:00"),
+    },
+    row: { id: "100Z", account: "Studio Test", date: new Date(2026, 11, 4, 9, 0) },
+    items: [
+      { ID: "m1", UserID: "U1", "User.FullName": "Laura Verdi", TextHTML: '<p><img src="Image/InlineImage/33333333-3333-3333-3333-333333333333"></p>', FirstUpdate: D("2026-12-04T09:05:00"), SiteVisible: true },
+      { ID: "m2", UserID: "U1", "User.FullName": "Laura Verdi", TextHTML: '<p><img src="Image/InlineImage/44444444-4444-4444-4444-444444444444"></p>', FirstUpdate: D("2026-12-04T09:05:10"), SiteVisible: true },
+    ],
+    attachments: [],
+  });
+  assert.equal(tl.length, 4, "richiesta + 2 risposte nella stessa minuto con sola immagine + soluzione");
+  const txt = formatTicketTxt({ id: "100Z", source: "touch", row: { id: "100Z", subject: "Solo schermate" }, timeline: tl, attachments: [] });
+  assert.equal((txt.match(/\[Immagine incollata nel messaggio\]/g) || []).length, 4);
+});
+
+

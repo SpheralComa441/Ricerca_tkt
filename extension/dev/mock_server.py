@@ -13,14 +13,44 @@ import base64
 import json
 import random
 import re
+import struct
 import sys
 import urllib.parse
+import zlib
 from datetime import datetime, timedelta
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 8765
+
+
+def make_sample_png(width=180, height=44):
+    """Genera un PNG valido (barra blu con bordo e due freccette bianche) per simulare gli screenshot incollati."""
+    def chunk(ctype, data):
+        return struct.pack(">I", len(data)) + ctype + data + struct.pack(">I", zlib.crc32(ctype + data) & 0xFFFFFFFF)
+
+    raw = bytearray()
+    for y in range(height):
+        raw.append(0)  # filter type 0
+        for x in range(width):
+            border = x < 2 or x >= width - 2 or y < 2 or y >= height - 2
+            # due freccette bianche al centro
+            arrow1 = 10 <= y <= 34 and abs(x - (46 - abs(y - 22))) <= 2
+            arrow2 = 10 <= y <= 34 and abs(x - (134 + abs(y - 22))) <= 2
+            if border:
+                raw.extend((37, 99, 235, 255))
+            elif arrow1 or arrow2:
+                raw.extend((255, 255, 255, 255))
+            else:
+                raw.extend((29, 78, 216, 255))
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)
+    idat = zlib.compress(bytes(raw), 6)
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", idat) + chunk(b"IEND", b"")
+
+
+SAMPLE_PNG = make_sample_png()
+SAMPLE_PNG_B64 = base64.b64encode(SAMPLE_PNG).decode("ascii")
 
 INC_MAP = {
     "c0": "Account.AccountCode", "c1": "Account.CompanyName", "c9": "AssignedUserID", "c10": "AssignedUser.FullName",
@@ -190,8 +220,14 @@ def conversation(t):
     base = t["Date"]
     return [
         {"ID": t["ID"] + "-0", "UserID": "#HDASRV#", "MSGDIR": "CREATION", "Text": t["Problem"], "FirstUpdate": base, "SiteVisible": True},
-        {"ID": t["ID"] + "-1", "UserID": t["AssignedUserID"], "User.FullName": t["AssignedUser.FullName"], "Text": "Buongiorno, abbiamo preso in carico la segnalazione. Può indicarci la versione installata? Vedi anche tk 10500086 per un caso simile.", "FirstUpdate": base + timedelta(hours=2), "SiteVisible": True},
-        {"ID": t["ID"] + "-2", "UserID": t["AssignedUserID"], "User.FullName": t["AssignedUser.FullName"], "Text": "Nota interna: probabile regressione dell'ultimo aggiornamento, verificato su ambiente di test.", "FirstUpdate": base + timedelta(hours=3), "SiteVisible": False},
+        {"ID": t["ID"] + "-1", "UserID": t["AssignedUserID"], "User.FullName": t["AssignedUser.FullName"],
+         "Text": "Buongiorno, abbiamo preso in carico la segnalazione. Se non appaiono, cliccare sulle freccette accanto al codice fiscale. Vedi anche tk 10500086 per un caso simile.",
+         "TextHTML": "<p>Buongiorno, abbiamo preso in carico la segnalazione. Se non appaiono, cliccare sulle freccette</p><p><img src=\"Image/InlineImage/550e8400-e29b-41d4-a716-446655440000\" alt=\"Freccette frontespizio\"></p><p>che sono accanto al codice fiscale nella sezione <b>DATI RELATIVI AL SOSTITUTO</b>. Vedi anche tk 10500086 per un caso simile.</p>",
+         "FirstUpdate": base + timedelta(hours=2), "SiteVisible": True},
+        {"ID": t["ID"] + "-2", "UserID": t["AssignedUserID"], "User.FullName": t["AssignedUser.FullName"],
+         "Text": "Nota interna: probabile regressione dell'ultimo aggiornamento, verificato su ambiente di test.",
+         "TextHTML": f"<p>Nota interna: probabile regressione dell'ultimo aggiornamento, verificato su ambiente di test.</p><p><img src=\"data:image/png;base64,{SAMPLE_PNG_B64}\" alt=\"Schermata test\"></p>",
+         "FirstUpdate": base + timedelta(hours=3), "SiteVisible": False},
         {"ID": t["ID"] + "-2b", "UserID": "U4", "User.FullName": "Marco Fontana", "Text": "Scambio 2° livello: anomalia confermata sul motore di calcolo, patch prevista nella prossima release.", "FirstUpdate": base + timedelta(hours=4), "SiteVisible": False, "OTHERDEPT": True, "REMOTETKT": "2L-9941"},
         {"ID": t["ID"] + "-3", "UserID": "#HDAMAIL#", "ContactID": t["ContactID"], "Contact.FirstName": t["Contact.FirstName"], "Contact.LastName": t["Contact.LastName"], "Account.CompanyName": t["Account.CompanyName"],
          "Text": f"Versione 26.12.00, grazie.\n\nIl giorno {base:%d/%m/%Y} Assistenza ha scritto:\n> Buongiorno, abbiamo preso in carico la segnalazione.", "FirstUpdate": base + timedelta(hours=5), "SiteVisible": True},
@@ -344,6 +380,13 @@ class Handler(SimpleHTTPRequestHandler):
                     cfg = {"data": {"Question": q["Question"], "AnswerHTML": q["AnswerHTML"], "Data": {"Attachments": None}}, "htmlContents": ["AnswerHTML"]}
                     return self.send_js('Ext.ComponentManager.onAvailable("x",function(){var x={"ConfigurationHolder":true,"HTMLPreviewConfig":' + json.dumps(json.dumps(cfg)) + '};});')
             return self.send_json({"success": False}, 404)
+        if u.path.startswith("/HDAPortal/Image/InlineImage/") or u.path.startswith("/HDAPortal/Attachment/GetThumbnailBlob") or u.path.startswith("/HDAPortal/Attachment/GetBlob"):
+            self.send_response(200)
+            self.send_header("Content-Type", "image/png")
+            self.send_header("Content-Length", str(len(SAMPLE_PNG)))
+            self.end_headers()
+            self.wfile.write(SAMPLE_PNG)
+            return
         if u.path.startswith("/HDAPortal/"):
             return self.send_json({"success": False, "result": {"desc": "non simulato"}})
         return super().do_GET()

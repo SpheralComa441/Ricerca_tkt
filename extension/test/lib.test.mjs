@@ -1119,3 +1119,62 @@ test("asterisco: automatico per HDA Touch, scritto a mano ovunque", async () => 
   assert.match(buildArQuery({ text: "Centr* di cost*", idCenSer: "PAOW" }), /Testi:\(cost\*\) or Oggetto:\(cost\*\)/);
   assert.deepEqual(buildKbConditions({ text: "cost*", autoWildcard: false }), [{ property: "FullText", value: "cost*", op: "eq", id: "FullText" }]);
 });
+
+test("immagini incollate: classificazione sicura, escape HTML con img, sniffing MIME e trasporto binario", async () => {
+  const { classifyInlineImageSrc, hasHtmlImages, unescapeIfEscapedHtml } = await import("../lib/richtext.js");
+  const { sniffImageMime } = await import("../lib/hda.js");
+
+  // Touch relative InlineImage GUID + URL completi + data URI sicuri + cid + Area Riservata
+  assert.deepEqual(
+    classifyInlineImageSrc("Image/InlineImage/550e8400-e29b-41d4-a716-446655440000"),
+    { kind: "hda", path: "/Image/InlineImage/550e8400-e29b-41d4-a716-446655440000" },
+  );
+  assert.deepEqual(
+    classifyInlineImageSrc("https://zucchetti.support/HDAPortal/Attachment/GetThumbnailBlob?id=A1&width=80"),
+    { kind: "hda", path: "/Attachment/GetThumbnailBlob?id=A1&width=80" },
+  );
+  assert.deepEqual(
+    classifyInlineImageSrc("data:image/PNG;base64,iVBORw0K\nGg=="),
+    { kind: "data", src: "data:image/png;base64,iVBORw0KGg==" },
+  );
+  assert.deepEqual(
+    classifyInlineImageSrc("cid:image001.png@01DB1234.5678"),
+    { kind: "cid", cid: "image001.png@01DB1234.5678", cidName: "image001.png" },
+  );
+  assert.deepEqual(
+    classifyInlineImageSrc("../servlet/gsdm_btlk_openfile?p_VFCODICEID=1&p_VFAUTHCODE=abc", { source: "storico" }),
+    { kind: "ar", path: "/servlet/gsdm_btlk_openfile?p_VFCODICEID=1&p_VFAUTHCODE=abc" },
+  );
+  // Pixel spia 1x1 ExtJS → spacer; terze parti, path traversal e SVG data URI → blocked
+  assert.equal(classifyInlineImageSrc("data:image/gif;base64,R0lGODlhAQABAID/AMDAwAAAACH5BAEAAAAALAAAAAABAAEAAAICRAEAOw==").kind, "spacer");
+  assert.equal(classifyInlineImageSrc("https://tracker.esterna.example/pixel.png").kind, "blocked");
+  assert.equal(classifyInlineImageSrc("data:image/svg+xml;base64,PHN2Zy8+").kind, "blocked");
+  assert.equal(classifyInlineImageSrc("../../etc/passwd").kind, "blocked");
+  assert.equal(classifyInlineImageSrc("/HDAPortal/WSC/DeleteTicket?id=1").kind, "blocked");
+
+  // HTML escaped con <img> e rilevamento immagini reali
+  const escaped = "&lt;img src=&quot;Image/InlineImage/550e8400-e29b-41d4-a716-446655440000&quot;&gt;";
+  assert.match(unescapeIfEscapedHtml(escaped), /^<img src="Image\/InlineImage\//);
+  assert.equal(hasHtmlImages(escaped), true);
+  assert.equal(hasHtmlImages('<img src="data:image/gif;base64,R0lGODlhAQABAID/AMDAwAAAACH5BAEAAAAALAAAAAABAAEAAAICRAEAOw==">'), false);
+
+  // Sniffing MIME dai byte reali
+  assert.equal(sniffImageMime(new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), "application/octet-stream"), "image/png");
+  assert.equal(sniffImageMime(new Uint8Array([0xff, 0xd8, 0xff, 0xe0]), ""), "image/jpeg");
+
+  // transport.requestBinary: ripiego automatico sul ponte Touch quando diretto risponde con pagina login HTML
+  const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2]);
+  const b64 = Buffer.from(pngBytes).toString("base64");
+  const t = makeTransport({
+    fetch: async () => new Response("<html>login</html>", { status: 200, headers: { "Content-Type": "text/html" } }),
+    sendMessage: async (m) => {
+      assert.equal(m.req.binary, true);
+      assert.equal(m.req.path, "/Image/InlineImage/550e8400-e29b-41d4-a716-446655440000");
+      return { status: 200, url: "", redirected: false, contentType: "image/png", base64: b64 };
+    },
+  });
+  const got = await t.requestBinary({ path: "/Image/InlineImage/550e8400-e29b-41d4-a716-446655440000" });
+  assert.equal(got.contentType, "image/png");
+  assert.deepEqual(got.bytes, pngBytes);
+});
+

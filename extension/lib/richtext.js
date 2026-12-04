@@ -19,12 +19,128 @@ export function decodeEntities(s) {
 /** HTML scritto come testo ("&lt;p&gt;ciao&lt;/p&gt;") → HTML vero */
 export function unescapeIfEscapedHtml(s) {
   const t = String(s ?? "");
-  if (/&lt;\/?(p|div|br|span|table|b|strong|ul|ol|li|font|em|i|u)\b/i.test(t) && !/<\/?(p|div|br|span)\b/i.test(t)) return decodeEntities(t);
+  if (/&lt;\/?(p|div|br|span|table|b|strong|ul|ol|li|font|em|i|u|img|a|h[1-6]|blockquote|pre|code|hr|tr|td|th)\b/i.test(t) && !/<\/?(p|div|br|span|img)\b/i.test(t)) return decodeEntities(t);
   return t;
 }
 
 export function isProbablyHtml(s) {
   return /<\/?(p|div|br|span|table|b|strong|ul|ol|li|font|em|i|u|h[1-6]|img|a)\b[^>]*>/i.test(String(s ?? ""));
+}
+
+/** Vero se l'HTML contiene almeno un tag <img> reale (escluso il pixel segnaposto 1x1 di ExtJS). */
+export function hasHtmlImages(html) {
+  const s = unescapeIfEscapedHtml(html);
+  if (!/<img\b/i.test(s)) return false;
+  for (const m of s.matchAll(/<img\b([^>]*)>/gi)) {
+    const attrs = m[1] || "";
+    const srcMatch = /\b(?:src|data-mce-src)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i.exec(attrs);
+    const src = srcMatch ? (srcMatch[1] ?? srcMatch[2] ?? srcMatch[3] ?? "").trim() : "";
+    if (!src || /^data:image\/gif;base64,R0lGODlhAQAB/i.test(src)) continue;
+    return true;
+  }
+  return false;
+}
+
+const DATA_IMG_RE = /^data:(image\/(?:png|jpe?g|gif|webp|bmp|x-icon|vnd\.microsoft\.icon|tiff?|avif))(?:;[a-z0-9._=-]+)*;base64,([a-z0-9+/=\s]+)$/i;
+const BLANK_GIF_SRC = "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7";
+const HDA_IMG_PATH_RE = /^\/(Image\/InlineImage\/|EntityImage\/GetEntityImage\b|Attachment\/(GetThumbnailBlob|GetBlob|Download)\b)/i;
+const AR_IMG_PATH_RE = /^\/(servlet|jsp)\//i;
+
+function decodeSafe(s) {
+  try {
+    return decodeURIComponent(s);
+  } catch {
+    return s;
+  }
+}
+
+/**
+ * Classifica il `src` di un <img> ricevuto da ticket/KB/FAQ:
+ *  - `spacer`: 1x1 vuoto (scartato);
+ *  - `data`: `data:image/...;base64,...` sicuro (niente SVG);
+ *  - `hda`: percorso di sola lettura su HDA Touch (`Image/InlineImage/<guid>`, `Attachment/GetBlob`, …);
+ *  - `ar`: percorso di sola lettura sull'Area Riservata (`/servlet/...`, `/jsp/...`);
+ *  - `cid`: riferimento inline email (`cid:...`, risolto dagli allegati del ticket);
+ *  - `blocked`: URL esterni di terze parti o schemi non sicuri (sostituito da `[immagine]`).
+ */
+export function classifyInlineImageSrc(rawSrc, { source = "touch" } = {}) {
+  const s = String(rawSrc || "").trim();
+  if (!s || /^data:image\/gif;base64,R0lGODlhAQAB/i.test(s)) return { kind: "spacer" };
+
+  const dm = DATA_IMG_RE.exec(s);
+  if (dm) {
+    const cleanB64 = dm[2].replace(/\s+/g, "");
+    if (!cleanB64) return { kind: "blocked" };
+    return { kind: "data", src: `data:${dm[1].toLowerCase()};base64,${cleanB64}` };
+  }
+
+  if (/^data:/i.test(s)) return { kind: "blocked" };
+
+  const cm = /^cid:([^\s]+)$/i.exec(s);
+  if (cm) {
+    const cid = cm[1].replace(/^<|>$/g, "").trim();
+    if (!cid) return { kind: "blocked" };
+    return { kind: "cid", cid, cidName: decodeSafe(cid.split("@")[0]) };
+  }
+
+  if (/[\x00-\x1f\s\\]/.test(s) || /^(?:javascript|vbscript|file|blob|about):/i.test(s)) {
+    return { kind: "blocked" };
+  }
+
+  const isArSource = source === "ar" || source === "storico";
+  try {
+    if (/^https?:\/\//i.test(s) || s.startsWith("//")) {
+      const u = new URL(s.startsWith("//") ? "https:" + s : s);
+      const host = u.hostname.toLowerCase();
+      if (host === "zucchetti.support" || host.endsWith(".zucchetti.support")) {
+        const sub = u.pathname.replace(/^\/HDAPortal(?=\/|$)/i, "") + u.search;
+        if (HDA_IMG_PATH_RE.test(sub)) return { kind: "hda", path: sub };
+      } else if (host === "zucchetti.it" || host.endsWith(".zucchetti.it")) {
+        if (/^\/HDAPortal\//i.test(u.pathname)) {
+          const sub = u.pathname.replace(/^\/HDAPortal(?=\/|$)/i, "") + u.search;
+          if (HDA_IMG_PATH_RE.test(sub)) return { kind: "hda", path: sub };
+        }
+        if (/^\/areariservata\//i.test(u.pathname)) {
+          const sub = u.pathname.replace(/^\/areariservata(?=\/|$)/i, "") + u.search;
+          if (AR_IMG_PATH_RE.test(sub)) return { kind: "ar", path: sub };
+        }
+      }
+      return { kind: "blocked" };
+    }
+
+    if (/^\/HDAPortal\//i.test(s)) {
+      const u = new URL(s, "https://zucchetti.support");
+      const sub = u.pathname.replace(/^\/HDAPortal(?=\/|$)/i, "") + u.search;
+      if (HDA_IMG_PATH_RE.test(sub)) return { kind: "hda", path: sub };
+      return { kind: "blocked" };
+    }
+
+    if (/^\/areariservata\//i.test(s)) {
+      const u = new URL(s, "https://www.zucchetti.it");
+      const sub = u.pathname.replace(/^\/areariservata(?=\/|$)/i, "") + u.search;
+      if (AR_IMG_PATH_RE.test(sub)) return { kind: "ar", path: sub };
+      return { kind: "blocked" };
+    }
+
+    // Percorso relativo di Touch (es. "Image/InlineImage/<uuid>") controllato sempre contro HDA_IMG_PATH_RE
+    const hdaUrl = new URL(s, "https://zucchetti.support/HDAPortal/");
+    if (hdaUrl.hostname === "zucchetti.support" && /^\/HDAPortal\//i.test(hdaUrl.pathname)) {
+      const sub = hdaUrl.pathname.slice("/HDAPortal".length) + hdaUrl.search;
+      if (HDA_IMG_PATH_RE.test(sub)) return { kind: "hda", path: sub };
+    }
+
+    if (isArSource) {
+      const arUrl = new URL(s, "https://www.zucchetti.it/areariservata/jsp/");
+      if (arUrl.hostname === "www.zucchetti.it" && /^\/areariservata\//i.test(arUrl.pathname)) {
+        const sub = arUrl.pathname.slice("/areariservata".length) + arUrl.search;
+        if (AR_IMG_PATH_RE.test(sub)) return { kind: "ar", path: sub };
+      }
+    }
+  } catch {
+    return { kind: "blocked" };
+  }
+
+  return { kind: "blocked" };
 }
 
 /** HTML → testo semplice leggibile (per ricerca, anteprime, copia) */
@@ -116,9 +232,11 @@ const DROP = new Set(["script", "style", "head", "title", "meta", "link", "ifram
 /**
  * HTML del portale → DocumentFragment pulito.
  * I numeri di ticket trovati nel testo diventano <a class="rt-ticket" data-ticket="…">.
+ * Le immagini incollate sicure (data:image, portali Zucchetti, cid email) diventano <img class="rt-inline-img">.
  */
 export function sanitizeHtml(html, doc = document, opts = {}) {
   const src = unescapeIfEscapedHtml(html);
+  const source = opts.source || "touch";
   const parsed = new DOMParser().parseFromString(`<body>${src}</body>`, "text/html");
   const frag = doc.createDocumentFragment();
   const walk = (node, parent, inLink) => {
@@ -129,11 +247,37 @@ export function sanitizeHtml(html, doc = document, opts = {}) {
         const tag = ch.tagName.toLowerCase();
         if (DROP.has(tag)) continue;
         if (tag === "img") {
-          const alt = ch.getAttribute("alt");
-          const ph = doc.createElement("span");
-          ph.className = "rt-img";
-          ph.textContent = alt ? `[immagine: ${alt}]` : "[immagine]";
-          parent.appendChild(ph);
+          const rawSrc = ch.getAttribute("src") || ch.getAttribute("data-mce-src") || "";
+          const alt = (ch.getAttribute("alt") || ch.getAttribute("title") || "").trim();
+          const wAttr = parseInt(ch.getAttribute("width") || "", 10);
+          const hAttr = parseInt(ch.getAttribute("height") || "", 10);
+          if (wAttr === 1 && hAttr === 1) continue;
+          const info = classifyInlineImageSrc(rawSrc, { source });
+          if (info.kind === "spacer") continue;
+          if (info.kind === "blocked") {
+            const ph = doc.createElement("span");
+            ph.className = "rt-img";
+            ph.textContent = alt ? `[immagine: ${alt}]` : "[immagine]";
+            parent.appendChild(ph);
+            continue;
+          }
+          const img = doc.createElement("img");
+          img.className = "rt-inline-img";
+          img.setAttribute("loading", "lazy");
+          img.setAttribute("decoding", "async");
+          if (alt) img.setAttribute("alt", alt);
+          if (Number.isFinite(wAttr) && wAttr >= 16 && wAttr <= 1200) img.setAttribute("width", String(wAttr));
+          img.dataset.rtKind = info.kind;
+          if (info.kind === "data") {
+            img.setAttribute("src", info.src);
+          } else {
+            img.setAttribute("src", BLANK_GIF_SRC);
+            img.dataset.rtLoading = "1";
+            if (info.path) img.dataset.rtPath = info.path;
+            if (info.cid) img.dataset.rtCid = info.cid;
+            if (info.cidName) img.dataset.rtCidName = info.cidName;
+          }
+          parent.appendChild(img);
           continue;
         }
         if (!ALLOWED.has(tag) || (tag === "a" && inLink)) {
@@ -158,8 +302,8 @@ export function sanitizeHtml(html, doc = document, opts = {}) {
     }
   };
   walk(parsed.body, frag, false);
-  // paragrafi vuoti in fondo e in testa (frequenti nell'HTML dell'editor)
-  const isEmpty = (n) => n && n.nodeType === 1 && /^(p|div|br)$/i.test(n.tagName) && !n.textContent.trim() && !n.querySelector("table,li");
+  // paragrafi vuoti in fondo e in testa (frequenti nell'HTML dell'editor) — preserva quelli che contengono immagini
+  const isEmpty = (n) => n && n.nodeType === 1 && /^(p|div|br)$/i.test(n.tagName) && !n.textContent.trim() && !n.querySelector("table,li,img");
   while (isEmpty(frag.firstChild)) frag.removeChild(frag.firstChild);
   while (isEmpty(frag.lastChild)) frag.removeChild(frag.lastChild);
   return frag;

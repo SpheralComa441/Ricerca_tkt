@@ -1,12 +1,13 @@
 // Lettore: Ticket (Touch / Vecchio Cruscotto / Storico), Knowledge Base (HD Touch) e FAQ (HD Touch).
 
 import { h, clear, icon, highlight, toast } from "./dom.js";
-import { fmtDateTime, fmtDate, ticketNumber, tokens, isLegacyTicketNumber, sleep, debounce } from "../lib/util.js";
+import { fmtDateTime, fmtDate, ticketNumber, tokens, isLegacyTicketNumber, debounce } from "../lib/util.js";
 import { statusInfo } from "../lib/statuses.js";
 import { sanitizeHtml, textToFragment, splitQuoted, htmlToText } from "../lib/richtext.js";
 import { timelineText, formatTicketTxt, ticketTxtFilename } from "../lib/ticket.js";
 import { highlightPatterns } from "../lib/relevance.js";
-import { guessMimeFromName } from "../lib/hda.js";
+import { guessMimeFromName, sniffImageMime } from "../lib/hda.js";
+import { buildZip, attachmentsZipFilename } from "../lib/zip.js";
 import { kbLabel, isKbId, kbStatusInfo, kbNumericId } from "../lib/kb.js";
 import { faqLabel, isFaqId, faqStatusInfo, faqNumericId } from "../lib/faq.js";
 
@@ -21,12 +22,33 @@ const shownNumber = (id, row, full) =>
 
 const ROLE_LABEL = { customer: "Cliente", operator: "Operatore", system: "Sistema" };
 
-// Cache in memoria degli allegati già scaricati nella sessione
+// Cache in memoria degli allegati e delle immagini inline già scaricate nella sessione
 const attCache = new Map();
+const inlineImgCache = new Map(); // key → { blobUrl, bytes, contentType, fileName }
 let activePreviewUrl = null;
 let previewSeq = 0;
 
 const isWebUrl = (u) => /^https?:\/\//i.test(String(u || ""));
+
+function cacheInlineImage(key, entry) {
+  if (inlineImgCache.has(key)) return inlineImgCache.get(key);
+  if (inlineImgCache.size >= 40) {
+    const oldestKey = inlineImgCache.keys().next().value;
+    if (oldestKey) {
+      const old = inlineImgCache.get(oldestKey);
+      inlineImgCache.delete(oldestKey);
+      if (old && old.blobUrl) {
+        try {
+          URL.revokeObjectURL(old.blobUrl);
+        } catch {
+          /* */
+        }
+      }
+    }
+  }
+  inlineImgCache.set(key, entry);
+  return entry;
+}
 
 function revokePreviewUrl() {
   if (activePreviewUrl) {
@@ -162,16 +184,267 @@ async function downloadAttachment(ctx, att, parentId, btn = null) {
   }
 }
 
-async function downloadAllAttachments(ctx, attachments, parentId, btn = null) {
+async function downloadAllAttachments(ctx, attachments, parentId, btn = null, zipName = "allegati.zip") {
   if (!attachments || !attachments.length) return;
+  const downloadable = attachments.filter((a) => a && !a.url);
+  if (!downloadable.length) {
+    toast("Questi allegati si aprono solo direttamente dalla scheda del portale", "info", 3500);
+    return;
+  }
+  const origChildren = btn ? [...btn.childNodes] : null;
   if (btn) btn.disabled = true;
+  const setStatus = (label) => {
+    if (!btn) return;
+    clear(btn);
+    btn.appendChild(icon("download"));
+    btn.appendChild(document.createTextNode(label));
+  };
   try {
-    for (let i = 0; i < attachments.length; i++) {
-      await downloadAttachment(ctx, attachments[i], parentId);
-      if (i + 1 < attachments.length) await sleep(180);
+    const files = [];
+    const failed = [];
+    for (let i = 0; i < downloadable.length; i++) {
+      const att = downloadable[i];
+      setStatus(`Scarico ${i + 1}/${downloadable.length}…`);
+      try {
+        const data = await fetchAttachmentData(ctx, att, parentId);
+        files.push({
+          name: data.fileName || att.fileName || `${att.id}.bin`,
+          bytes: data.bytes,
+          date: att.date || null,
+        });
+      } catch (e) {
+        failed.push(att.fileName || att.id);
+        ctx.log && ctx.log(`allegato ZIP ${att.id}: ${e.message}`);
+      }
     }
+    if (!files.length) {
+      toast("Impossibile scaricare gli allegati per creare lo ZIP", "err", 4000);
+      return;
+    }
+    setStatus("Creo ZIP…");
+    const zipBytes = await buildZip(files);
+    triggerBlobDownload(zipBytes, zipName || "allegati.zip", "application/zip");
+    if (failed.length) {
+      toast(`Scaricato ${zipName}: ${files.length} file (${failed.length} non disponibili)`, "info", 4200);
+    } else {
+      toast(`Scaricato: ${zipName} (${files.length} file)`, "ok", 2600);
+    }
+  } catch (e) {
+    ctx.log && ctx.log(`creazione ZIP: ${e.message}`);
+    toast(`Errore creazione ZIP: ${e.message}`, "err", 4000);
   } finally {
-    if (btn) btn.disabled = false;
+    if (btn) {
+      if (origChildren) {
+        clear(btn);
+        for (const c of origChildren) btn.appendChild(c);
+      }
+      btn.disabled = false;
+    }
+  }
+}
+
+function dataUriToItem(dataUri, alt = "") {
+  const m = /^data:(image\/[^;]+);base64,([a-z0-9+/=\s]+)$/i.exec(String(dataUri || "").trim());
+  if (!m) return null;
+  const contentType = m[1].toLowerCase();
+  const rawExt = contentType.split("/")[1] || "png";
+  const ext = rawExt === "jpeg" ? "jpg" : rawExt.replace(/^x-/, "").split("+")[0];
+  const bytes = b64ToBytes(m[2]);
+  const cleanAlt = String(alt || "")
+    .trim()
+    .replace(/[^A-Za-z0-9_-]+/g, "_")
+    .replace(/^_+|_+$/g, "");
+  return {
+    bytes,
+    contentType,
+    fileName: `${cleanAlt || "immagine"}.${ext}`,
+  };
+}
+
+function openInlineImagePreview(imgEl, item) {
+  if (!item || !item.bytes) return;
+  const dlg = document.getElementById("attDlg");
+  if (!dlg) return;
+  ++previewSeq;
+  revokePreviewUrl();
+  clear(dlg);
+  const url = URL.createObjectURL(new Blob([item.bytes], { type: item.contentType || "image/png" }));
+  activePreviewUrl = url;
+  const title = item.fileName || (imgEl && imgEl.alt) || "Immagine";
+  const ext = fileExtLabel({ fileName: title, contentType: item.contentType || "image/png" });
+  const openTabBtn = h("button", { class: "btn btn-small", title: "Apri l'immagine in una nuova scheda", onclick: () => window.open(url, "_blank", "noopener") }, icon("external"), "Apri in scheda");
+  const dlBtn = h("button", { class: "btn btn-small btn-primary", onclick: () => triggerBlobDownload(item.bytes, title, item.contentType || "image/png") }, icon("download"), "Scarica");
+  const closeBtn = h("button", { class: "btn btn-icon", title: "Chiudi (Esc)", onclick: () => { revokePreviewUrl(); dlg.close(); } }, icon("close"));
+  dlg.appendChild(
+    h("div", { class: "dlg-h att-dlg-h" },
+      h("span", { class: `att-ext ${fileExtClass(ext)}` }, ext),
+      h("h2", { class: "att-dlg-title", title }, title),
+      h("span", { class: "hint" }, fmtBytes(item.bytes.byteLength)),
+      h("div", { class: "att-dlg-actions" }, openTabBtn, dlBtn, closeBtn)));
+  dlg.appendChild(h("div", { class: "dlg-b att-viewer" }, h("div", { class: "att-img-wrap" }, h("img", { class: "att-img", src: activePreviewUrl, alt: title }))));
+  dlg.onclose = () => revokePreviewUrl();
+  if (!dlg.open) dlg.showModal();
+}
+
+function replaceImgWithFallback(img, label) {
+  if (!img || !img.isConnected) return;
+  const ph = document.createElement("span");
+  ph.className = "rt-img";
+  ph.textContent = label;
+  img.replaceWith(ph);
+}
+
+function matchCidAttachment(cid, cidName, alt, entryAtts, allAtts, usedIds) {
+  const cleanCid = String(cid || "").toLowerCase();
+  const cleanName = String(cidName || "").toLowerCase();
+  const cleanAlt = String(alt || "").trim().toLowerCase();
+  const stem = cleanName.replace(/\.[a-z0-9]{1,5}$/, "");
+  const ordered = [];
+  const seen = new Set();
+  for (const a of [...(entryAtts || []), ...(allAtts || [])]) {
+    if (!a || !a.id || seen.has(a.id) || a.url) continue;
+    seen.add(a.id);
+    ordered.push(a);
+  }
+  const exact = ordered.find((a) => {
+    const fn = String(a.fileName || "").trim().toLowerCase();
+    return fn && (fn === cleanCid || fn === cleanName || (cleanAlt && fn === cleanAlt));
+  });
+  if (exact) return exact;
+  if (stem.length >= 3) {
+    const partial = ordered.find((a) => {
+      const fn = String(a.fileName || "").trim().toLowerCase();
+      return fn && (fn.includes(stem) || cleanName.includes(fn.replace(/\.[a-z0-9]{1,5}$/, "")));
+    });
+    if (partial) return partial;
+  }
+  const isImgAtt = (a) => fileExtClass(fileExtLabel(a)) === "ext-img" || /^image\//i.test(String(a.contentType || ""));
+  const entryImgs = (entryAtts || []).filter((a) => a && !a.url && isImgAtt(a) && !usedIds.has(a.id));
+  if (entryImgs.length) return entryImgs[0];
+  if (!(entryAtts && entryAtts.length)) {
+    const allImgs = ordered.filter((a) => isImgAtt(a) && !usedIds.has(a.id));
+    if (allImgs.length === 1) return allImgs[0];
+  }
+  return null;
+}
+
+function bindHydratedImage(img, item, onOpen = null) {
+  if (!img || !img.isConnected) return;
+  delete img.dataset.rtLoading;
+  img.src = item.blobUrl;
+  img.title = "Clicca per ingrandire l'immagine";
+  img.onclick = (ev) => {
+    ev.preventDefault();
+    if (onOpen) onOpen();
+    else openInlineImagePreview(img, item);
+  };
+}
+
+function hydrateInlineImages(root, ctx, { entry = null, parentId = "", allAttachments = [] } = {}) {
+  if (!root) return;
+  const imgs = [...root.querySelectorAll("img.rt-inline-img")];
+  if (!imgs.length) return;
+  const usedCidAtts = new Set();
+
+  for (const img of imgs) {
+    const kind = img.dataset.rtKind;
+    if (kind === "data") {
+      const dataUrl = img.getAttribute("src") || "";
+      img.title = "Clicca per ingrandire l'immagine";
+      img.onclick = (ev) => {
+        ev.preventDefault();
+        const item = dataUriToItem(dataUrl, img.alt);
+        if (item) openInlineImagePreview(img, item);
+      };
+      continue;
+    }
+
+    if (kind === "hda") {
+      const path = img.dataset.rtPath || "";
+      if (!path || !ctx || !ctx.hda || typeof ctx.hda.fetchBinary !== "function") {
+        replaceImgWithFallback(img, img.alt ? `[immagine: ${img.alt}]` : "[immagine non disponibile]");
+        continue;
+      }
+      const key = `hda:${path}`;
+      if (inlineImgCache.has(key)) {
+        bindHydratedImage(img, inlineImgCache.get(key));
+        continue;
+      }
+      ctx.hda
+        .fetchBinary(path)
+        .then((res) => {
+          if (!img.isConnected) return;
+          const rawLast = (path.split("/").pop() || "").split("?")[0];
+          const isGuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(rawLast);
+          const cleanAlt = (img.alt || "").trim().replace(/[^A-Za-z0-9._-]+/g, "_").replace(/^_+|_+$/g, "");
+          const fileName = (isGuid && cleanAlt ? cleanAlt : rawLast) || cleanAlt || "immagine";
+          const contentType = sniffImageMime(res.bytes, res.contentType, fileName);
+          const ext = contentType.split("/")[1] || "png";
+          const cleanName = /\.[a-z0-9]{2,5}$/i.test(fileName) ? fileName : `${fileName}.${ext === "jpeg" ? "jpg" : ext}`;
+          const blobUrl = URL.createObjectURL(new Blob([res.bytes], { type: contentType }));
+          const cached = cacheInlineImage(key, { blobUrl, bytes: res.bytes, contentType, fileName: cleanName });
+          bindHydratedImage(img, cached);
+        })
+        .catch(() => {
+          replaceImgWithFallback(img, img.alt ? `[immagine: ${img.alt}]` : "[immagine non disponibile]");
+        });
+      continue;
+    }
+
+    if (kind === "ar") {
+      const path = img.dataset.rtPath || "";
+      if (!path || !ctx || !ctx.ar || typeof ctx.ar.requestBinary !== "function") {
+        replaceImgWithFallback(img, img.alt ? `[immagine: ${img.alt}]` : "[immagine non disponibile]");
+        continue;
+      }
+      const key = `ar:${path}`;
+      if (inlineImgCache.has(key)) {
+        bindHydratedImage(img, inlineImgCache.get(key));
+        continue;
+      }
+      ctx.ar
+        .requestBinary(path, { fileName: img.alt || "immagine.png" })
+        .then((res) => {
+          if (!img.isConnected) return;
+          const contentType = sniffImageMime(res.bytes, res.contentType, res.fileName || img.alt || "immagine.png");
+          const fileName = res.fileName || img.alt || "immagine.png";
+          const blobUrl = URL.createObjectURL(new Blob([res.bytes], { type: contentType }));
+          const cached = cacheInlineImage(key, { blobUrl, bytes: res.bytes, contentType, fileName });
+          bindHydratedImage(img, cached);
+        })
+        .catch(() => {
+          replaceImgWithFallback(img, img.alt ? `[immagine: ${img.alt}]` : "[immagine non disponibile]");
+        });
+      continue;
+    }
+
+    if (kind === "cid") {
+      const cid = img.dataset.rtCid || "";
+      const cidName = img.dataset.rtCidName || "";
+      const entryAtts = (entry && entry.attachmentItems) || [];
+      const matched = matchCidAttachment(cid, cidName, img.alt, entryAtts, allAttachments, usedCidAtts);
+      if (!matched) {
+        replaceImgWithFallback(img, img.alt || cidName ? `[immagine: ${img.alt || cidName}]` : "[immagine]");
+        continue;
+      }
+      usedCidAtts.add(matched.id);
+      const key = `cid:${parentId || ""}:${matched.id}`;
+      if (inlineImgCache.has(key)) {
+        bindHydratedImage(img, inlineImgCache.get(key), () => openAttachmentPreview(ctx, matched, parentId));
+        continue;
+      }
+      fetchAttachmentData(ctx, matched, parentId)
+        .then((data) => {
+          if (!img.isConnected) return;
+          const contentType = sniffImageMime(data.bytes, data.contentType, data.fileName);
+          const blobUrl = URL.createObjectURL(new Blob([data.bytes], { type: contentType }));
+          const cached = cacheInlineImage(key, { blobUrl, bytes: data.bytes, contentType, fileName: data.fileName });
+          bindHydratedImage(img, cached, () => openAttachmentPreview(ctx, matched, parentId));
+        })
+        .catch(() => {
+          replaceImgWithFallback(img, img.alt || cidName ? `[immagine: ${img.alt || cidName}]` : "[immagine non disponibile]");
+        });
+    }
   }
 }
 
@@ -284,7 +557,9 @@ async function openAttachmentPreview(ctx, att, parentId) {
       }
     } else if (isHtml) {
       const html = new TextDecoder("utf-8", { fatal: false }).decode(data.bytes);
-      viewer.appendChild(h("div", { class: "att-html" }, sanitizeHtml(html)));
+      const htmlBox = h("div", { class: "att-html" }, sanitizeHtml(html));
+      hydrateInlineImages(htmlBox, ctx, { parentId });
+      viewer.appendChild(htmlBox);
     } else if (isText) {
       const text = new TextDecoder("utf-8", { fatal: false }).decode(data.bytes);
       const copyBtn = h("button", { class: "btn btn-small", style: { justifySelf: "start" }, onclick: () => { navigator.clipboard.writeText(text); toast("Testo dell'allegato copiato", "ok", 1800); } }, icon("copy"), "Copia testo");
@@ -335,11 +610,12 @@ function ticketExportSection(full) {
     }, icon("download"), "Esporta storia (.txt)"));
 }
 
-function attachmentsSection(ctx, attachments, parentId) {
+function attachmentsSection(ctx, attachments, parentId, zipName) {
   if (!attachments || !attachments.length) return null;
+  const downloadableCount = attachments.filter((a) => a && !a.url).length;
   const dlAllBtn =
-    attachments.length > 1
-      ? h("button", { class: "btn btn-small", title: "Scarica tutti gli allegati", onclick: () => downloadAllAttachments(ctx, attachments, parentId, dlAllBtn) }, icon("download"), `Scarica tutti (${attachments.length})`)
+    attachments.length > 1 && downloadableCount > 0
+      ? h("button", { id: "downloadZipBtn", class: "btn btn-small", title: "Scarica tutti gli allegati in un unico file .zip", onclick: () => downloadAllAttachments(ctx, attachments, parentId, dlAllBtn, zipName) }, icon("download"), `Scarica ZIP (${downloadableCount})`)
       : null;
 
   return h("section", { class: "att-box", "aria-label": "Allegati" },
@@ -519,10 +795,11 @@ function faqFacts(row, extraFacts = []) {
   return F.length ? h("dl", { class: "facts" }, F.map(([k, v]) => h("div", { class: "fact" }, h("dt", null, k), h("dd", null, v)))) : null;
 }
 
-function bodyOf(entry) {
+function bodyOf(ctx, entry, parentId, allAttachments, source = "touch") {
   const box = h("div", { class: "msg-b" });
   if (entry.html) {
-    box.appendChild(sanitizeHtml(entry.html));
+    box.appendChild(sanitizeHtml(entry.html, document, { source }));
+    hydrateInlineImages(box, ctx, { entry, parentId, allAttachments });
     return box;
   }
   const { main, quoted } = splitQuoted(entry.text);
@@ -557,7 +834,7 @@ function messageAttachmentsEl(ctx, e, parentId, allAttachments) {
   return null;
 }
 
-function entryEl(ctx, e, parentId, allAttachments) {
+function entryEl(ctx, e, parentId, allAttachments, source = "touch") {
   let cls = "msg " + (e.role || "operator");
   let role = ROLE_LABEL[e.role] || "Operatore";
   if (e.kind === "request") { cls += " request customer"; role = "Richiesta iniziale"; }
@@ -584,7 +861,7 @@ function entryEl(ctx, e, parentId, allAttachments) {
         secondLvlTag ? h("span", { class: "tag-mini", title: "Scambio con secondo livello / altro reparto" }, secondLvlTag) : null,
         e.internal ? h("span", { class: "tag-mini", title: "Non visibile al cliente" }, icon("lock"), " interna") : null,
         e.date ? h("span", { class: "at", title: e.date.toLocaleString("it-IT") }, fmtDateTime(e.date)) : null),
-      bodyOf(e),
+      bodyOf(ctx, e, parentId, allAttachments, source),
       e.truncated ? h("div", { class: "trunc" }, "Testo troncato dal portale: aprilo in Touch per leggerlo tutto.") : null,
       messageAttachmentsEl(ctx, e, parentId, allAttachments)));
 }
@@ -599,7 +876,13 @@ export function renderReader(ctx, full, { fromArchive = null } = {}) {
   const attachments = full.attachments || [];
   const isKb = isKbRow(full.id, row, full);
   const isFaq = isFaqRow(full.id, row, full);
+  const source = full.source || (row && row.source) || (isKb ? "kb" : isFaq ? "faq" : "touch");
   const parentId = isKb ? full.kbId || kbNumericId(full.id) : isFaq ? full.faqId || faqNumericId(full.id) : full.id;
+  const zipName = attachmentsZipFilename({
+    id: isKb ? row.code || parentId : isFaq ? row.code || parentId : full.id,
+    source,
+    label: row && row.code,
+  });
 
   el.appendChild(header(ctx, full.id, row, full));
 
@@ -608,7 +891,7 @@ export function renderReader(ctx, full, { fromArchive = null } = {}) {
   const factsEl = isKb ? kbFacts(row, full.extraFacts) : isFaq ? faqFacts(row, full.extraFacts) : facts(row, full.ticket, full.extraFacts);
   if (factsEl) body.appendChild(factsEl);
   if (!isKb && !isFaq) body.appendChild(ticketExportSection(full));
-  const attBox = attachmentsSection(ctx, attachments, parentId);
+  const attBox = attachmentsSection(ctx, attachments, parentId, zipName);
   if (attBox) body.appendChild(attBox);
 
   if (isKb && full.related && full.related.length) {
@@ -640,7 +923,7 @@ export function renderReader(ctx, full, { fromArchive = null } = {}) {
     let list = entries.filter((e) => ui.showInternal || !e.internal);
     if (!isKb && !isFaq && ui.newestFirst) list = list.slice().reverse();
     if (!list.length) tl.appendChild(h("div", { class: "empty-state" }, "Nessun contenuto."));
-    for (const e of list) tl.appendChild(entryEl(ctx, e, parentId, attachments));
+    for (const e of list) tl.appendChild(entryEl(ctx, e, parentId, attachments, source));
     const words = tokens(search.value);
     const hits = highlight(tl, highlightPatterns(words.length ? words : tokens(activeQuery)));
     if (search.value.trim()) search.title = hits ? `${hits} occorrenze` : "Nessuna occorrenza";

@@ -57,11 +57,19 @@ export function makeTransport(opts = {}) {
   const sendMessage = opts.sendMessage || ((m) => chrome.runtime.sendMessage(m));
   const worked = { direct: 0, proxy: 0 }; // risposte buone per ciascuna strada in questa sessione
 
-  function looksLikeLogin(res, text) {
+  function b64ToBytes(b64) {
+    const clean = String(b64 || "").replace(/\s+/g, "");
+    const bin = atob(clean);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  }
+
+  function looksLikeLogin(res, text = "") {
     if (res.status === 401 || res.status === 403) return true;
     if (res.redirected && /login|logon|signin|account\/log/i.test(res.url || "")) return true;
     const ct = res.contentType || "";
-    if (/text\/html/i.test(ct) && /<form[^>]+(login|logon)|type=["']?password/i.test(text.slice(0, 20000))) return true;
+    if (/text\/html/i.test(ct) && /<form[^>]+(login|logon)|type=["']?password/i.test(String(text).slice(0, 20000))) return true;
     return false;
   }
 
@@ -78,12 +86,32 @@ export function makeTransport(opts = {}) {
     return { status: res.status, url: res.url, redirected: res.redirected, contentType: res.headers.get("content-type") || "", text };
   }
 
+  async function directBinary(req) {
+    const res = await fetchImpl(base + req.path, {
+      method: "GET",
+      credentials: "include",
+      cache: "no-store",
+      signal: req.signal,
+    });
+    const bytes = new Uint8Array(await res.arrayBuffer());
+    return { status: res.status, url: res.url, redirected: res.redirected, contentType: res.headers.get("content-type") || "", bytes };
+  }
+
   async function viaProxy(req) {
     if (!inExtension() && !opts.sendMessage) throw new AuthError();
     // la scheda di Touch completa comunque la sua richiesta, ma chi l'ha chiesta smette di aspettarla
-    const out = await abortable(sendMessage({ type: "hda-proxy", req: { path: req.path, method: req.method, body: req.body } }), req.signal);
+    const out = await abortable(sendMessage({ type: "hda-proxy", req: { path: req.path, method: req.method, body: req.body, binary: !!req.binary } }), req.signal);
     if (!out || out.error === "no-tab") throw new AuthError("Nessuna scheda HDA TOUCH aperta: aprila, accedi e riprova.");
     if (out.error) throw new HdaError(out.error);
+    if (req.binary) {
+      return {
+        status: out.status,
+        url: out.url,
+        redirected: out.redirected,
+        contentType: out.contentType || "",
+        bytes: typeof out.base64 === "string" ? b64ToBytes(out.base64) : new Uint8Array(0),
+      };
+    }
     return out;
   }
 
@@ -165,8 +193,57 @@ export function makeTransport(opts = {}) {
     return data;
   }
 
+  /**
+   * Scarica una risorsa binaria (es. immagine incollata Image/InlineImage/<guid>) in sola lettura,
+   * provando prima la strada attiva e ripiegando sull'altra se la sessione non viene vista.
+   */
+  async function requestBinary({ path, signal } = {}) {
+    const t0 = Date.now();
+    const canProxy = inExtension() || !!opts.sendMessage;
+    const ways = mode === "proxy" ? ["proxy", "direct"] : canProxy ? ["direct", "proxy"] : ["direct"];
+    let res = null;
+    let used = null;
+    let isAuth = false;
+    let proxyError = null;
+    const binReq = { path, method: "GET", binary: true, signal };
+    for (const way of ways) {
+      let r;
+      try {
+        r = way === "direct" ? await directBinary(binReq) : await viaProxy(binReq);
+      } catch (e) {
+        if (e.name === "AbortError") throw e;
+        if (way === "proxy") proxyError = e;
+        if (way === "direct" && !inExtension() && !opts.sendMessage) throw new HdaError("Portale non raggiungibile: " + e.message);
+        continue;
+      }
+      res = r;
+      used = way;
+      isAuth = looksLikeLogin(r, "") || /text\/html/i.test(r.contentType || "");
+      if (!isAuth && r.status < 400) break;
+      if (!isAuth && r.status >= 400) break;
+    }
+    if (!res) {
+      if (proxyError instanceof AuthError) throw proxyError;
+      throw proxyError || new HdaError("Portale non raggiungibile");
+    }
+    if (!isAuth && res.status < 400) {
+      worked[used] += 1;
+      if (used !== mode) {
+        log(`da ora le richieste a Touch passano ${used === "proxy" ? "dalla scheda di HDA TOUCH" : "direttamente"}`);
+        mode = used;
+        onModeChange(mode);
+      }
+    }
+    log(`GET ${String(path || "").split("?")[0]} → ${res.status} (${Date.now() - t0} ms, ${used})`);
+    if (isAuth) throw new AuthError();
+    if (res.status >= 400) throw new HdaError(`Il portale ha risposto ${res.status}`, { status: res.status, path });
+    if (!res.bytes || !res.bytes.byteLength) throw new HdaError("Contenuto immagine vuoto", { path });
+    return { bytes: res.bytes, contentType: res.contentType || "" };
+  }
+
   return {
     request,
+    requestBinary,
     get mode() { return mode; },
     set mode(m) { mode = m; },
     base,

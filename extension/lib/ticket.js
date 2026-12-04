@@ -1,7 +1,7 @@
 // Ticket completo: dati, richiesta, conversazione, soluzione, allegati → una sola timeline ordinata.
 
 import { parseMsDate, fmtDateTime, norm, ticketNumber, ticketIdVariants, isLegacyTicketNumber, isTouchNativeId } from "./util.js";
-import { htmlToText, cleanText, isProbablyHtml, unescapeIfEscapedHtml } from "./richtext.js";
+import { htmlToText, cleanText, isProbablyHtml, unescapeIfEscapedHtml, hasHtmlImages } from "./richtext.js";
 import { guessMimeFromName } from "./hda.js";
 import { statusInfo } from "./statuses.js";
 import { buildArTicket } from "./ar.js";
@@ -136,7 +136,7 @@ export function buildTimeline({ ticket = {}, row = {}, items = [], attachments =
   const problemHtml = ticket.ProblemHTML || "";
   const problemText = problemHtml ? htmlToText(problemHtml) : cleanText(ticket.Problem || row.problem || "");
   const reqDate = parseMsDate(ticket.Date) || row.date || null;
-  if (problemText || incidentAtts.length) {
+  if (problemText || hasHtmlImages(problemHtml) || incidentAtts.length) {
     out.push({
       kind: "request",
       date: reqDate,
@@ -156,14 +156,15 @@ export function buildTimeline({ ticket = {}, row = {}, items = [], attachments =
   const ph = head(problemText);
   const msgs = items
     .map((it) => (it && it.role ? it : normalizeItem(it)))
-    .filter((m) => m.text || m.attachments || (m.id && byParentId.has(m.id)))
+    .filter((m) => m.text || hasHtmlImages(m.html) || m.attachments || (m.id && byParentId.has(m.id)))
     .sort((a, b) => (a.date ? a.date.getTime() : 0) - (b.date ? b.date.getTime() : 0));
   for (const m of msgs) {
     const h = head(m.text);
     const msgAtts = (m.id && byParentId.get(m.id)) || m.attachmentItems || [];
-    if (ph && h && !msgAtts.length && (m.creation || m.role === "system") && (ph.startsWith(h.slice(0, 120)) || h.startsWith(ph.slice(0, 120)))) continue;
+    const hasImg = hasHtmlImages(m.html);
+    if (ph && h && !msgAtts.length && !hasImg && (m.creation || m.role === "system") && (ph.startsWith(h.slice(0, 120)) || h.startsWith(ph.slice(0, 120)))) continue;
     const key = h + "|" + (m.date ? Math.round(m.date.getTime() / 60000) : "");
-    if (seen.has(key) && !msgAtts.length) continue;
+    if (seen.has(key) && !msgAtts.length && !hasImg) continue;
     seen.add(key);
     out.push({
       kind: "message",
@@ -174,7 +175,7 @@ export function buildTimeline({ ticket = {}, row = {}, items = [], attachments =
   }
   const solHtml = ticket.SolutionHTML || "";
   const solText = solHtml ? htmlToText(solHtml) : cleanText(ticket.Solution || "");
-  if (solText) {
+  if (solText || hasHtmlImages(solHtml)) {
     out.push({
       kind: "solution",
       date: parseMsDate(ticket.ClosureDate) || null,
@@ -441,7 +442,7 @@ export function formatTicketTxt(full, { exportedAt = new Date() } = {}) {
     if (msgAtts) lines.push(kv("Allegati messaggio", msgAtts));
     lines.push(SEP_LIGHT);
 
-    const body = cleanText(e.text || (e.html ? htmlToText(e.html) : "")) || "(nessun testo)";
+    const body = cleanText(e.text || (e.html ? htmlToText(e.html) : "")) || (hasHtmlImages(e.html) ? "[Immagine incollata nel messaggio]" : "(nessun testo)");
     lines.push(body);
     if (e.truncated) lines.push("", "[Nota: testo troncato dal portale in modalità elenco]");
     lines.push("");

@@ -257,7 +257,32 @@ export function makeHda(transport, opts = {}) {
       );
       return parsePreviewAttachmentResponse(raw, { contentType: mime, fileName: cleanName });
     },
+
+    /** Scarica un'immagine o risorsa binaria del portale Touch (es. Image/InlineImage/<guid>). */
+    async fetchBinary(path, signal) {
+      if (typeof transport.requestBinary === "function") {
+        return await transport.requestBinary({ path, signal });
+      }
+      const text = await transport.request({ path, method: "GET", expect: "text", signal });
+      return { bytes: new TextEncoder().encode(String(text || "")), contentType: "" };
+    },
   };
+}
+
+/** Riconosce il formato immagine dai byte iniziali (magic header), poi da header o nome file. */
+export function sniffImageMime(bytes, declared = "", fileName = "") {
+  const b = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes || 0);
+  if (b.length >= 8 && b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47) return "image/png";
+  if (b.length >= 3 && b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff) return "image/jpeg";
+  if (b.length >= 6 && b[0] === 0x47 && b[1] === 0x49 && b[2] === 0x46 && b[3] === 0x38) return "image/gif";
+  if (b.length >= 12 && b[0] === 0x52 && b[1] === 0x49 && b[2] === 0x46 && b[3] === 0x46 && b[8] === 0x57 && b[9] === 0x45 && b[10] === 0x42 && b[11] === 0x50) return "image/webp";
+  if (b.length >= 2 && b[0] === 0x42 && b[1] === 0x4d) return "image/bmp";
+  if (b.length >= 4 && b[0] === 0x00 && b[1] === 0x00 && b[2] === 0x01 && b[3] === 0x00) return "image/x-icon";
+  if (b.length >= 4 && ((b[0] === 0x49 && b[1] === 0x49 && b[2] === 0x2a && b[3] === 0x00) || (b[0] === 0x4d && b[1] === 0x4d && b[2] === 0x00 && b[3] === 0x2a))) return "image/tiff";
+  const dec = String(declared || "").split(";")[0].trim().toLowerCase();
+  if (/^image\/(png|jpe?g|gif|webp|bmp|x-icon|vnd\.microsoft\.icon|tiff?|avif)$/.test(dec)) return dec;
+  const g = guessMimeFromName(fileName);
+  return /^image\//.test(g) && g !== "image/svg+xml" ? g : "image/png";
 }
 
 export function guessMimeFromName(name = "") {

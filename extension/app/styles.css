@@ -1545,6 +1545,33 @@ select.input option { background: var(--surface); color: var(--text); }
 .msg-b blockquote { margin: .5em 0; padding-left: 12px; border-left: 3px solid var(--line-strong); color: var(--muted); }
 .msg-b pre { white-space: pre-wrap; background: var(--input-bg); border: 1px solid var(--line); padding: 8px 10px; border-radius: 8px; }
 .rt-img { color: var(--faint); font-style: italic; font-size: 12.5px; }
+.msg-b img.rt-inline-img,
+.att-html img.rt-inline-img {
+  display: inline-block;
+  vertical-align: middle;
+  max-width: 100%;
+  max-height: 540px;
+  height: auto;
+  margin: 6px 2px;
+  border-radius: 8px;
+  border: 1px solid var(--line-strong);
+  background: #f8fafc;
+  cursor: zoom-in;
+  transition: border-color .15s, box-shadow .15s, opacity .15s;
+}
+.msg-b img.rt-inline-img:hover,
+.att-html img.rt-inline-img:hover {
+  border-color: var(--accent);
+  box-shadow: 0 4px 16px rgba(37, 99, 235, .28);
+}
+img.rt-inline-img[data-rt-loading="1"] {
+  width: 180px;
+  height: 44px;
+  background: var(--hover-tint);
+  border-style: dashed;
+  opacity: .55;
+  cursor: progress;
+}
 .rt-ticket { font-weight: 650; color: var(--accent-link); border-bottom: 1px dashed var(--accent-border); }
 .quoted-toggle { margin-top: 8px; }
 .quoted { margin-top: 8px; padding: 8px 12px; border-left: 3px solid var(--line-strong); color: var(--muted); font-size: 13px; background: var(--quoted-bg); border-radius: 0 8px 8px 0; }
