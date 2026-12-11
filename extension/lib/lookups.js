@@ -18,12 +18,35 @@ export function makeLookups(hda, { kvGet, kvSet, log = () => {} }) {
     catalogItems: new Map(),
     catalogFolders: new Map(),
   };
-  const loaded = { groups: false, users: false, catalog: false, services: false, catalogItems: false, catalogFolders: false };
+  const loaded = { groups: false, users: false, userGroups: false, catalog: false, services: false, catalogItems: false, catalogFolders: false };
+  const groupMembers = new Map(); // groupId → Set<userId>
+  let relUserGroupOk = null;
   let fullAt = 0; // quando sono stati caricati gli elenchi completi (resta valido 7 giorni)
   const inflight = {}; // un solo caricamento alla volta per elenco (si scrive mentre carica)
   const failed = {}; // elenchi non disponibili: non si riprova a ogni tasto
   let dirty = false;
   let saveTimer = null;
+
+  function addUserGroup(userId, groupId) {
+    const uid = String(userId || "").trim();
+    const gid = String(groupId || "").trim();
+    if (!uid || !gid || uid === gid || /^G\d/i.test(uid)) return;
+    let set = groupMembers.get(gid);
+    if (!set) {
+      set = new Set();
+      groupMembers.set(gid, set);
+    }
+    set.add(uid);
+    const prev = lists.users.get(uid);
+    if (prev) {
+      const groups = Array.isArray(prev.groups) ? prev.groups.slice() : [];
+      if (!groups.includes(gid)) {
+        groups.push(gid);
+        lists.users.set(uid, { ...prev, groups });
+        dirty = true;
+      }
+    }
+  }
 
   function add(kind, id, label, extra = {}) {
     if (!id || !label || !lists[kind]) return;
@@ -32,6 +55,22 @@ export function makeLookups(hda, { kvGet, kvSet, log = () => {} }) {
     if (!sid || !lbl) return;
     const m = lists[kind];
     const prev = m.get(sid);
+    if (kind === "users") {
+      const gSet = new Set([
+        ...(prev && Array.isArray(prev.groups) ? prev.groups : []),
+        ...(Array.isArray(extra.groups) ? extra.groups : []),
+      ]);
+      const defG = String(extra.defaultGroupId || (prev && prev.defaultGroupId) || "").trim();
+      if (defG) gSet.add(defG);
+      const mergedGroups = [...gSet];
+      const changed = !prev || prev.label !== lbl || (defG && defG !== (prev.defaultGroupId || "")) || (mergedGroups.length !== ((prev.groups && prev.groups.length) || 0));
+      if (changed) {
+        m.set(sid, { id: sid, ...prev, ...extra, label: lbl, ...(defG ? { defaultGroupId: defG } : {}), ...(mergedGroups.length ? { groups: mergedGroups } : {}) });
+        dirty = true;
+      }
+      for (const gid of mergedGroups) addUserGroup(sid, gid);
+      return;
+    }
     if (!prev || prev.label !== lbl) {
       m.set(sid, { id: sid, label: lbl, ...prev, ...extra, label: lbl });
       dirty = true;
@@ -54,29 +93,43 @@ export function makeLookups(hda, { kvGet, kvSet, log = () => {} }) {
   async function restore() {
     const saved = await kvGet("lookups", null);
     if (!saved) return;
-    for (const k of Object.keys(lists)) for (const x of saved[k] || []) lists[k].set(String(x.id), x);
+    for (const k of Object.keys(lists)) {
+      for (const x of saved[k] || []) {
+        lists[k].set(String(x.id), x);
+        if (k === "users") {
+          if (x.defaultGroupId) addUserGroup(x.id, x.defaultGroupId);
+          if (Array.isArray(x.groups)) for (const gid of x.groups) addUserGroup(x.id, gid);
+        }
+      }
+    }
     if (saved.full && Date.now() - (saved.full.at || 0) < 7 * DAY) {
       Object.assign(loaded, saved.full.loaded || {});
       fullAt = saved.full.at;
     }
   }
 
-  /** Raccoglie gruppi, persone e clienti dalle righe dei risultati */
+  /** Raccoglie gruppi, persone, appartenenze e clienti dalle righe dei risultati */
   function harvest(rows) {
     for (const r of rows) {
       add("groups", r.ownerGroupId, r.ownerGroup);
-      add("users", r.ownerUserId, r.ownerUser);
-      if (r.assignedId && r.assigned) add(/^G/.test(r.assignedId) ? "groups" : "users", r.assignedId, r.assigned);
+      add("groups", r.assignedGroupId, r.assignedGroup);
+      add("users", r.ownerUserId, r.ownerUser, r.ownerGroupId ? { groups: [r.ownerGroupId] } : {});
+      if (r.ownerUserId && r.ownerGroupId) addUserGroup(r.ownerUserId, r.ownerGroupId);
+      if (r.assignedId && r.assigned) {
+        add(/^G/.test(r.assignedId) ? "groups" : "users", r.assignedId, r.assigned, !/^G/.test(r.assignedId) && r.assignedGroupId ? { groups: [r.assignedGroupId] } : {});
+      }
+      if (r.assignedId && !/^G/.test(r.assignedId) && r.assignedGroupId) addUserGroup(r.assignedId, r.assignedGroupId);
       if (r.accountId) add("accounts", r.accountId, r.account, { code: r.customerCode || "" });
     }
     scheduleSave();
   }
 
-  async function tryProjection(entities, columns, limit) {
+  async function tryProjection(entities, columns, limit, signal) {
     for (const e of entities) {
       try {
-        return await hda.projection(e, [], columns, limit);
+        return await hda.projection(e, [], columns, limit, signal);
       } catch (err) {
+        if (err && (err.name === "AbortError" || err.name === "AuthError")) throw err;
         log(`elenco ${e}: ${err.message}`);
       }
     }
@@ -119,10 +172,20 @@ export function makeLookups(hda, { kvGet, kvSet, log = () => {} }) {
         ok = true;
       }
     } else if (kind === "users") {
-      const rows = await tryProjection(["User", "Users"], ["ID", "FullName", "Active"], 30000);
+      let rows = await tryProjection(["User", "Users"], ["ID", "FullName", "Active", "DefaultUserGroupID"], 30000);
       if (rows && rows.length) {
-        rows.forEach((r) => add("users", r.ID, r.FullName, { inactive: r.Active === false }));
+        rows.forEach((r) => {
+          const defG = String(r.DefaultUserGroupID || "").trim();
+          add("users", r.ID, r.FullName || r.ID, { inactive: r.Active === false, defaultGroupId: defG });
+        });
+        loaded.userGroups = true;
         ok = true;
+      } else {
+        rows = await tryProjection(["User", "Users"], ["ID", "FullName", "Active"], 30000);
+        if (rows && rows.length) {
+          rows.forEach((r) => add("users", r.ID, r.FullName, { inactive: r.Active === false }));
+          ok = true;
+        }
       }
     } else if (kind === "catalog") {
       const rows = await tryProjection(["CatalogItem", "CatalogItems"], ["ID", "Description", "Code"], 10000);
@@ -256,10 +319,114 @@ export function makeLookups(hda, { kvGet, kvSet, log = () => {} }) {
     return [...found.map((r) => lists.accounts.get(String(r.ID))), ...local].filter((x) => x && !ids.has(x.id) && ids.add(x.id)).slice(0, 30);
   }
 
+  async function usersOfGroups(groupIds, { currentUserId = "", defaultGroupId = "", signal } = {}) {
+    const want = [...new Set((groupIds || []).map((g) => String((g && typeof g === "object" ? g.id : g) || "").trim()).filter(Boolean))];
+    if (!want.length) return { allIds: [], activeIds: [] };
+
+    if (typeof hda.projection === "function") {
+      try {
+        const cond = want.length > 1
+          ? [{ property: "DefaultUserGroupID", op: "in", value: want.join("|") }]
+          : [{ property: "DefaultUserGroupID", op: "eq", value: want[0] }];
+        let defRows = null;
+        try {
+          defRows = await hda.projection("User", cond, ["ID", "FullName", "Active", "DefaultUserGroupID"], 2000, signal);
+        } catch (e) {
+          if (e && (e.name === "AbortError" || e.name === "AuthError")) throw e;
+          if (want.length > 1) {
+            const per = await Promise.all(
+              want.map((gid) => hda.projection("User", [{ property: "DefaultUserGroupID", op: "eq", value: gid }], ["ID", "FullName", "Active", "DefaultUserGroupID"], 1000, signal).catch(() => [])),
+            );
+            defRows = per.flat();
+          }
+        }
+        if (Array.isArray(defRows)) {
+          for (const r of defRows) {
+            const defG = String(r.DefaultUserGroupID || "").trim();
+            add("users", r.ID, r.FullName || r.ID, { inactive: r.Active === false, defaultGroupId: defG });
+            if (defG) addUserGroup(r.ID, defG);
+          }
+        }
+      } catch (e) {
+        if (e && (e.name === "AbortError" || e.name === "AuthError")) throw e;
+        log(`operatori del gruppo (DefaultUserGroupID): ${e.message}`);
+      }
+
+      if (relUserGroupOk !== false) {
+        try {
+          const relCond = want.length === 1
+            ? [{ property: "Relations.UserGroup.ID", op: "eq", value: want[0] }]
+            : [{ property: "Relations.UserGroup.ID", op: "in", value: want.join("|") }];
+          const relRows = await hda.projection("User", relCond, ["ID", "FullName", "Active", "DefaultUserGroupID"], 2000, signal);
+          relUserGroupOk = true;
+          if (Array.isArray(relRows)) {
+            for (const r of relRows) {
+              const defG = String(r.DefaultUserGroupID || "").trim();
+              add("users", r.ID, r.FullName || r.ID, {
+                inactive: r.Active === false,
+                defaultGroupId: defG,
+                groups: want.length === 1 ? [want[0]] : [],
+              });
+              if (want.length === 1) addUserGroup(r.ID, want[0]);
+            }
+          }
+        } catch (e) {
+          if (e && (e.name === "AbortError" || e.name === "AuthError")) throw e;
+          relUserGroupOk = false;
+          log(`relazione gruppi utente: ${e.message}`);
+        }
+      }
+    }
+
+    const collect = () => {
+      const ids = new Set();
+      for (const gid of want) {
+        const mem = groupMembers.get(gid);
+        if (mem) for (const uid of mem) ids.add(uid);
+      }
+      for (const u of lists.users.values()) {
+        if (!u || !u.id || /^G\d/i.test(u.id)) continue;
+        if (u.defaultGroupId && want.includes(u.defaultGroupId)) ids.add(u.id);
+        if (Array.isArray(u.groups) && u.groups.some((g) => want.includes(g))) ids.add(u.id);
+      }
+      const cur = String(currentUserId || "").trim();
+      const curG = String(defaultGroupId || "").trim();
+      if (cur && curG && want.includes(curG) && !/^G\d/i.test(cur)) ids.add(cur);
+      return [...ids];
+    };
+
+    let matched = collect();
+    if (!matched.length && !loaded.userGroups) {
+      await loadFull("users");
+      matched = collect();
+    }
+
+    const curId = String(currentUserId || "").trim();
+    matched.sort((a, b) => {
+      const aMe = curId && a === curId ? 0 : 1;
+      const bMe = curId && b === curId ? 0 : 1;
+      if (aMe !== bMe) return aMe - bMe;
+      const ua = lists.users.get(a);
+      const ub = lists.users.get(b);
+      const ia = ua && ua.inactive ? 1 : 0;
+      const ib = ub && ub.inactive ? 1 : 0;
+      if (ia !== ib) return ia - ib;
+      return a.localeCompare(b);
+    });
+
+    const activeIds = matched.filter((id) => {
+      const u = lists.users.get(id);
+      return !(u && u.inactive);
+    });
+    scheduleSave();
+    return { allIds: matched, activeIds: activeIds.length ? activeIds : matched };
+  }
+
   return {
     restore,
     harvest,
     loadFull,
+    usersOfGroups,
     searchAccounts,
     all(kind) {
       return lists[kind] ? [...lists[kind].values()] : [];

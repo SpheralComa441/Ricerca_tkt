@@ -433,9 +433,16 @@ export function renderSidebar(ctx) {
   el.appendChild(section("status", "Stato", n("statuses"), ui.openSections.status ?? true, statusBlock(ctx), ctx));
 
   const me = ctx.hda.currentUserId;
-  el.appendChild(section("people", "Gruppi e persone", n("ownerGroups", "assigned", "ownerUsers", "modifiedBy"), ui.openSections.people ?? true, [
+  const myGroupId = S.caps && S.caps.defaultGroupId;
+  el.appendChild(section("people", "Gruppi e persone", n("ownerGroups", "participatingGroups", "assigned", "ownerUsers", "modifiedBy"), ui.openSections.people ?? true, [
     field("Gruppo di lavoro (Gruppo owner)", tokenInput({ values: f.ownerGroups, placeholder: "es. Paghe Infinity…", onChange: (v) => ctx.setFilter("ownerGroups", v), search: (q) => ctx.lookups.search("groups", q) }),
       "Il «Gruppo owner» del ticket in Touch."),
+    field("Gruppo partecipante", tokenInput({ values: f.participatingGroups, placeholder: "es. Paghe Infinity…", onChange: (v) => ctx.setFilter("participatingGroups", v), search: (q) => ctx.lookups.search("groups", q) }),
+      h("div", { class: "hint-row" },
+        h("span", null, "Ticket a cui il gruppo ha partecipato (owner, in carico o lavorati dai suoi operatori)."),
+        myGroupId
+          ? h("button", { type: "button", class: "linkbtn", onclick: () => ctx.setFilter("participatingGroups", [{ id: myGroupId, label: ctx.lookups.label("groups", myGroupId) || myGroupId }]) }, "Il mio gruppo")
+          : null)),
     field("Assegnato a (in carico ora)", tokenInput({ values: f.assigned, placeholder: "Operatore o gruppo…", onChange: (v) => ctx.setFilter("assigned", v), search: (q) => ctx.lookups.search("people", q) }),
       h("div", { class: "hint-row" },
         h("span", null, "Chi ha in lavorazione il ticket adesso (operatore o gruppo)."),

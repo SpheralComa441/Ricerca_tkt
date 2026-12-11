@@ -53,7 +53,8 @@ SAMPLE_PNG = make_sample_png()
 SAMPLE_PNG_B64 = base64.b64encode(SAMPLE_PNG).decode("ascii")
 
 INC_MAP = {
-    "c0": "Account.AccountCode", "c1": "Account.CompanyName", "c9": "AssignedUserID", "c10": "AssignedUser.FullName",
+    "c0": "Account.AccountCode", "c1": "Account.CompanyName", "c7": "AssignedUserGroup.Description", "c8": "AssignedUserGroupID",
+    "c9": "AssignedUserID", "c10": "AssignedUser.FullName",
     "c14": "CLASSCLI", "c16": "Contact.FirstName", "c17": "Contact.LastName", "c19": "CTITMDESC", "c20": "Date",
     "c23": "ID", "c26": "LastChange", "c28": "NextExpirationDate", "c35": "OwnerUser.FullName",
     "c36": "OwnerUserGroup.Description", "c37": "OwnerUserGroupID", "c38": "OwnerUserID", "c40": "Problem",
@@ -79,7 +80,8 @@ FAQ_MAP = {
 
 rnd = random.Random(42)
 GROUPS = [("G100", "Paghe Infinity"), ("G200", "Contabilità Ad Hoc"), ("G300", "Presenze e HR"), ("G400", "Fatturazione elettronica")]
-USERS = [("U1", "Laura Verdi"), ("U2", "Paolo Neri"), ("U3", "Giulia Galli"), ("U4", "Marco Fontana"), ("U5", "Sara Conti")]
+USERS = [("U1", "Laura Verdi", "G100"), ("U2", "Paolo Neri", "G100"), ("U3", "Giulia Galli", "G200"), ("U4", "Marco Fontana", "G300"), ("U5", "Sara Conti", "G400")]
+USER_GROUP_OF = {uid: gid for uid, _, gid in USERS}
 ACCOUNTS = [("A1", "Alfa Meccanica Srl", "100234", "Brescia"), ("A2", "Beta Servizi Spa", "100877", "Milano"),
             ("A3", "Studio Gamma", "101552", "Lodi"), ("A4", "Delta Logistica Srl", "102001", "Bergamo"), ("A5", "Epsilon Coop", "103310", "Cremona")]
 CONTACTS = [("C1", "Anna", "Bianchi"), ("C2", "Luca", "Ferrari"), ("C3", "Elena", "Russo"), ("C4", "Davide", "Colombo")]
@@ -122,11 +124,34 @@ for i in range(60):
         "Date": opened, "LastChange": min(last, NOW), "TicketStatusID": st[0], "TicketStatus.Description": st[1],
         "TicketTypeID": ty[0], "TicketType.Description": ty[1], "TicketPriorityID": pr[0], "TicketPriority.Description": pr[1],
         "OwnerUserGroupID": g[0], "OwnerUserGroup.Description": g[1], "OwnerUserID": u[0], "OwnerUser.FullName": u[1],
+        "AssignedUserGroupID": g[0], "AssignedUserGroup.Description": g[1],
         "AssignedUserID": u[0], "AssignedUser.FullName": u[1], "AccountID": a[0], "Account.CompanyName": a[1], "Account.AccountCode": a[2],
         "ContactID": c[0], "Contact.FirstName": c[1], "Contact.LastName": c[2], "CTITM": k[0], "CTITMDESC": k[1], "CLASSCLI": "Pro",
         "NextExpirationDate": last + timedelta(days=2),
         "SolutionHTML": "<p>Corretto il parametro nella tabella voci. Rielaborare il cedolino.</p>" if st[0] in ("S6", "S5") else "",
     })
+# Ticket posseduti da altri gruppi ma in carico a Paghe Infinity (G100) o lavorati da Laura Verdi (U1, G100)
+TICKETS[-2].update({
+    "Subject": "Ticket girato in carico a Paghe Infinity",
+    "OwnerUserGroupID": "G200", "OwnerUserGroup.Description": "Contabilità Ad Hoc",
+    "OwnerUserID": "U3", "OwnerUser.FullName": "Giulia Galli",
+    "AssignedUserGroupID": "G100", "AssignedUserGroup.Description": "Paghe Infinity",
+    "AssignedUserID": "U2", "AssignedUser.FullName": "Paolo Neri",
+})
+TICKETS[-1].update({
+    "Subject": "Ticket con intervento di operatore Paghe Infinity",
+    "OwnerUserGroupID": "G300", "OwnerUserGroup.Description": "Presenze e HR",
+    "OwnerUserID": "U4", "OwnerUser.FullName": "Marco Fontana",
+    "AssignedUserGroupID": "G300", "AssignedUserGroup.Description": "Presenze e HR",
+    "AssignedUserID": "U4", "AssignedUser.FullName": "Marco Fontana",
+    "_extraConv": {
+        "ID": TICKETS[-1]["ID"] + "-pg",
+        "UserID": "U1", "User.FullName": "Laura Verdi",
+        "Text": "Nota interna Paghe Infinity: verificata configurazione causale.",
+        "FirstUpdate": NOW - timedelta(days=1),
+        "SiteVisible": False,
+    },
+})
 BY_ID = {t["ID"]: t for t in TICKETS}
 
 KB_ARTICLES = [
@@ -218,7 +243,7 @@ FAQS = [
 
 def conversation(t):
     base = t["Date"]
-    return [
+    items = [
         {"ID": t["ID"] + "-0", "UserID": "#HDASRV#", "MSGDIR": "CREATION", "Text": t["Problem"], "FirstUpdate": base, "SiteVisible": True},
         {"ID": t["ID"] + "-1", "UserID": t["AssignedUserID"], "User.FullName": t["AssignedUser.FullName"],
          "Text": "Buongiorno, abbiamo preso in carico la segnalazione. Se non appaiono, cliccare sulle freccette accanto al codice fiscale. Vedi anche tk 10500086 per un caso simile.",
@@ -234,6 +259,11 @@ def conversation(t):
          "TextHTML": "&lt;p&gt;Versione 26.12.00, grazie. Vedi allegato e schermata:&lt;/p&gt;\r\n&lt;p&gt;&lt;img src=&quot;Image/InlineImage/0b6a1d8c-6e20-479a-b4b8-a54352a3dbcd&quot; data-mce-src=&quot;Image/InlineImage/0b6a1d8c-6e20-479a-b4b8-a54352a3dbcd&quot;&gt;&lt;/p&gt;",
          "FirstUpdate": base + timedelta(hours=5), "SiteVisible": True},
     ]
+    if t.get("_extraConv"):
+        items.append(dict(t["_extraConv"]))
+    for it in items:
+        it.setdefault("User.DefaultUserGroupID", USER_GROUP_OF.get(it.get("UserID", ""), ""))
+    return items
 
 def val(v):
     return ms(v) if isinstance(v, datetime) else v
@@ -247,22 +277,28 @@ def matches(t, c):
     if c.get("id") == "Domain":
         return True
     if c.get("extKey") == "MODIFIEDTICKET":
-        return str(t.get("OwnerUserID") or "") in v.split("|")
+        mod_users = {str(t.get("OwnerUserID") or ""), str(t.get("AssignedUserID") or "")}
+        for it in conversation(t):
+            mod_users.add(str(it.get("UserID") or ""))
+        return any(uid in mod_users for uid in v.split("|"))
     if p == "FullText":
         hay = (t["Subject"] + " " + t["Problem"] + " " + " ".join(str(it.get("Text", "")) for it in conversation(t))).lower()
         return all((re.search(r"\b" + re.escape(w.rstrip("*")), hay) if w.endswith("*") else re.search(r"\b" + re.escape(w) + r"\b", hay)) is not None for w in v.lower().split())
     if p == "CLASSCLI.TranslatedDescription":
         p = "CLASSCLI"
-    cur = t.get(p if p != "AssignedUserOrGroupID" else "AssignedUserID")
+    if p == "AssignedUserOrGroupID":
+        vals = v.split("|")
+        return str(t.get("AssignedUserID") or "") in vals or str(t.get("AssignedUserGroupID") or "") in vals
+    cur = t.get(p)
     if isinstance(cur, datetime):
         dv = parse_dt_val(v)
         return cur >= dv if op in ("ge", "gt") else cur <= dv
     if op == "in":
-        if "|" in v or p in ("TicketStatusID", "TicketTypeID", "TicketPriorityID", "OwnerUserGroupID", "AssignedUserOrGroupID", "OwnerUserID", "AccountID", "ContactID", "CTITM"):
+        if "|" in v or p in ("ID", "TicketStatusID", "TicketTypeID", "TicketPriorityID", "OwnerUserGroupID", "AssignedUserGroupID", "AssignedUserOrGroupID", "OwnerUserID", "AccountID", "ContactID", "CTITM"):
             return str(cur) in v.split("|")
         return v.lower() in str(cur or "").lower()
     if op == "eq":
-        return str(cur) == v
+        return str(cur) in v.split("|") if "|" in v else str(cur) == v
     if op in ("like", "ct", "sw"):
         parts = [w for w in v.lower().split("%") if w]
         return all(w in str(cur or "").lower() for w in parts) if parts else True
@@ -487,12 +523,30 @@ class Handler(SimpleHTTPRequestHandler):
                     ids = next((str(c["value"]).split("|") for c in conds if c.get("property") == "ID"), [])
                     src = [{"ID": str(q["ID"]), "Answer": q["Answer"]} for q in FAQS if not ids or str(q["ID"]) in ids]
                 elif ent == "TicketConversationItem":
-                    tids = next((str(c["value"]).split("|") for c in conds if c.get("property") == "TicketID"), [])
-                    src = [dict(it, TicketID=tid) for tid in tids if tid in BY_ID for it in conversation(BY_ID[tid])]
+                    tids = next((str(c["value"]).split("|") for c in conds if c.get("property") == "TicketID"), None)
+                    pool_t = [BY_ID[tid] for tid in tids if tid in BY_ID] if tids is not None else TICKETS
+                    src = [dict(it, TicketID=t["ID"]) for t in pool_t for it in conversation(t)]
+                    for c in conds:
+                        prop, op, val_s = c.get("property"), c.get("op"), str(c.get("value", ""))
+                        if prop == "TicketID":
+                            continue
+                        if prop in ("UserID", "User.DefaultUserGroupID"):
+                            want = set(val_s.split("|"))
+                            src = [it for it in src if str(it.get(prop) or "") in want]
+                        elif prop == "FirstUpdate":
+                            dv = parse_dt_val(val_s)
+                            src = [it for it in src if isinstance(it.get("FirstUpdate"), datetime) and (it["FirstUpdate"] > dv if op == "gt" else it["FirstUpdate"] >= dv if op == "ge" else it["FirstUpdate"] <= dv)]
                 elif ent == "UserGroup":
                     src = [{"ID": i, "Description": d, "Active": True} for i, d in GROUPS]
                 elif ent == "User":
-                    src = [{"ID": i, "FullName": d, "Active": True} for i, d in USERS]
+                    src = [{"ID": i, "FullName": d, "Active": True, "DefaultUserGroupID": ug} for i, d, ug in USERS]
+                    for c in conds:
+                        prop, val_s = c.get("property"), str(c.get("value", ""))
+                        want = set(val_s.split("|"))
+                        if prop in ("DefaultUserGroupID", "Relations.UserGroup.ID"):
+                            src = [r for r in src if r.get("DefaultUserGroupID") in want]
+                        elif prop == "ID":
+                            src = [r for r in src if r.get("ID") in want]
                 elif ent == "CatalogItem":
                     src = [{"ID": i, "Description": d, "TranslatedDescription": d, "Code": i} for i, d, _ in CATALOG]
                 elif ent == "Account":

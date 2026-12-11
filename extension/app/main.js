@@ -19,6 +19,7 @@ import { makeRowReader } from "../lib/rows.js";
 import { emptyFilters, buildConditions, describeFilters, DOMAIN_CONDITION, OPEN_STATUS_IDS, isUnconstrained, hasNarrowingFilter, primaryTerm, wildcardText } from "../lib/filters.js";
 import { statusInfo, mergePortalStatuses } from "../lib/statuses.js";
 import { loadTicket } from "../lib/ticket.js";
+import { searchParticipatingGroups } from "../lib/participating.js";
 import { saveTicket, getTicket, searchArchive, archivedMap, archiveInfo, kvGet, kvSet, onKvChange, reviveRow } from "../lib/store.js";
 import { makeLookups } from "../lib/lookups.js";
 import { htmlToText, cleanText, isProbablyHtml, unescapeIfEscapedHtml } from "../lib/richtext.js";
@@ -843,13 +844,42 @@ async function search({ more = false, fresh = false } = {}) {
     return rawRows.map((r) => rowReader.read(r));
   };
 
+  const hasPartGroups = Array.isArray(f.participatingGroups) && f.participatingGroups.length > 0 && !tid;
   let touchIdle = false;
   try {
     let rows = [];
     let total = 0;
     let touchTotal = 0;
 
-    if (more && S.activeEffectiveFilters) {
+    if (more && S.activeEffectiveFilters && Array.isArray(S.activeEffectiveFilters.participatingGroups) && S.activeEffectiveFilters.participatingGroups.length > 0) {
+      const pgRes = await track(
+        "gruppi partecipanti in Touch",
+        searchParticipatingGroups(hda, {
+          filters: S.activeEffectiveFilters,
+          size,
+          fetchLimit: size,
+          page: S.page,
+          more: true,
+          sort: sortSpec(),
+          signal: ac.signal,
+          calibForSearch,
+          textCalib,
+          readRawRows,
+          verifyRows: (r, cf) => verifyTouchRowsAllWords(r, checkF(cf)),
+          fallbackToSubject,
+          lookups,
+          caps: S.caps,
+          onPart: (k, r) => show(k, r),
+          onNotice: (msg) => S.notices.push(msg),
+          log,
+        }),
+      );
+      if (ac.signal.aborted) return;
+      rows = sortUnifiedRows(pgRes.rows, "", "touch");
+      total = pgRes.total;
+      touchTotal = pgRes.total;
+      kvSet("caps", S.caps);
+    } else if (more && S.activeEffectiveFilters) {
       const res = await run(S.activeEffectiveFilters, size, ac.signal, textCalib);
       if (ac.signal.aborted) return;
       rows = await verifyTouchRowsAllWords(readRawRows(res.rows), checkF(f));
@@ -862,6 +892,36 @@ async function search({ more = false, fresh = false } = {}) {
         const kbRows = await kbPromise.catch(() => []);
         if (!ac.signal.aborted && kbRows && kbRows.length === 1) openFound(kbRows[0]);
       }
+    } else if (hasPartGroups) {
+      const pgRes = await track(
+        "gruppi partecipanti in Touch",
+        searchParticipatingGroups(hda, {
+          filters: f,
+          size,
+          fetchLimit,
+          page: S.page,
+          more: false,
+          sort: sortSpec(),
+          signal: ac.signal,
+          calibForSearch,
+          textCalib,
+          readRawRows,
+          verifyRows: (r, cf) => verifyTouchRowsAllWords(r, checkF(cf)),
+          fallbackToSubject,
+          lookups,
+          caps: S.caps,
+          onPart: (k, r) => show(k, r),
+          onNotice: (msg) => S.notices.push(msg),
+          log,
+        }),
+      );
+      if (ac.signal.aborted) return;
+      S.activeEffectiveFilters = f;
+      rows = sortUnifiedRows(pgRes.rows, "", "touch");
+      total = pgRes.total;
+      touchTotal = pgRes.total;
+      kvSet("caps", S.caps);
+      if (f.text && hasNarrowingFilter(f) && rows.length < size) S.notices.push(textNarrowsNotice(f));
     } else if (f.text && !tid) {
       parts.set("ft", []);
       parts.set("sub", []);
@@ -2827,7 +2887,7 @@ function renderUpdateChrome() {
   const hasUpd = !!(lc && lc.status === "update_available");
 
   if (verEl) {
-    const curVer = (st && st.currentVersion) || (inExtension ? chrome.runtime.getManifest().version : "5.2.6");
+    const curVer = (st && st.currentVersion) || (inExtension ? chrome.runtime.getManifest().version : "5.2.7");
     verEl.textContent = hasUpd ? `↑ ${lc.remoteVersion}` : `v${curVer}`;
   }
   if (updBtn) updBtn.classList.toggle("has-update", hasUpd);

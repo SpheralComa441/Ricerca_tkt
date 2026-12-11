@@ -29,7 +29,7 @@ Per disattivare l'helper locale in qualsiasi momento esegui `updater\disattiva_a
 3. **Filtri (HDA Touch)**:
    - **Date (barra rapida in alto sopra i risultati)**: selettore *Aperto* / *Aggiornato* con intervallo *(dal – al)* e scelte rapide (*7 giorni*, *30 giorni*, *12 mesi*, *Quest'anno*, *Anno scorso*). Presente in alto in tutte le 5 fonti con i rispettivi campi data.
    - **Stato**: tre pulsanti chiari (**Aperti**, **In attesa**, **Chiusi**) più *Scegli i singoli stati* con tutti i 32 stati di Touch in italiano. Nessuno scelto = **tutti gli stati** (compresi i chiusi, che Touch di solito nasconde).
-   - **Gruppi e persone**: *Gruppo di lavoro (Gruppo owner)*, *Assegnato a (in carico ora)* (chi ha in lavorazione il ticket adesso, operatore o gruppo, con scelta rapida **Solo i miei**), *Owner del ticket (titolare)* (l'operatore *Owner* in Touch, che può differire da *Assegnato a* se il ticket è stato girato), *Modificato da*, con suggerimenti immediati e scelta multipla a "gettoni".
+   - **Gruppi e persone**: *Gruppo di lavoro (Gruppo owner)*, *Gruppo partecipante* (ticket in cui il gruppo è owner, in carico o ha avuto interventi/note dei propri operatori, con scelta rapida **Il mio gruppo**), *Assegnato a (in carico ora)* (chi ha in lavorazione il ticket adesso, operatore o gruppo, con scelta rapida **Solo i miei**), *Owner del ticket (titolare)* (l'operatore *Owner* in Touch, che può differire da *Assegnato a* se il ticket è stato girato), *Modificato da*, con suggerimenti immediati e scelta multipla a "gettoni".
    - **Cliente e prodotto**: *Cliente* (per ragione sociale o codice), *Prodotto*, *Classificazione cliente*.
    - **Testo, tipo e priorità**: barra principale (numero ticket o parole), *L'oggetto contiene*, *Tag*, *Tipo di ticket*, *Priorità*.
 4. **Lettura del ticket**:
@@ -119,7 +119,7 @@ Scrivi il numero nella barra principale (vanno bene anche `#`, `tk`, `ticket n.`
 
 ## Gruppo di lavoro e testo nella casella
 
-- **Gruppo di lavoro** è il *Gruppo owner* del ticket in Touch (es. `Paghe Infinity - Paghe Web P`). Per i ticket assegnati a un gruppo usa *Assegnato a*.
+- **Gruppo di lavoro** è il *Gruppo owner* del ticket in Touch (es. `Paghe Infinity - Paghe Web P`). Per trovare invece tutti i ticket a cui un gruppo ha preso parte (owner, attualmente assegnati al gruppo oppure lavorati/commentati dai suoi operatori) usa **Gruppo partecipante** (con scelta rapida **Il mio gruppo**). Per i soli ticket attualmente in carico usa *Assegnato a*.
 - Con delle parole nella casella di ricerca e un filtro scelto, si cercano le parole **solo nei ticket del filtro**: sopra l'elenco un avviso lo dice e con *Togli il testo* vedi tutti i ticket del gruppo.
 - **Asterisco automatico in HDA Touch** (di partenza): le parole della casella in alto vanno a Touch con l'asterisco, come si fa a mano nel portale. «centro di costo» si cerca come `centr* di cost*`: valgono singolare, plurale e le parole che iniziano allo stesso modo. Sopra l'elenco si legge come è stata mandata la ricerca («Cercato come: …»).
   - L'app toglie la desinenza e mette l'asterisco, lasciando sempre almeno quattro lettere. Restano come sono le parole fino a tre lettere (*di*, *non*), i numeri e le sigle con cifre o segni (*730*, *L307*, *26.05.00*), le parole di servizio (*della*, *nelle*…) e le parole dove l'asterisco è già scritto.
