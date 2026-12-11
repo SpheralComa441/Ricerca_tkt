@@ -27,7 +27,7 @@ import { ticketIdFrom, ticketIdVariants, ticketNumber, isLegacyTicketNumber, isT
 
 const inExtension = typeof chrome !== "undefined" && !!(chrome.runtime && chrome.runtime.id);
 const DAY = 86400000;
-const DEFAULT_SETTINGS = { pageSize: 50, portalLang: "auto", archiveOnRead: true, archiveCap: 300, arCentro: "", autoWildcard: true, theme: "dark" };
+const DEFAULT_SETTINGS = { pageSize: 50, portalLang: "auto", archiveOnRead: true, archiveCap: 300, arCentro: "", autoWildcard: true, theme: "dark", fontSize: "normal" };
 
 function portalLang(settings, touchLang) {
   const chosen = settings && settings.portalLang;
@@ -144,6 +144,8 @@ const ctx = {
   saveSettings,
   setTheme,
   toggleTheme,
+  setFontSize,
+  cycleFontSize,
   getUpdateStatus,
   checkUpdates,
   applyUpdate,
@@ -2069,7 +2071,10 @@ function metaEl(r) {
   } else {
     meta = [r.account, r.ownerGroup, r.assigned && `→ ${r.assigned}`].filter(Boolean);
   }
-  return meta.length ? h("div", { class: "meta" }, meta.flatMap((m, k) => [k ? h("span", { class: "sep" }, "·") : null, h("span", { title: m }, m)])) : null;
+  return meta.length ? h("div", { class: "meta" }, meta.flatMap((m, k) => {
+    const isPrim = k === 0 && ((r.source === "kb" && m === r.catalog) || (r.source !== "kb" && r.source !== "faq" && m === r.account));
+    return [k ? h("span", { class: "sep" }, "·") : null, h("span", isPrim ? { class: "meta-primary", title: m } : { title: m }, m)];
+  })) : null;
 }
 
 function itemEl(it, i) {
@@ -2492,6 +2497,9 @@ async function openTicket(id, row, { force = false } = {}) {
       throw new Error("elemento non trovato o non visibile con il tuo utente");
     }
     addRecent(full.id, full.row);
+    for (const n of document.querySelectorAll("#results .item")) {
+      if (n.dataset.id === id || n.dataset.id === full.id) n.classList.add("seen");
+    }
     if (S.settings.archiveOnRead) {
       saveTicket(full)
         .then(() => { S.archived.set(full.id, { savedAt: Date.now(), lastChange: full.row && full.row.lastChange ? +full.row.lastChange : null }); refreshArchiveCount(); })
@@ -2930,6 +2938,44 @@ async function toggleTheme() {
   await setTheme(next);
 }
 
+const FONT_SIZE_ORDER = ["normal", "large", "xlarge"];
+const FONT_SIZE_LABELS = { normal: "Normale", large: "Grande", xlarge: "Molto grande" };
+const FONT_SIZE_SHORT = { normal: "Testo: A", large: "Testo: A+", xlarge: "Testo: A++" };
+
+function applyFontSize(size) {
+  const norm = FONT_SIZE_ORDER.includes(size) ? size : "normal";
+  document.documentElement.dataset.fontSize = norm;
+  try { localStorage.setItem("ricerca_tkt_fontsize", norm); } catch { /* */ }
+  const label = FONT_SIZE_SHORT[norm];
+  const nextTitle = `Dimensione testo: ${FONT_SIZE_LABELS[norm]} (clicca per ingrandire/ripristinare)`;
+  for (const id of ["#fontSizeBtn", "#soloFontSizeBtn"]) {
+    const btn = $(id);
+    if (!btn) continue;
+    clear(btn);
+    btn.appendChild(icon("textSize"));
+    btn.appendChild(h("span", null, label));
+    btn.title = nextTitle;
+  }
+  for (const b of document.querySelectorAll(".font-seg button")) {
+    const on = b.dataset.size === norm;
+    b.classList.toggle("on", on);
+    b.setAttribute("aria-pressed", on ? "true" : "false");
+  }
+}
+
+async function setFontSize(size) {
+  const norm = FONT_SIZE_ORDER.includes(size) ? size : "normal";
+  applyFontSize(norm);
+  await saveSettings({ fontSize: norm });
+}
+
+async function cycleFontSize() {
+  const cur = S.settings.fontSize || document.documentElement.dataset.fontSize || "normal";
+  const idx = FONT_SIZE_ORDER.indexOf(cur);
+  const next = FONT_SIZE_ORDER[(idx + 1) % FONT_SIZE_ORDER.length];
+  await setFontSize(next);
+}
+
 // ---------------------------------------------------------------- aggiornamenti automatici
 
 function bgMsg(msg) {
@@ -2954,7 +3000,7 @@ function renderUpdateChrome() {
   const hasUpd = !!(lc && lc.status === "update_available");
 
   if (verEl) {
-    const curVer = (st && st.currentVersion) || (inExtension ? chrome.runtime.getManifest().version : "5.2.8");
+    const curVer = (st && st.currentVersion) || (inExtension ? chrome.runtime.getManifest().version : "5.2.9");
     verEl.textContent = hasUpd ? `↑ ${lc.remoteVersion}` : `v${curVer}`;
   }
   if (updBtn) updBtn.classList.toggle("has-update", hasUpd);
@@ -3106,6 +3152,7 @@ async function init() {
   if (stLookups) S.stLookups = { groups: stLookups.groups || {}, operators: stLookups.operators || {}, clients: stLookups.clients || {} };
   Object.assign(S.settings, settings || {});
   applyTheme(S.settings.theme);
+  applyFontSize(S.settings.fontSize);
   Object.assign(ui, savedUi || {});
   ui.openSections = ui.openSections || {};
   if (sort && SORTS[sort.key]) S.sort = sort;
@@ -3135,9 +3182,15 @@ async function init() {
   refreshArchiveCount();
 
   onKvChange((ch) => {
-    if (ch.settings && ch.settings.newValue && ch.settings.newValue.theme) {
-      S.settings.theme = ch.settings.newValue.theme;
-      applyTheme(S.settings.theme);
+    if (ch.settings && ch.settings.newValue) {
+      if (ch.settings.newValue.theme) {
+        S.settings.theme = ch.settings.newValue.theme;
+        applyTheme(S.settings.theme);
+      }
+      if (ch.settings.newValue.fontSize) {
+        S.settings.fontSize = ch.settings.newValue.fontSize;
+        applyFontSize(S.settings.fontSize);
+      }
     }
     if (ch.touchLang && ch.touchLang.newValue) {
       const l = portalLang(S.settings, ch.touchLang.newValue);
@@ -3202,6 +3255,10 @@ async function init() {
   $("#themeBtn").addEventListener("click", toggleTheme);
   const soloThemeBtn = $("#soloThemeBtn");
   if (soloThemeBtn) soloThemeBtn.addEventListener("click", toggleTheme);
+  const fontSizeBtn = $("#fontSizeBtn");
+  if (fontSizeBtn) fontSizeBtn.addEventListener("click", cycleFontSize);
+  const soloFontSizeBtn = $("#soloFontSizeBtn");
+  if (soloFontSizeBtn) soloFontSizeBtn.addEventListener("click", cycleFontSize);
   const updatesBtn = $("#updatesBtn");
   if (updatesBtn) updatesBtn.addEventListener("click", () => openUpdates(ctx));
   const soloUpdatesBtn = $("#soloUpdatesBtn");

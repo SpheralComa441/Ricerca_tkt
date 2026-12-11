@@ -25,6 +25,7 @@ function tokenInput({ values, onChange, search, placeholder }) {
       );
     }
     input.placeholder = items.length ? "" : placeholder;
+    box.classList.toggle("has-val", items.length > 0);
     box.appendChild(input);
     box.appendChild(sug);
   }
@@ -525,8 +526,10 @@ export function renderDateBar(ctx) {
   el.dataset.source = S.source;
 
   const makeDayInput = (val, label, onVal) => {
-    const inp = h("input", { class: "input db-date", type: "date", value: val || "", "aria-label": label, title: label });
-    inp.addEventListener("change", () => okDay(inp.value) && inp.value !== (val || "") && onVal(inp.value));
+    const inp = h("input", { class: "input db-date" + (val ? " has-val" : ""), type: "date", value: val || "", "aria-label": label, title: label });
+    const sync = () => inp.classList.toggle("has-val", Boolean(inp.value));
+    inp.addEventListener("input", sync);
+    inp.addEventListener("change", () => { sync(); okDay(inp.value) && inp.value !== (val || "") && onVal(inp.value); });
     return inp;
   };
 

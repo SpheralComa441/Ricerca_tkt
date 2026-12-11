@@ -318,11 +318,22 @@ function settingsSection(ctx) {
   },
     [["dark", "Scuro (nero e blu)"], ["light", "Chiaro (bianco e blu)"]].map(([v, l]) =>
       h("option", { value: v, selected: (st.theme || "dark") === v ? true : null }, l)));
+  const fontSel = h("select", {
+    class: "input",
+    style: { width: "100%" },
+    onchange: async () => {
+      await ctx.setFontSize(fontSel.value);
+      toast("Dimensione testo aggiornata", "ok", 1200);
+    },
+  },
+    [["normal", "Normale (100%)"], ["large", "Grande (110%)"], ["xlarge", "Molto grande (120%)"]].map(([v, l]) =>
+      h("option", { value: v, selected: (st.fontSize || "normal") === v ? true : null }, l)));
   const cb = h("input", { type: "checkbox", checked: st.archiveOnRead ? true : null, onchange: () => ctx.saveSettings({ archiveOnRead: cb.checked }) });
   return h("section", null,
     h("h3", null, "Impostazioni"),
     h("div", { class: "settings" },
       h("div", { class: "field" }, h("label", null, "Tema interfaccia"), themeSel, h("div", { class: "hint" }, "Puoi cambiarlo anche con un clic dal pulsante in basso a sinistra.")),
+      h("div", { class: "field" }, h("label", null, "Dimensione testo"), fontSel, h("div", { class: "hint" }, "Ingrandisce testi, filtri e messaggi per facilitare la lettura.")),
       sel("pageSize", [[50, "50"], [100, "100"], [200, "200"]], "Ticket per pagina"),
       sel("archiveCap", [[100, "100"], [300, "300"], [1000, "1000"], [3000, "3000"]], "Massimo per «Archivia risultati»", "Tanti ticket = tante richieste al portale: meglio a blocchi."),
       sel("portalLang", [["auto", "Automatica (la stessa di Touch)"], ["it", "Italiano"], ["en", "Inglese"]], "Lingua del portale", "Automatica usa la lingua delle richieste della pagina di Touch. Ricarica la pagina dopo averla cambiata."),
