@@ -441,7 +441,30 @@ export function renderSidebar(ctx) {
       h("div", { class: "hint-row" },
         h("span", null, "Ticket a cui il gruppo ha partecipato (owner, in carico o lavorati dai suoi operatori)."),
         myGroupId
-          ? h("button", { type: "button", class: "linkbtn", onclick: () => ctx.setFilter("participatingGroups", [{ id: myGroupId, label: ctx.lookups.label("groups", myGroupId) || myGroupId }]) }, "Il mio gruppo")
+          ? h("button", {
+              type: "button",
+              class: "linkbtn",
+              onclick: () => {
+                const knownLabel = ctx.lookups.label("groups", myGroupId);
+                ctx.setFilter("participatingGroups", [{ id: myGroupId, label: knownLabel || myGroupId }], true);
+                if (!knownLabel) {
+                  ctx.lookups.loadFull("groups").then(() => {
+                    const resolved = ctx.lookups.label("groups", myGroupId);
+                    const cur = ctx.S.filters.participatingGroups || [];
+                    if (resolved && cur.some((g) => g.id === myGroupId && g.label === myGroupId)) {
+                      ctx.S.filters.participatingGroups = cur.map((g) => (g.id === myGroupId ? { id: myGroupId, label: resolved } : g));
+                      renderSidebar(ctx);
+                      for (const sp of document.querySelectorAll("#results .chips .chip > span")) {
+                        if (sp.textContent.includes(myGroupId)) {
+                          sp.textContent = sp.textContent.replaceAll(myGroupId, resolved);
+                          if (sp.parentElement) sp.parentElement.title = sp.textContent;
+                        }
+                      }
+                    }
+                  }).catch(() => {});
+                }
+              },
+            }, "Il mio gruppo")
           : null)),
     field("Assegnato a (in carico ora)", tokenInput({ values: f.assigned, placeholder: "Operatore o gruppo…", onChange: (v) => ctx.setFilter("assigned", v), search: (q) => ctx.lookups.search("people", q) }),
       h("div", { class: "hint-row" },

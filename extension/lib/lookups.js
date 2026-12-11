@@ -86,19 +86,27 @@ export function makeLookups(hda, { kvGet, kvSet, log = () => {} }) {
       for (const [k, m] of Object.entries(lists)) o[k] = [...m.values()].slice(0, 30000);
       // il segno "elenco completo" va salvato insieme, altrimenti al riavvio si riscaricherebbe tutto
       const full = fullAt ? { at: fullAt, loaded: { ...loaded } } : undefined;
-      await kvSet("lookups", { at: Date.now(), ...o, full });
+      await kvSet("lookups", { at: Date.now(), groupsVer: 2, ...o, full });
     }, 1500);
   }
 
   async function restore() {
     const saved = await kvGet("lookups", null);
     if (!saved) return;
+    const trustedGroups = Number(saved.groupsVer) >= 2;
     for (const k of Object.keys(lists)) {
-      for (const x of saved[k] || []) {
+      for (const raw of saved[k] || []) {
+        let x = raw;
+        if (k === "users" && !trustedGroups && Array.isArray(raw.groups)) {
+          const { groups: _polluted, ...clean } = raw;
+          x = raw.defaultGroupId ? { ...clean, groups: [raw.defaultGroupId] } : clean;
+        }
         lists[k].set(String(x.id), x);
         if (k === "users") {
           if (x.defaultGroupId) addUserGroup(x.id, x.defaultGroupId);
-          if (Array.isArray(x.groups)) for (const gid of x.groups) addUserGroup(x.id, gid);
+          if (trustedGroups && Array.isArray(x.groups)) {
+            for (const gid of x.groups) addUserGroup(x.id, gid);
+          }
         }
       }
     }
@@ -108,17 +116,15 @@ export function makeLookups(hda, { kvGet, kvSet, log = () => {} }) {
     }
   }
 
-  /** Raccoglie gruppi, persone, appartenenze e clienti dalle righe dei risultati */
+  /** Raccoglie etichette di gruppi, persone e clienti dalle righe dei risultati (senza dedurre l'appartenenza ai gruppi) */
   function harvest(rows) {
     for (const r of rows) {
       add("groups", r.ownerGroupId, r.ownerGroup);
       add("groups", r.assignedGroupId, r.assignedGroup);
-      add("users", r.ownerUserId, r.ownerUser, r.ownerGroupId ? { groups: [r.ownerGroupId] } : {});
-      if (r.ownerUserId && r.ownerGroupId) addUserGroup(r.ownerUserId, r.ownerGroupId);
+      add("users", r.ownerUserId, r.ownerUser);
       if (r.assignedId && r.assigned) {
-        add(/^G/.test(r.assignedId) ? "groups" : "users", r.assignedId, r.assigned, !/^G/.test(r.assignedId) && r.assignedGroupId ? { groups: [r.assignedGroupId] } : {});
+        add(/^G/.test(r.assignedId) ? "groups" : "users", r.assignedId, r.assigned);
       }
-      if (r.assignedId && !/^G/.test(r.assignedId) && r.assignedGroupId) addUserGroup(r.assignedId, r.assignedGroupId);
       if (r.accountId) add("accounts", r.accountId, r.account, { code: r.customerCode || "" });
     }
     scheduleSave();
@@ -322,6 +328,7 @@ export function makeLookups(hda, { kvGet, kvSet, log = () => {} }) {
   async function usersOfGroups(groupIds, { currentUserId = "", defaultGroupId = "", signal } = {}) {
     const want = [...new Set((groupIds || []).map((g) => String((g && typeof g === "object" ? g.id : g) || "").trim()).filter(Boolean))];
     if (!want.length) return { allIds: [], activeIds: [] };
+    const directHits = new Set();
 
     if (typeof hda.projection === "function") {
       try {
@@ -342,6 +349,8 @@ export function makeLookups(hda, { kvGet, kvSet, log = () => {} }) {
         }
         if (Array.isArray(defRows)) {
           for (const r of defRows) {
+            const uid = String((r && r.ID) || "").trim();
+            if (uid && !/^G\d/i.test(uid)) directHits.add(uid);
             const defG = String(r.DefaultUserGroupID || "").trim();
             add("users", r.ID, r.FullName || r.ID, { inactive: r.Active === false, defaultGroupId: defG });
             if (defG) addUserGroup(r.ID, defG);
@@ -361,6 +370,8 @@ export function makeLookups(hda, { kvGet, kvSet, log = () => {} }) {
           relUserGroupOk = true;
           if (Array.isArray(relRows)) {
             for (const r of relRows) {
+              const uid = String((r && r.ID) || "").trim();
+              if (uid && !/^G\d/i.test(uid)) directHits.add(uid);
               const defG = String(r.DefaultUserGroupID || "").trim();
               add("users", r.ID, r.FullName || r.ID, {
                 inactive: r.Active === false,
@@ -379,7 +390,7 @@ export function makeLookups(hda, { kvGet, kvSet, log = () => {} }) {
     }
 
     const collect = () => {
-      const ids = new Set();
+      const ids = new Set(directHits);
       for (const gid of want) {
         const mem = groupMembers.get(gid);
         if (mem) for (const uid of mem) ids.add(uid);

@@ -364,6 +364,9 @@ def list_cfg_js(name, mapping):
     return f'Ext.define("Mock.{name}",{{store:{{proxy:{{url:"/HDAPortal/WSCView/ListData/{name}"}},aliasExpressionMapping:{json.dumps(mapping)},"ViewID":"Default"}}}});'
 
 
+MOCK_TOKEN = "eyJhbGciOiJub25lIn0." + base64.urlsafe_b64encode(b'{"wsc_uid":"U1"}').decode("ascii").rstrip("=") + "."
+
+
 class Handler(SimpleHTTPRequestHandler):
     def __init__(self, *a, **kw):
         super().__init__(*a, directory=str(ROOT), **kw)
@@ -372,6 +375,8 @@ class Handler(SimpleHTTPRequestHandler):
         sys.stderr.write("mock: " + (fmt % args) + "\n")
 
     def send_json(self, obj, status=200):
+        if isinstance(obj, dict) and obj.get("success") is True and "requestToken" not in obj:
+            obj = {**obj, "requestToken": MOCK_TOKEN}
         b = json.dumps(obj).encode()
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -418,6 +423,12 @@ class Handler(SimpleHTTPRequestHandler):
                     cfg = {"data": {"Question": q["Question"], "AnswerHTML": q["AnswerHTML"], "Data": {"Attachments": None}}, "htmlContents": ["AnswerHTML"]}
                     return self.send_js('Ext.ComponentManager.onAvailable("x",function(){var x={"ConfigurationHolder":true,"HTMLPreviewConfig":' + json.dumps(json.dumps(cfg)) + '};});')
             return self.send_json({"success": False}, 404)
+        if u.path.startswith("/HDAPortal/WSC/Get/"):
+            parts = [p for p in u.path.split("/") if p]
+            if len(parts) >= 5 and parts[3] == "Incident" and parts[4] in BY_ID:
+                t = BY_ID[parts[4]]
+                return self.send_json({"success": True, "data": {k: val(v) for k, v in t.items() if not k.startswith("_")}})
+            return self.send_json({"success": False, "result": {"desc": "non trovato"}}, 404)
         if u.path.startswith("/HDAPortal/Image/InlineImage/") or u.path.startswith("/HDAPortal/Attachment/GetThumbnailBlob") or u.path.startswith("/HDAPortal/Attachment/GetBlob"):
             self.send_response(200)
             self.send_header("Content-Type", "image/png")
@@ -434,6 +445,12 @@ class Handler(SimpleHTTPRequestHandler):
         qs = urllib.parse.parse_qs(u.query)
         f = self.form()
         try:
+            if u.path.startswith("/HDAPortal/WSC/Get/"):
+                parts = [p for p in u.path.split("/") if p]
+                if len(parts) >= 5 and parts[3] == "Incident" and parts[4] in BY_ID:
+                    t = BY_ID[parts[4]]
+                    return self.send_json({"success": True, "data": {k: val(v) for k, v in t.items() if not k.startswith("_")}})
+                return self.send_json({"success": False, "result": {"desc": "non trovato"}}, 404)
             if u.path == "/HDAPortal/WSCView/ListData/Incidents":
                 conds = json.loads(f.get("filter") or "{}").get("conditions", [])
                 rows = [t for t in TICKETS if all(matches(t, c) for c in conds)]

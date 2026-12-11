@@ -118,9 +118,15 @@ export async function searchParticipatingGroups(hda, opts = {}) {
     return r;
   })();
 
-  // Ramo 2: Gruppo attualmente assegnato / in carico (`AssignedUserGroupID` → ripiego `AssignedUserOrGroupID`)
+  // Ramo 2: Gruppo attualmente assegnato / in carico (`AssignedUserGroupID` + `AssignedUserOrGroupID`)
   const leg2P = (async () => {
     const hasExplicitAssigned = Array.isArray(baseF.assigned) && baseF.assigned.length > 0;
+    const groupCond = {
+      property: "AssignedUserGroupID",
+      op: groupIds.length > 1 ? "in" : "eq",
+      value: groupIds.join("|"),
+      id: "AssignedUserGroupID",
+    };
     const orGroupCond = {
       property: "AssignedUserOrGroupID",
       op: "eq",
@@ -128,31 +134,76 @@ export async function searchParticipatingGroups(hda, opts = {}) {
       value: groupIds.join("|"),
       id: "AssignedUserOrGroupFilter",
     };
-    if (caps.assignedGroupProp === "orGroup") {
-      if (hasExplicitAssigned) return { rows: [], rawCount: 0, total: 0, skipped: true };
+
+    if (hasExplicitAssigned) {
+      if (caps.assignedGroupProp === "orGroup") {
+        return { rows: [], rawCount: 0, total: 0, skipped: true };
+      }
+      try {
+        const r = await queryIncidents([groupCond]);
+        caps.assignedGroupProp = "group";
+        onPart("pg_assigned", r.rows);
+        return r;
+      } catch (e) {
+        if (isFatal(e)) throw e;
+        log(`AssignedUserGroupID non supportato (${e.message})`);
+        caps.assignedGroupProp = "orGroup";
+        return { rows: [], rawCount: 0, total: 0, skipped: true };
+      }
+    }
+
+    const subTasks = [];
+    if (caps.assignedGroupProp !== "orGroup") {
+      subTasks.push(
+        queryIncidents([groupCond]).then(
+          (r) => {
+            caps.assignedGroupProp = "group";
+            return r;
+          },
+          (e) => {
+            if (isFatal(e)) throw e;
+            log(`AssignedUserGroupID non supportato (${e.message}): uso AssignedUserOrGroupID`);
+            caps.assignedGroupProp = "orGroup";
+            return null;
+          },
+        ),
+      );
+    }
+    if (caps.assignedOrGroupOk !== false) {
+      subTasks.push(
+        queryIncidents([orGroupCond]).then(
+          (r) => {
+            caps.assignedOrGroupOk = true;
+            return r;
+          },
+          (e) => {
+            if (isFatal(e)) throw e;
+            log(`AssignedUserOrGroupID non supportato (${e.message})`);
+            caps.assignedOrGroupOk = false;
+            return null;
+          },
+        ),
+      );
+    }
+
+    const results = (await Promise.all(subTasks)).filter(Boolean);
+    if (!results.length) {
+      // Se entrambe erano disattivate in caps da una sessione precedente anomala, riprova orGroupCond
       const r = await queryIncidents([orGroupCond]);
       onPart("pg_assigned", r.rows);
       return r;
     }
-    try {
-      const r = await queryIncidents([{
-        property: "AssignedUserGroupID",
-        op: groupIds.length > 1 ? "in" : "eq",
-        value: groupIds.join("|"),
-        id: "AssignedUserGroupID",
-      }]);
-      caps.assignedGroupProp = "group";
-      onPart("pg_assigned", r.rows);
-      return r;
-    } catch (e) {
-      if (isFatal(e)) throw e;
-      if (hasExplicitAssigned) throw e;
-      log(`AssignedUserGroupID non supportato (${e.message}): uso AssignedUserOrGroupID`);
-      caps.assignedGroupProp = "orGroup";
-      const r = await queryIncidents([orGroupCond]);
-      onPart("pg_assigned", r.rows);
-      return r;
+    const map = new Map();
+    let maxRaw = 0;
+    let maxTotal = 0;
+    for (const r of results) {
+      if (r.rawCount > maxRaw) maxRaw = r.rawCount;
+      if (r.total > maxTotal) maxTotal = r.total;
+      for (const row of r.rows) if (row && row.id && !map.has(row.id)) map.set(row.id, row);
     }
+    const mergedAssigned = [...map.values()];
+    onPart("pg_assigned", mergedAssigned);
+    return { rows: mergedAssigned, rawCount: maxRaw, total: maxTotal };
   })();
 
   // Ramo 3: Ticket lavorati/modificati dagli operatori del gruppo (`MODIFIEDTICKET`)
@@ -299,31 +350,35 @@ export async function searchParticipatingGroups(hda, opts = {}) {
         if (toMs) dateConds.push({ property: "FirstUpdate", op: "le", value: toMs });
       }
       let convRows = [];
-      if (caps.convUserGroupRel !== false) {
+      let userQueryOk = false;
+      if (allIds.length) {
         try {
           convRows = await hda.projection(
+            "TicketConversationItem",
+            [{ property: "UserID", op: allIds.length > 1 ? "in" : "eq", value: allIds.join("|") }, ...dateConds],
+            ["TicketID"],
+            800,
+            signal,
+          );
+          userQueryOk = true;
+        } catch (e) {
+          if (isFatal(e)) throw e;
+        }
+      }
+      if ((!userQueryOk || !allIds.length) && caps.convUserGroupRel !== false) {
+        try {
+          const byGroup = await hda.projection(
             "TicketConversationItem",
             [{ property: "User.DefaultUserGroupID", op: groupIds.length > 1 ? "in" : "eq", value: groupIds.join("|") }, ...dateConds],
             ["TicketID"],
             800,
             signal,
           );
+          if (Array.isArray(byGroup) && byGroup.length) convRows = [...(convRows || []), ...byGroup];
         } catch (e) {
           if (isFatal(e)) throw e;
           caps.convUserGroupRel = false;
         }
-      }
-      if (!convRows.length && caps.convUserGroupRel === false && allIds.length) {
-        convRows = await hda.projection(
-          "TicketConversationItem",
-          [{ property: "UserID", op: allIds.length > 1 ? "in" : "eq", value: allIds.join("|") }, ...dateConds],
-          ["TicketID"],
-          800,
-          signal,
-        ).catch((e) => {
-          if (isFatal(e)) throw e;
-          return [];
-        });
       }
       return convRows || [];
     })();
@@ -379,12 +434,13 @@ export async function searchParticipatingGroups(hda, opts = {}) {
   const byId = new Map();
   const paginatedLegs = [];
 
-  settled.forEach((s, idx) => {
+  for (let idx = 0; idx < settled.length; idx++) {
+    const s = settled[idx];
     if (s.status === "rejected") {
       if (isFatal(s.reason)) throw s.reason;
       if (!firstErr) firstErr = s.reason;
       log(`gruppo partecipante ramo ${idx + 1}: ${s.reason && s.reason.message}`);
-      return;
+      continue;
     }
     const v = s.value || {};
     if (!v.skipped) anySuccess = true;
@@ -392,12 +448,12 @@ export async function searchParticipatingGroups(hda, opts = {}) {
       if (r && r.id && !byId.has(r.id)) byId.set(r.id, r);
     }
     if (idx < 3 && !v.skipped) paginatedLegs.push(v);
-  });
+  }
 
   if (!anySuccess && firstErr) throw firstErr;
 
   const merged = [...byId.values()];
-  const anyLegHasMore = paginatedLegs.some((l) => l.rawCount >= legLimit && l.total > page * legLimit);
+  const anyLegHasMore = paginatedLegs.some((l) => l.rawCount >= legLimit && l.total > start + legLimit);
   const maxLegTotal = Math.max(0, ...paginatedLegs.map((l) => l.total || 0));
   return {
     rows: merged,

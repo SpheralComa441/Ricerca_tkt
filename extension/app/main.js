@@ -324,6 +324,7 @@ async function checkConnection() {
             if (u.DefaultUserGroupID) S.caps.defaultGroupId = u.DefaultUserGroupID;
             if (u.FullName) S.caps.userFullName = u.FullName;
             kvSet("caps", S.caps);
+            if (u.DefaultUserGroupID && S.source === "touch") refreshSidebar();
           }
         })
         .catch(() => {});
@@ -433,8 +434,14 @@ const searchSoon = debounce(() => search(), 350);
 function filtersChanged(immediate) {
   refreshSidebar();
   syncSearchBoxes();
-  if (immediate) search();
-  else {
+  if (immediate) {
+    searchSoon.cancel();
+    search();
+  } else {
+    if (searchAbort) {
+      searchAbort.abort();
+      searchAbort = null;
+    }
     S.loading = true;
     renderAll();
     searchSoon();
@@ -718,6 +725,7 @@ function textNarrowsNotice(f) {
 
 async function search({ more = false, fresh = false } = {}) {
   if (!hda) return;
+  searchSoon.cancel();
   if (searchAbort) searchAbort.abort();
   const ac = new AbortController();
   searchAbort = ac;
@@ -749,7 +757,7 @@ async function search({ more = false, fresh = false } = {}) {
   if (cacheKey && !fresh) {
     const hit = cacheGet(cacheKey);
     if (hit) {
-      Object.assign(S, { page: 1, cursor: -1, error: null, loading: false, pending: new Set() });
+      Object.assign(S, { page: hit.page || 1, cursor: -1, error: null, loading: false, pending: new Set() });
       S.results = hit.results;
       S.total = hit.total;
       S.touchTotal = hit.touchTotal || 0;
@@ -845,6 +853,8 @@ async function search({ more = false, fresh = false } = {}) {
   };
 
   const hasPartGroups = Array.isArray(f.participatingGroups) && f.participatingGroups.length > 0 && !tid;
+  let pgMode = false;
+  let pgHasMore = false;
   let touchIdle = false;
   try {
     let rows = [];
@@ -875,6 +885,8 @@ async function search({ more = false, fresh = false } = {}) {
         }),
       );
       if (ac.signal.aborted) return;
+      pgMode = true;
+      pgHasMore = !!pgRes.hasMore;
       rows = sortUnifiedRows(pgRes.rows, "", "touch");
       total = pgRes.total;
       touchTotal = pgRes.total;
@@ -916,6 +928,8 @@ async function search({ more = false, fresh = false } = {}) {
         }),
       );
       if (ac.signal.aborted) return;
+      pgMode = true;
+      pgHasMore = !!pgRes.hasMore;
       S.activeEffectiveFilters = f;
       rows = sortUnifiedRows(pgRes.rows, "", "touch");
       total = pgRes.total;
@@ -1081,15 +1095,21 @@ async function search({ more = false, fresh = false } = {}) {
     if (ac.signal.aborted) return;
     if (!more && fetchLimit > size) S.page = fetchLimit / size;
     S.results = more ? sortUnifiedRows(mergeRowLists(S.results, rows), exactNum, "touch") : rows;
-    S.total = Math.max(total, S.results.length);
-    S.touchTotal = Math.max(touchTotal, touchRows().length);
+    if (pgMode) {
+      const nTouch = touchRows().length;
+      S.total = pgHasMore ? Math.max(total, S.results.length + 1) : S.results.length;
+      S.touchTotal = pgHasMore ? Math.max(touchTotal, nTouch + 1) : nTouch;
+    } else {
+      S.total = Math.max(total, S.results.length);
+      S.touchTotal = Math.max(touchTotal, touchRows().length);
+    }
     log(touchIdle ? "HDA Touch: nessuna parola e nessun filtro" : `ricerca Touch completata: ${S.results.length} ticket in ${Date.now() - t0} ms`);
     const firstTouch = rows.find((r) => r.source !== "ar" && r.id && r.subject);
     if (!S.sampleTicket && firstTouch) S.sampleTicket = { id: firstTouch.id, subject: firstTouch.subject };
     lookups.harvest(rows.filter((r) => r.source !== "ar"));
     harvestTypes(rows.filter((r) => r.source !== "ar"));
     if (S.connected !== true && !touchIdle) setConn(true);
-    if (cacheKey && !S.touchScan) cachePut(cacheKey, { results: S.results, total: S.total, touchTotal: S.touchTotal, notices: S.notices, eff: S.activeEffectiveFilters && JSON.parse(JSON.stringify(S.activeEffectiveFilters)) });
+    if (cacheKey && !S.touchScan) cachePut(cacheKey, { results: S.results, total: S.total, touchTotal: S.touchTotal, page: S.page, notices: S.notices, eff: S.activeEffectiveFilters && JSON.parse(JSON.stringify(S.activeEffectiveFilters)) });
     archivedMap(rows.map((r) => r.id))
       .then((m) => { for (const [k, v] of m) S.archived.set(k, v); renderAll(); })
       .catch(() => {});
@@ -2686,13 +2706,60 @@ function updateJob() {
 async function fetchAllRows(max, job) {
   const out = [];
   const f = S.activeEffectiveFilters || S.filters;
-  const conditions = buildConditions(f, { ...S.calib, singleFullText: true, autoWildcard: S.settings.autoWildcard !== false });
   const size = 200;
+  if (Array.isArray(f.participatingGroups) && f.participatingGroups.length > 0 && !ticketIdFrom(f.text)) {
+    const byId = new Map();
+    const textWords = kbCodeFrom(f.text) ? [] : queryTerms(f.text || "");
+    const sentText = touchSentText(f.text);
+    const wildSent = /\*/.test(sentText);
+    const nativeText = textWords.length > 0 && !/"/.test(f.text) && (textWords.length > 1 || wildSent);
+    const calibForSearch = { ...S.calib, primaryTermOnly: true };
+    const calibNative = { ...S.calib, singleFullText: true, autoWildcard: S.settings.autoWildcard !== false };
+    const textCalib = nativeText ? calibNative : calibForSearch;
+    const checkF = (x) => (nativeText ? { ...x, text: "" } : x);
+    const readRawRows = (rawRows) => {
+      checkReader(rawRows);
+      return rawRows.map((r) => rowReader.read(r));
+    };
+    for (let page = 1; byId.size < max; page++) {
+      if (job && job.cancelled) break;
+      const pgRes = await searchParticipatingGroups(hda, {
+        filters: f,
+        size,
+        fetchLimit: size,
+        page,
+        more: page > 1,
+        sort: sortSpec(),
+        calibForSearch,
+        textCalib,
+        readRawRows,
+        verifyRows: (r, cf) => verifyTouchRowsAllWords(r, checkF(cf)),
+        fallbackToSubject,
+        lookups,
+        caps: S.caps,
+        log,
+      });
+      for (const r of pgRes.rows || []) {
+        if (r && r.id && !byId.has(r.id)) byId.set(r.id, r);
+      }
+      if (job) {
+        job.total = Math.min(Math.max(pgRes.total || 0, byId.size), max);
+        job.done = Math.min(byId.size, max);
+        updateJob();
+      }
+      if (!pgRes.hasMore || !(pgRes.rows && pgRes.rows.length) || byId.size >= max) break;
+      await sleep(150);
+    }
+    kvSet("caps", S.caps);
+    return sortUnifiedRows([...byId.values()], "", "touch").slice(0, max);
+  }
+  const conditions = buildConditions(f, { ...S.calib, singleFullText: true, autoWildcard: S.settings.autoWildcard !== false });
   for (let page = 1; out.length < max; page++) {
     if (job && job.cancelled) break;
     const { rows, total } = await hda.listData("Incidents", { conditions, page, start: (page - 1) * size, limit: size, sort: sortSpec() });
+    checkReader(rows);
     out.push(...rows.map((r) => rowReader.read(r)));
-    if (job) { job.total = Math.min(total, max); job.done = out.length; updateJob(); }
+    if (job) { job.total = Math.min(total, max); job.done = Math.min(out.length, max); updateJob(); }
     if (!rows.length || out.length >= total) break;
     await sleep(150);
   }
@@ -2727,7 +2794,7 @@ async function exportCsv() {
         ["Visibile dal", (r) => fmtDateTime(r.visibleFrom)], ["Visibile al", (r) => fmtDateTime(r.visibleTo)],
       ];
     } else {
-      rows = src === "ar" ? filteredRows(arRows(), "ar").map(withArNames) : await fetchAllRows(1000, job);
+      rows = src === "ar" ? filteredRows(arRows(), "ar").map(withArNames) : filteredRows(await fetchAllRows(1000, job), "touch");
       cols = [
         ["Numero", (r) => ticketNumber(r.id)], ["Oggetto", (r) => r.subject], ["Stato", (r) => statusInfo(r.statusId, r.statusText).label],
         ["Tipo", (r) => r.typeText], ["Priorità", (r) => r.priorityText], ["Cliente", (r) => r.account], ["Codice cliente", (r) => r.customerCode],
@@ -2887,7 +2954,7 @@ function renderUpdateChrome() {
   const hasUpd = !!(lc && lc.status === "update_available");
 
   if (verEl) {
-    const curVer = (st && st.currentVersion) || (inExtension ? chrome.runtime.getManifest().version : "5.2.7");
+    const curVer = (st && st.currentVersion) || (inExtension ? chrome.runtime.getManifest().version : "5.2.8");
     verEl.textContent = hasUpd ? `↑ ${lc.remoteVersion}` : `v${curVer}`;
   }
   if (updBtn) updBtn.classList.toggle("has-update", hasUpd);

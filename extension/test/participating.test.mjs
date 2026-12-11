@@ -22,8 +22,12 @@ test("filters: participatingGroups viene riconosciuto come filtro restrittivo, d
   assert.deepEqual(buildConditions(f), [{ property: "id", value: "1", op: "eq", extKey: "TICKETDOMAIN", id: "Domain" }]);
 });
 
-test("lookups.usersOfGroups: risolve operatori via DefaultUserGroupID, gruppi secondari e utente corrente", async () => {
+test("lookups.usersOfGroups: risolve operatori via DefaultUserGroupID, gruppi secondari e utente corrente senza farsi inquinare da harvest()", async () => {
   const kv = memKv();
+  await kv.kvSet("lookups", {
+    at: Date.now(),
+    users: [{ id: "U_STALE", label: "Stale v527", groups: ["G100", "G999"], defaultGroupId: "G999" }],
+  });
   const hda = {
     async projection(ent, conds) {
       assert.equal(ent, "User");
@@ -35,22 +39,28 @@ test("lookups.usersOfGroups: risolve operatori via DefaultUserGroupID, gruppi se
         ];
       }
       if (p === "Relations.UserGroup.ID") {
-        throw new Error("Relations.UserGroup.ID non supportato");
+        return [
+          { ID: "U_SEC", FullName: "Marco Sec", Active: true, DefaultUserGroupID: "G999" },
+        ];
       }
       return [];
     },
   };
   const lookups = makeLookups(hda, kv);
-  // Appartenenza secondaria appresa dalle righe dei risultati
+  await lookups.restore();
+  // Ticket trasferito: harvest deve raccogliere il nome per l'autocompletamento senza inserire U_EXT tra i membri di G100
   lookups.harvest([
-    { ownerGroupId: "G100", ownerGroup: "Paghe Infinity", ownerUserId: "U_SEC", ownerUser: "Marco Sec" },
+    { ownerGroupId: "G100", ownerGroup: "Paghe Infinity", ownerUserId: "U_EXT", ownerUser: "Operatore Altro Gruppo" },
   ]);
+  assert.equal(lookups.label("users", "U_EXT"), "Operatore Altro Gruppo");
 
   const res = await lookups.usersOfGroups(["G100"], { currentUserId: "U_ME", defaultGroupId: "G100" });
   assert.equal(res.allIds[0], "U_ME", "utente corrente al primo posto");
   assert.ok(res.allIds.includes("U1") && res.allIds.includes("U_SEC") && res.allIds.includes("U_OLD"));
+  assert.equal(res.allIds.includes("U_EXT"), false, "harvest() non deve inquinare i membri del gruppo G100");
+  assert.equal(res.allIds.includes("U_STALE"), false, "restore() deve ripulire i gruppi non autorevoli senza groupsVer >= 2");
   assert.deepEqual(res.activeIds.includes("U_OLD"), false, "activeIds esclude utenti disattivati");
-  assert.ok(res.activeIds.includes("U1") && res.activeIds.includes("U_ME"));
+  assert.ok(res.activeIds.includes("U1") && res.activeIds.includes("U_ME") && res.activeIds.includes("U_SEC"));
 });
 
 test("searchParticipatingGroups: unisce Gruppo owner, Assegnato a, MODIFIEDTICKET (auto-calibrazione pipe → single) e conversazioni", async () => {
@@ -189,3 +199,147 @@ test("searchParticipatingGroups: rispetta Gruppo owner esplicito combinato con G
 
   assert.deepEqual(res.rows.map((r) => r.id), ["202Z"], "deve mantenere il vincolo AND su ownerGroups=G300 e trovare 202Z dall'oggetto + conversazione");
 });
+
+test("searchParticipatingGroups: trova operatori secondari del gruppo in TicketConversationItem anche se DefaultUserGroupID è un altro gruppo", async () => {
+  const tickets = {
+    "305Z": { c23: "305Z", c45: "Ticket gestito da G300 con nota di operatore secondario", c37: "G300", c8: "G300", c9: "U4", c38: "U4" },
+    "306Z": { c23: "306Z", c45: "Altro ticket solo G300", c37: "G300", c8: "G300", c9: "U4", c38: "U4" },
+  };
+  const convQueries = [];
+  const rowReader = makeRowReader(null);
+  const kv = memKv();
+
+  const hda = {
+    async projection(ent, conds) {
+      if (ent === "User") {
+        const p = conds[0] && conds[0].property;
+        if (p === "Relations.UserGroup.ID") {
+          return [{ ID: "U_SEC", FullName: "Operatore Secondario", Active: true, DefaultUserGroupID: "G999" }];
+        }
+        return [];
+      }
+      if (ent === "TicketConversationItem") {
+        convQueries.push(conds);
+        const userC = conds.find((c) => c.property === "UserID");
+        if (userC && userC.value.split("|").includes("U_SEC")) {
+          return [{ TicketID: "305Z" }];
+        }
+        return [];
+      }
+      return [];
+    },
+    async listData(_col, { conditions = [] }) {
+      const idC = conditions.find((c) => c.property === "ID");
+      if (idC) {
+        const rows = idC.value.split("|").map((id) => tickets[id]).filter(Boolean);
+        return { rows, total: rows.length };
+      }
+      return { rows: [], total: 0 };
+    },
+  };
+
+  const lookups = makeLookups(hda, kv);
+  const res = await searchParticipatingGroups(hda, {
+    filters: { ...emptyFilters(), participatingGroups: [{ id: "G100", label: "Paghe" }] },
+    size: 50,
+    fetchLimit: 50,
+    readRawRows: (rows) => rows.map((r) => rowReader.read(r)),
+    verifyRows: async (rows) => rows,
+    lookups,
+    caps: {},
+  });
+
+  assert.ok(convQueries.some((q) => q.some((c) => c.property === "UserID" && c.value.includes("U_SEC"))), "deve interrogare UserID includendo U_SEC");
+  assert.deepEqual(res.rows.map((r) => r.id), ["305Z"]);
+});
+
+test("searchParticipatingGroups: interroga sia AssignedUserGroupID che AssignedUserOrGroupID (ASSIGNEDUSER_NORMAL_VISIBILITY) e rispetta assigned esplicito", async () => {
+  const tickets = {
+    "401Z": { c23: "401Z", c45: "Assegnato via gruppo", c37: "G300", c8: "G100", c9: "U2", c38: "U4" },
+    "402Z": { c23: "402Z", c45: "In coda gruppo senza AssignedUserGroupID", c37: "G300", c8: "", c9: "G100", c38: "U4" },
+    "403Z": { c23: "403Z", c45: "Non di U2", c37: "G300", c8: "G100", c9: "U9", c38: "U4" },
+  };
+  const rowReader = makeRowReader(null);
+  const kv = memKv();
+
+  const hda = {
+    async projection() { return []; },
+    async listData(_col, { conditions = [] }) {
+      const ownerC = conditions.find((c) => c.property === "OwnerUserGroupID");
+      const agC = conditions.find((c) => c.property === "AssignedUserGroupID");
+      const orC = conditions.find((c) => c.property === "AssignedUserOrGroupID");
+      let rows = Object.values(tickets);
+      if (ownerC) rows = rows.filter((t) => ownerC.value.split("|").includes(t.c37));
+      if (agC) rows = rows.filter((t) => agC.value.split("|").includes(t.c8));
+      if (orC) rows = rows.filter((t) => orC.value.split("|").includes(t.c9));
+      return { rows, total: rows.length };
+    },
+  };
+
+  const lookups = makeLookups(hda, kv);
+  const res1 = await searchParticipatingGroups(hda, {
+    filters: { ...emptyFilters(), participatingGroups: [{ id: "G100", label: "Paghe" }] },
+    size: 50,
+    fetchLimit: 50,
+    readRawRows: (rows) => rows.map((r) => rowReader.read(r)),
+    verifyRows: async (rows) => rows,
+    lookups,
+    caps: {},
+  });
+  assert.deepEqual(res1.rows.map((r) => r.id).sort(), ["401Z", "402Z", "403Z"], "deve unire AssignedUserGroupID e AssignedUserOrGroupID");
+
+  const res2 = await searchParticipatingGroups(hda, {
+    filters: {
+      ...emptyFilters(),
+      participatingGroups: [{ id: "G100", label: "Paghe" }],
+      assigned: [{ id: "U2", label: "Paolo" }],
+    },
+    size: 50,
+    fetchLimit: 50,
+    readRawRows: (rows) => rows.map((r) => rowReader.read(r)),
+    verifyRows: async (rows) => rows,
+    lookups,
+    caps: {},
+  });
+  assert.deepEqual(res2.rows.map((r) => r.id), ["401Z"], "con Assegnato a esplicito (U2) non sovrascrive AssignedUserOrGroupFilter ed esclude 402Z/403Z");
+});
+
+test("searchParticipatingGroups: paginazione coerente su 3 pagine (hasMore vero finché restano righe)", async () => {
+  const all = [1, 2, 3, 4, 5].map((n) => ({ c23: `50${n}Z`, c45: `T${n}`, c37: "G100", c8: "G100", c9: "U1", c38: "U1" }));
+  const rowReader = makeRowReader(null);
+  const kv = memKv();
+
+  const hda = {
+    async projection() { return []; },
+    async listData(_col, { conditions = [], start = 0, limit = 50 }) {
+      const ownerC = conditions.find((c) => c.property === "OwnerUserGroupID");
+      if (!ownerC) return { rows: [], total: 0 };
+      const slice = all.slice(start, start + limit);
+      return { rows: slice, total: all.length };
+    },
+  };
+
+  const lookups = makeLookups(hda, kv);
+  const baseOpts = {
+    filters: { ...emptyFilters(), participatingGroups: [{ id: "G100", label: "Paghe" }] },
+    size: 2,
+    fetchLimit: 2,
+    readRawRows: (rows) => rows.map((r) => rowReader.read(r)),
+    verifyRows: async (rows) => rows,
+    lookups,
+    caps: {},
+  };
+
+  const p1 = await searchParticipatingGroups(hda, { ...baseOpts, page: 1, more: false });
+  assert.deepEqual(p1.rows.map((r) => r.id), ["501Z", "502Z"]);
+  assert.equal(p1.hasMore, true);
+
+  const p2 = await searchParticipatingGroups(hda, { ...baseOpts, page: 2, more: true });
+  assert.deepEqual(p2.rows.map((r) => r.id), ["503Z", "504Z"]);
+  assert.equal(p2.hasMore, true);
+
+  const p3 = await searchParticipatingGroups(hda, { ...baseOpts, page: 3, more: true });
+  assert.deepEqual(p3.rows.map((r) => r.id), ["505Z"]);
+  assert.equal(p3.hasMore, false);
+});
+

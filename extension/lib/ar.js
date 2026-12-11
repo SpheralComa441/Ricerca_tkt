@@ -577,8 +577,10 @@ export function buildArTicket({ id, row = null, detail = null } = {}) {
  * Client per il Vecchio Cruscotto: usa in priorità la scheda Area Riservata aperta tramite background.js,
  * con fallback a fetch diretto dall'estensione.
  */
-export function makeAr({ log = () => {}, fetch: fetchImpl = globalThis.fetch } = {}) {
+export function makeAr(opts = {}) {
+  const { log = () => {}, fetch: fetchImpl = globalThis.fetch } = opts;
   const inExt = typeof chrome !== "undefined" && !!(chrome.runtime && chrome.runtime.id);
+  const canDirect = inExt || typeof opts.fetch === "function" || !globalThis.location || globalThis.location.origin === AR_ORIGIN;
   const state = { connected: null, mcid: null, pArea: "TICKOPEXXX", idCenSer: "" };
   // dopo un collegamento diretto fallito non si riprova a ogni ricerca (sono 2-4 richieste in più):
   // si riprova dopo un minuto, o subito con checkStatus (al ritorno sulla scheda dell'app)
@@ -595,7 +597,7 @@ export function makeAr({ log = () => {}, fetch: fetchImpl = globalThis.fetch } =
   }
 
   async function discoverDirect() {
-    if (!fetchImpl) return false;
+    if (!fetchImpl || !canDirect) return false;
     // 1. La chiamata POST a spsl_wsolrresultsgrid_portlet.jsp con clientsideinclusion=true
     //    inizializza la portlet in sessione e restituisce `this.splResults.m_cID='...'`
     for (const portlet of ["spsl_wsolrresultsgrid_portlet.jsp", "gspl_wsolrresultsgrid_portlet.jsp"]) {
@@ -856,7 +858,7 @@ export function makeAr({ log = () => {}, fetch: fetchImpl = globalThis.fetch } =
     if (!/^\/(jsp|servlet)\//.test(String(path || ""))) throw new Error("Percorso non ammesso");
     const viaTab = await sendBridge({ cmd: "fetch", path, method, body });
     if (viaTab && viaTab.ok && typeof viaTab.text === "string" && viaTab.status < 400) return viaTab.text;
-    if (!fetchImpl) throw new Error("Area Riservata non raggiungibile");
+    if (!fetchImpl || !canDirect) throw new Error("Area Riservata non raggiungibile");
     const r = await fetchImpl(`${AR_BASE}${path}`, {
       method,
       credentials: "include",
@@ -913,7 +915,7 @@ export function makeAr({ log = () => {}, fetch: fetchImpl = globalThis.fetch } =
         fileName: fileNameFromDisposition(viaTab.contentDisposition) || fileName,
       };
     }
-    if (!fetchImpl) throw new Error("Area Riservata non raggiungibile");
+    if (!fetchImpl || !canDirect) throw new Error("Area Riservata non raggiungibile");
     const r = await fetchImpl(`${AR_BASE}${path}`, { method: "GET", credentials: "include" });
     if (!r.ok) throw new Error(`L'Area Riservata ha risposto ${r.status}`);
     const bytes = new Uint8Array(await r.arrayBuffer());

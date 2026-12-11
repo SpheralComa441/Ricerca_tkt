@@ -23,7 +23,7 @@ export const FILTER_DEFS = [
   { key: "types", touchId: "ObjectTypeFilter", property: "TicketTypeID", op: "in", kind: "multi", verified: true, label: "Tipo" },
   { key: "priorities", touchId: "PriorityFilter", property: "TicketPriorityID", op: "in", kind: "multi", verified: true, label: "Priorità" },
   { key: "ownerGroups", touchId: "OwnerUserGroupID", property: "OwnerUserGroupID", op: "eq", kind: "objects", verified: true, label: "Gruppo owner" },
-  { key: "participatingGroups", touchId: "ParticipatingGroups", property: "OwnerUserGroupID | AssignedUserGroupID | ModifiedBy", op: "in", kind: "objects", composite: true, verified: true, label: "Gruppo partecipante" },
+  { key: "participatingGroups", touchId: "ParticipatingGroups", property: "OwnerUserGroupID | AssignedUserGroupID | AssignedUserOrGroupID | ModifiedBy | TicketConversationItem", op: "in", kind: "objects", composite: true, verified: true, label: "Gruppo partecipante" },
   { key: "assigned", touchId: "AssignedUserOrGroupFilter", property: "AssignedUserOrGroupID", op: "eq", kind: "objects", verified: true, label: "Assegnato a" },
   { key: "ownerUsers", touchId: "OwnerUserID", property: "OwnerUserID", op: "eq", kind: "objects", verified: true, label: "Owner del ticket" },
   { key: "modifiedBy", touchId: "ModifiedBy", property: "id", op: "eq", extKey: "MODIFIEDTICKET", kind: "objects", verified: true, label: "Modificato da" },
