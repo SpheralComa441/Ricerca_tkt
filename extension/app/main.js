@@ -23,7 +23,7 @@ import { searchParticipatingGroups } from "../lib/participating.js";
 import { saveTicket, getTicket, searchArchive, archivedMap, archiveInfo, kvGet, kvSet, onKvChange, reviveRow } from "../lib/store.js";
 import { makeLookups } from "../lib/lookups.js";
 import { htmlToText, cleanText, isProbablyHtml, unescapeIfEscapedHtml } from "../lib/richtext.js";
-import { ticketIdFrom, ticketIdVariants, ticketNumber, isLegacyTicketNumber, isTouchNativeId, ticketMergeKey, fmtRelative, fmtDate, fmtDateTime, tokens, queryTerms, pool, sleep, csvCell, debounce } from "../lib/util.js";
+import { ticketIdFrom, ticketIdVariants, ticketNumber, displayTicketNumber, isLegacyTicketNumber, isTouchNativeId, ticketMergeKey, fmtRelative, fmtDate, fmtDateTime, tokens, queryTerms, pool, sleep, csvCell, debounce } from "../lib/util.js";
 
 const inExtension = typeof chrome !== "undefined" && !!(chrome.runtime && chrome.runtime.id);
 const DAY = 86400000;
@@ -186,7 +186,7 @@ const numberOf = (r) => {
   if (!r) return "";
   if (r.source === "kb" || isKbId(r.id)) return kbLabel(r);
   if (r.source === "faq" || isFaqId(r.id)) return faqLabel(r);
-  return "#" + ticketNumber(r.id);
+  return "#" + displayTicketNumber(r.id);
 };
 
 // ---------------------------------------------------------------- utilità
@@ -2135,7 +2135,7 @@ function filterTextOf(row) {
   const r = withArNames(row);
   if (r.source === "kb") return [numberOf(r), r.code, r.kbId, r.subject, r.problem, r.catalog, r.version, r.topic, r.typeText, r.statusText, r.assigned].filter(Boolean).join(" ");
   if (r.source === "faq") return [numberOf(r), r.code, r.faqId, r.subject, r.fullAnswer || r.problem, r.statusText, r.lang].filter(Boolean).join(" ");
-  return [ticketNumber(r.id), r.subject, r.problem, r.solution, r.fullText, r.account, r.customerCode, r.contact, r.ownerGroup, r.assigned, r.catalog, r.topic, statusInfo(r.statusId, r.statusText).label].filter(Boolean).join(" ");
+  return [displayTicketNumber(r.id), ticketNumber(r.id), r.subject, r.problem, r.solution, r.fullText, r.account, r.customerCode, r.contact, r.ownerGroup, r.assigned, r.catalog, r.topic, statusInfo(r.statusId, r.statusText).label].filter(Boolean).join(" ");
 }
 
 function filteredRows(rows, src = S.source) {
@@ -2453,6 +2453,23 @@ function toggleFilters() {
 
 // ---------------------------------------------------------------- lettura (Ticket / KB / FAQ)
 
+function applyCachedOperatorGroups(full) {
+  if (!full || !Array.isArray(full.timeline) || !lookups || typeof lookups.userGroupLabel !== "function") return [];
+  const missing = [];
+  const seen = new Set();
+  for (const e of full.timeline) {
+    if (!e || e.role !== "operator" || e.group || !e.userId) continue;
+    const lbl = lookups.userGroupLabel(e.userId);
+    if (lbl) {
+      e.group = lbl;
+    } else if (!seen.has(e.userId) && !/^#|^CP$|^G\d/i.test(e.userId)) {
+      seen.add(e.userId);
+      missing.push(e.userId);
+    }
+  }
+  return missing;
+}
+
 async function openTicket(id, row, { force = false } = {}) {
   if (!row && id) {
     const want = String(id).trim();
@@ -2496,6 +2513,8 @@ async function openTicket(id, row, { force = false } = {}) {
     if (!full.row && !full.ticket && !full.items.length && !(full.timeline && full.timeline.length)) {
       throw new Error("elemento non trovato o non visibile con il tuo utente");
     }
+    const isTouchTicket = full.source !== "ar" && full.source !== "storico" && full.source !== "kb" && full.source !== "faq";
+    const missingOpIds = isTouchTicket ? applyCachedOperatorGroups(full) : [];
     addRecent(full.id, full.row);
     for (const n of document.querySelectorAll("#results .item")) {
       if (n.dataset.id === id || n.dataset.id === full.id) n.classList.add("seen");
@@ -2509,6 +2528,28 @@ async function openTicket(id, row, { force = false } = {}) {
     renderReader(ctx, full);
     renderActivityPanel();
     soloTitle(full.row);
+    if (missingOpIds.length && lookups && typeof lookups.resolveUserGroups === "function") {
+      lookups.resolveUserGroups(missingOpIds)
+        .then((resolved) => {
+          if (!resolved) return;
+          let changed = 0;
+          for (const e of full.timeline || []) {
+            if (e && e.role === "operator" && !e.group && e.userId && resolved[e.userId]) {
+              e.group = resolved[e.userId];
+              changed++;
+            }
+          }
+          for (const it of full.items || []) {
+            if (it && it.role === "operator" && !it.group && it.userId && resolved[it.userId]) {
+              it.group = resolved[it.userId];
+            }
+          }
+          if (!changed) return;
+          if (S.settings.archiveOnRead) saveTicket(full).catch(() => {});
+          if (my === openSeq && S.current === full.id && !$("#reader").hidden) renderReader(ctx, full);
+        })
+        .catch((err) => log("reparto operatori: " + (err && err.message ? err.message : err)));
+    }
   } catch (e) {
     log(`lettura ${id}: ${e.message}`);
     if (e instanceof AuthError) setConn(false);
@@ -2804,7 +2845,7 @@ async function exportCsv() {
     } else {
       rows = src === "ar" ? filteredRows(arRows(), "ar").map(withArNames) : filteredRows(await fetchAllRows(1000, job), "touch");
       cols = [
-        ["Numero", (r) => ticketNumber(r.id)], ["Oggetto", (r) => r.subject], ["Stato", (r) => statusInfo(r.statusId, r.statusText).label],
+        ["Numero", (r) => displayTicketNumber(r.id)], ["Oggetto", (r) => r.subject], ["Stato", (r) => statusInfo(r.statusId, r.statusText).label],
         ["Tipo", (r) => r.typeText], ["Priorità", (r) => r.priorityText], ["Cliente", (r) => r.account], ["Codice cliente", (r) => r.customerCode],
         ["Contatto", (r) => r.contact], ["Gruppo owner", (r) => r.ownerGroup], ["Assegnato a", (r) => r.assigned], ["Owner del ticket", (r) => r.ownerUser],
         ["Prodotto", (r) => r.catalog], ["Classificazione", (r) => r.classCli], ["Aperto il", (r) => fmtDateTime(r.date)], ["Ultimo aggiornamento", (r) => fmtDateTime(r.lastChange)],
@@ -3000,7 +3041,7 @@ function renderUpdateChrome() {
   const hasUpd = !!(lc && lc.status === "update_available");
 
   if (verEl) {
-    const curVer = (st && st.currentVersion) || (inExtension ? chrome.runtime.getManifest().version : "5.2.9");
+    const curVer = (st && st.currentVersion) || (inExtension ? chrome.runtime.getManifest().version : "5.2.10");
     verEl.textContent = hasUpd ? `↑ ${lc.remoteVersion}` : `v${curVer}`;
   }
   if (updBtn) updBtn.classList.toggle("has-update", hasUpd);

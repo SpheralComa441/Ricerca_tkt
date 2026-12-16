@@ -1284,6 +1284,12 @@ select.input option { background: var(--surface); color: var(--text); }
   background: rgba(148, 163, 184, .06);
 }
 .tag-mini .ico { width: 12px; height: 12px; }
+.tag-mini.dept-tag {
+  background: rgba(37, 99, 235, .09);
+  border-color: rgba(37, 99, 235, .30);
+  color: #1d4ed8;
+  font-weight: 600;
+}
 .star-on { color: #fbbf24; display: inline-flex; align-items: center; }
 .star-on .ico { width: 14px; height: 14px; }
 
@@ -1926,6 +1932,12 @@ body.solo .rd-head, body.solo .rd-body {
   background: #121a2a;
   border-color: #3e4e6b;
   color: #dbe6f5;
+}
+:root:not([data-theme="light"]) .tag-mini.dept-tag {
+  background: rgba(56, 189, 248, .13);
+  border-color: rgba(125, 211, 252, .48);
+  color: #bae6fd;
+  font-weight: 600;
 }
 :root:not([data-theme="light"]) .tag-mini.second-lvl {
   background: var(--second-lvl-soft, rgba(192, 132, 252, .18));

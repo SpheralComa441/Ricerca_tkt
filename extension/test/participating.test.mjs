@@ -343,3 +343,52 @@ test("searchParticipatingGroups: paginazione coerente su 3 pagine (hasMore vero 
   assert.equal(p3.hasMore, false);
 });
 
+test("lookups.resolveUserGroups: risolve reparto via Projection e fallback GetObjectAndDescription (Test/Analisi) con cache", async () => {
+  const kv = memKv();
+  const calls = [];
+  const hda = {
+    async projection(entity, conds, cols) {
+      calls.push(`proj:${entity}:${cols.join(",")}`);
+      if (entity === "User" && cols.includes("DefaultUserGroup.Description")) {
+        throw new Error("Invalid column DefaultUserGroup.Description");
+      }
+      if (entity === "User") {
+        // Projection restituisce solo P7274X (gruppo visibile), NON P7404X (Analisi) né P8153X (Test)
+        return [{ ID: "P7274X", FullName: "VARRIALE MARIANGELA", Active: true, DefaultUserGroupID: "G10663HR" }];
+      }
+      if (entity === "UserGroup") {
+        const want = String((conds[0] && conds[0].value) || "").split("|");
+        if (want.includes("G10663HR")) return [{ ID: "G10663HR", Description: "Paghe Infinity - Paghe Web P", Active: true }];
+        return [];
+      }
+      return [];
+    },
+    async getObject(entity, id) {
+      calls.push(`getObj:${entity}:${id}`);
+      if (entity === "Users" && id === "P7404X") return { ID: "P7404X", FullName: "CASAGRANDE CARLO", DefaultUserGroupID: "G_ANA", Active: true };
+      if (entity === "Users" && id === "P8153X") return { ID: "P8153X", FullName: "SEGADELLI PAULO", DefaultUserGroupID: "G_TST", Active: true };
+      if (entity === "UserGroups" && id === "G_ANA") return { ID: "G_ANA", Description: "Analisi Paghe", Active: true };
+      if (entity === "UserGroups" && id === "G_TST") return { ID: "G_TST", Description: "Test Paghe", Active: true };
+      return null;
+    },
+  };
+
+  const lookups = makeLookups(hda, kv);
+  const res = await lookups.resolveUserGroups(["P7274X", "P7404X", "P8153X", "#BB#", "CP"]);
+  assert.deepEqual(res, {
+    P7274X: "Paghe Infinity - Paghe Web P",
+    P7404X: "Analisi Paghe",
+    P8153X: "Test Paghe",
+  });
+  assert.equal(lookups.userGroupLabel("P7404X"), "Analisi Paghe");
+  assert.equal(lookups.userGroupLabel("P8153X"), "Test Paghe");
+  assert.equal(lookups.userGroupLabel("#BB#"), "");
+
+  // Seconda chiamata sugli stessi operatori: 0 chiamate di rete (tutto in cache)
+  const before = calls.length;
+  const res2 = await lookups.resolveUserGroups(["P7274X", "P7404X", "P8153X"]);
+  assert.equal(calls.length, before, "nessuna richiesta di rete per operatori già in cache");
+  assert.deepEqual(res2, res);
+});
+
+

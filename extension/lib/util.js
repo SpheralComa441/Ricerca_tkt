@@ -118,9 +118,18 @@ export function ticketIdFrom(q) {
   return m[1].length >= 8 ? m[1] + "Z" : m[1];
 }
 
-/** "10500123Z" → "10500123" (come lo scrivono le persone) */
+/** "10500123Z" → "10500123" (forma numerica senza suffisso usata per confronti e Vecchio Cruscotto) */
 export function ticketNumber(id) {
   return stripTicketPrefix(id).replace(/Z$/i, "");
+}
+
+/**
+ * Numero ticket mostrato all'utente: conserva la "Z" maiuscola sui ticket nativi di HDA TOUCH
+ * (es. "12044583Z" → "12044583Z") e non la aggiunge ai ticket migrati o del Vecchio Cruscotto ("9042633").
+ */
+export function displayTicketNumber(id) {
+  const s = stripTicketPrefix(id);
+  return /^\d{5,10}[A-Za-z]$/.test(s) ? s.toUpperCase() : s;
 }
 
 /** Vero se l'ID è quello di un ticket nativo di HDA TOUCH (cifre + "Z"). */

@@ -50,7 +50,7 @@ test("zip: sanitizeZipEntryName, dedupeZipNames e attachmentsZipFilename", () =>
     dedupeZipNames(["Cattura.PNG", "cattura.png", "Cattura.PNG", "README"]),
     ["Cattura.PNG", "cattura (2).png", "Cattura (3).PNG", "README"],
   );
-  assert.equal(attachmentsZipFilename({ id: "11973804Z", source: "touch" }), "allegati_ticket_11973804.zip");
+  assert.equal(attachmentsZipFilename({ id: "11973804Z", source: "touch" }), "allegati_ticket_11973804Z.zip");
   assert.equal(attachmentsZipFilename({ id: "9018200", source: "ar" }), "allegati_ticket_9018200.zip");
   assert.equal(attachmentsZipFilename({ id: "KB4335", source: "kb", label: "KB4335Z" }), "allegati_KB4335Z.zip");
   assert.equal(attachmentsZipFilename({ id: "FAQ5857", source: "faq", label: "FAQ25598HR" }), "allegati_FAQ25598HR.zip");

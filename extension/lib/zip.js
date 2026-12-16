@@ -2,7 +2,7 @@
 // Usa CompressionStream("deflate-raw") quando conviene (con STORE automatico su file già compressi o piccoli)
 // e flag UTF-8 (0x0800) così accenti e spazi nei nomi file restano intatti su Windows e macOS.
 
-import { ticketNumber } from "./util.js";
+import { displayTicketNumber } from "./util.js";
 
 const CRC_TABLE = (() => {
   const t = new Uint32Array(256);
@@ -69,7 +69,7 @@ export function attachmentsZipFilename({ id = "", source = "touch", label = "" }
       .replace(/^_+|_+$/g, "");
   if (source === "kb") return `allegati_${safe(label || id || "KB") || "KB"}.zip`;
   if (source === "faq") return `allegati_${safe(label || id || "FAQ") || "FAQ"}.zip`;
-  const num = ticketNumber(id || label || "");
+  const num = displayTicketNumber(id || label || "");
   return `allegati_ticket_${safe(num || id || "ticket") || "ticket"}.zip`;
 }
 

@@ -4,7 +4,7 @@
 // quello che compare nei risultati delle ricerche ("raccolti"), così i suggerimenti funzionano
 // anche se un elenco completo non è disponibile.
 
-import { norm, tokens } from "./util.js";
+import { norm, tokens, pool } from "./util.js";
 
 const DAY = 86400000;
 
@@ -20,7 +20,11 @@ export function makeLookups(hda, { kvGet, kvSet, log = () => {} }) {
   };
   const loaded = { groups: false, users: false, userGroups: false, catalog: false, services: false, catalogItems: false, catalogFolders: false };
   const groupMembers = new Map(); // groupId → Set<userId>
+  const checkedUsers = new Set(); // userId già interrogati senza gruppo disponibile nella sessione
+  const checkedGroups = new Set(); // groupId già interrogati senza descrizione nella sessione
   let relUserGroupOk = null;
+  let userGroupDotOk = null; // User.DefaultUserGroup.Description in Projection("User")
+  let relGroupUserOk = null; // Relations.User.ID in Projection("UserGroup")
   let fullAt = 0; // quando sono stati caricati gli elenchi completi (resta valido 7 giorni)
   const inflight = {}; // un solo caricamento alla volta per elenco (si scrive mentre carica)
   const failed = {}; // elenchi non disponibili: non si riprova a ogni tasto
@@ -61,11 +65,25 @@ export function makeLookups(hda, { kvGet, kvSet, log = () => {} }) {
         ...(Array.isArray(extra.groups) ? extra.groups : []),
       ]);
       const defG = String(extra.defaultGroupId || (prev && prev.defaultGroupId) || "").trim();
+      const defGName = String(extra.defaultGroupName || (prev && prev.defaultGroupName) || "").trim();
       if (defG) gSet.add(defG);
       const mergedGroups = [...gSet];
-      const changed = !prev || prev.label !== lbl || (defG && defG !== (prev.defaultGroupId || "")) || (mergedGroups.length !== ((prev.groups && prev.groups.length) || 0));
+      const changed =
+        !prev ||
+        prev.label !== lbl ||
+        (defG && defG !== (prev.defaultGroupId || "")) ||
+        (defGName && defGName !== (prev.defaultGroupName || "")) ||
+        mergedGroups.length !== ((prev.groups && prev.groups.length) || 0);
       if (changed) {
-        m.set(sid, { id: sid, ...prev, ...extra, label: lbl, ...(defG ? { defaultGroupId: defG } : {}), ...(mergedGroups.length ? { groups: mergedGroups } : {}) });
+        m.set(sid, {
+          id: sid,
+          ...prev,
+          ...extra,
+          label: lbl,
+          ...(defG ? { defaultGroupId: defG } : {}),
+          ...(defGName ? { defaultGroupName: defGName } : {}),
+          ...(mergedGroups.length ? { groups: mergedGroups } : {}),
+        });
         dirty = true;
       }
       for (const gid of mergedGroups) addUserGroup(sid, gid);
@@ -433,11 +451,200 @@ export function makeLookups(hda, { kvGet, kvSet, log = () => {} }) {
     return { allIds: matched, activeIds: activeIds.length ? activeIds : matched };
   }
 
+  function userGroupLabel(userId) {
+    const uid = String(userId || "").trim();
+    if (!uid || /^#|^CP$|^G\d/i.test(uid)) return "";
+    const u = lists.users.get(uid);
+    if (!u) return "";
+    if (u.defaultGroupName) return String(u.defaultGroupName).trim();
+    if (u.defaultGroupId) {
+      const g = lists.groups.get(String(u.defaultGroupId));
+      if (g && g.label) return g.label;
+    }
+    if (Array.isArray(u.groups)) {
+      for (const gid of u.groups) {
+        const g = lists.groups.get(String(gid));
+        if (g && g.label) return g.label;
+      }
+    }
+    return "";
+  }
+
+  /**
+   * Risolve il reparto/gruppo di appartenenza di un elenco di operatori (es. colleghi di 1°/2° livello,
+   * Test, Analisi) usando in ordine: cache locale → Projection("User") → GetObjectAndDescription/Users
+   * → Projection("UserGroup") → GetObjectAndDescription/UserGroups.
+   */
+  async function resolveUserGroups(userIds, { signal } = {}) {
+    const uids = [...new Set((userIds || []).map((x) => String(x || "").trim()).filter((id) => id && !/^#|^CP$|^G\d/i.test(id)))];
+    if (!uids.length) return {};
+
+    const missingUids = uids.filter((uid) => !userGroupLabel(uid) && !checkedUsers.has(uid));
+
+    if (missingUids.length) {
+      // 1. Tentativo veloce in blocco via Projection("User", ID in ...)
+      if (typeof hda.projection === "function") {
+        const cond = missingUids.length > 1
+          ? [{ property: "ID", op: "in", value: missingUids.join("|") }]
+          : [{ property: "ID", op: "eq", value: missingUids[0] }];
+        let rows = null;
+        if (userGroupDotOk !== false) {
+          try {
+            rows = await hda.projection("User", cond, ["ID", "FullName", "Active", "DefaultUserGroupID", "DefaultUserGroup.Description"], 200, signal);
+            userGroupDotOk = true;
+          } catch (e) {
+            if (e && (e.name === "AbortError" || e.name === "AuthError")) throw e;
+            if (/column|property|field|expression|invalid|unknown|defaultusergroup/i.test(String(e.message || ""))) {
+              userGroupDotOk = false;
+            }
+            log(`reparto operatori (User.DefaultUserGroup.Description): ${e.message}`);
+          }
+        }
+        if (!rows) {
+          try {
+            rows = await hda.projection("User", cond, ["ID", "FullName", "Active", "DefaultUserGroupID"], 200, signal);
+          } catch (e) {
+            if (e && (e.name === "AbortError" || e.name === "AuthError")) throw e;
+            log(`reparto operatori (Projection User): ${e.message}`);
+          }
+        }
+        if (Array.isArray(rows)) {
+          for (const r of rows) {
+            if (!r || !r.ID) continue;
+            const defG = String(r.DefaultUserGroupID || "").trim();
+            const defGName = String(r["DefaultUserGroup.Description"] || "").trim();
+            if (defG && defGName) add("groups", defG, defGName);
+            add("users", r.ID, r.FullName || r.ID, {
+              inactive: r.Active === false,
+              ...(defG ? { defaultGroupId: defG } : {}),
+              ...(defGName ? { defaultGroupName: defGName } : {}),
+            });
+          }
+        }
+      }
+
+      // 2. Per gli operatori non restituiti da Projection (es. altri reparti / 2° livello),
+      // legge la scheda diretta GetObjectAndDescription/<uid>?entity=Users (stesso endpoint usato da Touch).
+      const stillNoGroupId = missingUids.filter((uid) => {
+        const u = lists.users.get(uid);
+        return !(u && (u.defaultGroupName || u.defaultGroupId));
+      });
+      if (stillNoGroupId.length && typeof hda.getObject === "function") {
+        await pool(stillNoGroupId, 4, async (uid) => {
+          try {
+            const obj = await hda.getObject("Users", uid, signal);
+            if (obj && (obj.ID || obj.FullName || obj.ObjectDescription)) {
+              const defG = String(obj.DefaultUserGroupID || "").trim();
+              add("users", obj.ID || uid, obj.FullName || obj.ObjectDescription || uid, {
+                inactive: obj.Active === false,
+                ...(defG ? { defaultGroupId: defG } : {}),
+              });
+            }
+          } catch (e) {
+            if (e && (e.name === "AbortError" || e.name === "AuthError")) throw e;
+            log(`scheda operatore ${uid}: ${e.message}`);
+          }
+        });
+      }
+
+      // 3. Se un operatore non ha DefaultUserGroupID valorizzato, prova la relazione inversa UserGroup(Relations.User.ID)
+      const stillEmpty = missingUids.filter((uid) => {
+        const u = lists.users.get(uid);
+        return !(u && (u.defaultGroupName || u.defaultGroupId || (Array.isArray(u.groups) && u.groups.length)));
+      });
+      if (stillEmpty.length && relGroupUserOk !== false && typeof hda.projection === "function") {
+        for (const uid of stillEmpty) {
+          if (relGroupUserOk === false) break;
+          try {
+            const gRows = await hda.projection("UserGroup", [{ property: "Relations.User.ID", op: "eq", value: uid }], ["ID", "Description", "Active"], 5, signal);
+            relGroupUserOk = true;
+            const pick = (gRows || []).find((g) => g && g.ID && g.Description && g.Active !== false) || (gRows || []).find((g) => g && g.ID && g.Description);
+            if (pick) {
+              add("groups", pick.ID, pick.Description, { inactive: pick.Active === false });
+              const prev = lists.users.get(uid);
+              add("users", uid, (prev && prev.label) || uid, {
+                defaultGroupId: String(pick.ID).trim(),
+                defaultGroupName: String(pick.Description).trim(),
+              });
+            }
+          } catch (e) {
+            if (e && (e.name === "AbortError" || e.name === "AuthError")) throw e;
+            relGroupUserOk = false;
+            log(`relazione UserGroup per operatore: ${e.message}`);
+          }
+        }
+      }
+    }
+
+    // 4. Risolve le descrizioni dei DefaultUserGroupID non ancora presenti in cache
+    const missingGids = [];
+    const seenG = new Set();
+    for (const uid of uids) {
+      const u = lists.users.get(uid);
+      if (!u || u.defaultGroupName) continue;
+      const cand = [u.defaultGroupId, ...(Array.isArray(u.groups) ? u.groups : [])].filter(Boolean);
+      for (const gid of cand) {
+        const s = String(gid).trim();
+        if (!s || seenG.has(s) || lists.groups.has(s) || checkedGroups.has(s)) continue;
+        seenG.add(s);
+        missingGids.push(s);
+      }
+    }
+
+    if (missingGids.length) {
+      if (typeof hda.projection === "function") {
+        try {
+          const gCond = missingGids.length > 1
+            ? [{ property: "ID", op: "in", value: missingGids.join("|") }]
+            : [{ property: "ID", op: "eq", value: missingGids[0] }];
+          const gRows = await hda.projection("UserGroup", gCond, ["ID", "Description", "Active"], 200, signal);
+          for (const g of gRows || []) {
+            if (g && g.ID && g.Description) add("groups", g.ID, g.Description, { inactive: g.Active === false });
+          }
+        } catch (e) {
+          if (e && (e.name === "AbortError" || e.name === "AuthError")) throw e;
+          log(`descrizione reparti (Projection UserGroup): ${e.message}`);
+        }
+      }
+      const stillMissingGids = missingGids.filter((gid) => !lists.groups.has(gid) && !checkedGroups.has(gid));
+      if (stillMissingGids.length && typeof hda.getObject === "function") {
+        await pool(stillMissingGids, 4, async (gid) => {
+          try {
+            const gObj = await hda.getObject("UserGroups", gid, signal);
+            const desc = gObj && (gObj.Description || gObj.ObjectDescription);
+            if (desc) add("groups", gid, desc, { inactive: gObj.Active === false });
+            else checkedGroups.add(gid);
+          } catch (e) {
+            if (e && (e.name === "AbortError" || e.name === "AuthError")) throw e;
+            checkedGroups.add(gid);
+            log(`scheda reparto ${gid}: ${e.message}`);
+          }
+        });
+      }
+    }
+
+    const out = {};
+    for (const uid of uids) {
+      const lbl = userGroupLabel(uid);
+      if (lbl) {
+        const u = lists.users.get(uid);
+        if (u && u.defaultGroupName !== lbl) add("users", uid, u.label || uid, { defaultGroupName: lbl });
+        out[uid] = lbl;
+      } else if (missingUids.includes(uid)) {
+        checkedUsers.add(uid);
+      }
+    }
+    scheduleSave();
+    return out;
+  }
+
   return {
     restore,
     harvest,
     loadFull,
     usersOfGroups,
+    userGroupLabel,
+    resolveUserGroups,
     searchAccounts,
     all(kind) {
       return lists[kind] ? [...lists[kind].values()] : [];

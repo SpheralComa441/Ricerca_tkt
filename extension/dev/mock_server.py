@@ -80,8 +80,12 @@ FAQ_MAP = {
 
 rnd = random.Random(42)
 GROUPS = [("G100", "Paghe Infinity"), ("G200", "Contabilità Ad Hoc"), ("G300", "Presenze e HR"), ("G400", "Fatturazione elettronica")]
+EXTRA_GROUPS = [("G500", "Analisi Paghe"), ("G600", "Test Paghe")]
 USERS = [("U1", "Laura Verdi", "G100"), ("U2", "Paolo Neri", "G100"), ("U3", "Giulia Galli", "G200"), ("U4", "Marco Fontana", "G300"), ("U5", "Sara Conti", "G400")]
-USER_GROUP_OF = {uid: gid for uid, _, gid in USERS}
+EXTRA_USERS = [("P7404X", "CASAGRANDE CARLO", "G500"), ("P8153X", "SEGADELLI PAULO", "G600")]
+ALL_GROUPS = dict(GROUPS + EXTRA_GROUPS)
+ALL_USERS = {uid: (name, gid) for uid, name, gid in USERS + EXTRA_USERS}
+USER_GROUP_OF = {uid: gid for uid, (_, gid) in ALL_USERS.items()}
 ACCOUNTS = [("A1", "Alfa Meccanica Srl", "100234", "Brescia"), ("A2", "Beta Servizi Spa", "100877", "Milano"),
             ("A3", "Studio Gamma", "101552", "Lodi"), ("A4", "Delta Logistica Srl", "102001", "Bergamo"), ("A5", "Epsilon Coop", "103310", "Cremona")]
 CONTACTS = [("C1", "Anna", "Bianchi"), ("C2", "Luca", "Ferrari"), ("C3", "Elena", "Russo"), ("C4", "Davide", "Colombo")]
@@ -254,7 +258,11 @@ def conversation(t):
          "TextHTML": f"<p>Nota interna: probabile regressione dell'ultimo aggiornamento, verificato su ambiente di test.</p><p><img src=\"data:image/png;base64,{SAMPLE_PNG_B64}\" alt=\"Schermata test\"></p>",
          "FirstUpdate": base + timedelta(hours=3), "SiteVisible": False},
         {"ID": t["ID"] + "-2b", "UserID": "U4", "User.FullName": "Marco Fontana", "Text": "Scambio 2° livello: anomalia confermata sul motore di calcolo, patch prevista nella prossima release.", "FirstUpdate": base + timedelta(hours=4), "SiteVisible": False, "OTHERDEPT": True, "REMOTETKT": "2L-9941"},
-        {"ID": t["ID"] + "-3", "UserID": "#HDAMAIL#", "ContactID": t["ContactID"], "Contact.FirstName": t["Contact.FirstName"], "Contact.LastName": t["Contact.LastName"], "Account.CompanyName": t["Account.CompanyName"],
+        {"ID": t["ID"] + "-2c", "UserID": "P7404X", "User.FullName": "CASAGRANDE CARLO", "Text": "Confermato da Analisi: necessario ricalcolo voci statistiche per i cessati.", "FirstUpdate": base + timedelta(hours=4, minutes=20), "SiteVisible": False},
+        {"ID": t["ID"] + "-2d", "UserID": "P8153X", "User.FullName": "SEGADELLI PAULO", "Text": "Verifica Test completata su ambiente 26.12.", "FirstUpdate": base + timedelta(hours=4, minutes=35), "SiteVisible": False},
+        {"ID": t["ID"] + "-2e", "UserID": "#BB#", "User.FullName": "BrainBusiness", "ContactID": t["ContactID"], "Contact.FirstName": t["Contact.FirstName"], "Contact.LastName": t["Contact.LastName"], "AccountID": t["AccountID"], "Account.CompanyName": t["Account.CompanyName"],
+         "Text": "Ma rifare il cedolino con il conguaglio per i licenziati è un problema?", "FirstUpdate": base + timedelta(hours=4, minutes=50), "SiteVisible": True},
+        {"ID": t["ID"] + "-3", "UserID": "#HDAMAIL#", "ContactID": t["ContactID"], "Contact.FirstName": t["Contact.FirstName"], "Contact.LastName": t["Contact.LastName"], "AccountID": t["AccountID"], "Account.CompanyName": t["Account.CompanyName"],
          "Text": f"Versione 26.12.00, grazie.\n\nIl giorno {base:%d/%m/%Y} Assistenza ha scritto:\n> Buongiorno, abbiamo preso in carico la segnalazione.",
          "TextHTML": "&lt;p&gt;Versione 26.12.00, grazie. Vedi allegato e schermata:&lt;/p&gt;\r\n&lt;p&gt;&lt;img src=&quot;Image/InlineImage/0b6a1d8c-6e20-479a-b4b8-a54352a3dbcd&quot; data-mce-src=&quot;Image/InlineImage/0b6a1d8c-6e20-479a-b4b8-a54352a3dbcd&quot;&gt;&lt;/p&gt;",
          "FirstUpdate": base + timedelta(hours=5), "SiteVisible": True},
@@ -423,6 +431,15 @@ class Handler(SimpleHTTPRequestHandler):
                     cfg = {"data": {"Question": q["Question"], "AnswerHTML": q["AnswerHTML"], "Data": {"Attachments": None}}, "htmlContents": ["AnswerHTML"]}
                     return self.send_js('Ext.ComponentManager.onAvailable("x",function(){var x={"ConfigurationHolder":true,"HTMLPreviewConfig":' + json.dumps(json.dumps(cfg)) + '};});')
             return self.send_json({"success": False}, 404)
+        if u.path.startswith("/HDAPortal/WSCView/GetObjectAndDescription/"):
+            rec_id = urllib.parse.unquote(u.path.rsplit("/", 1)[-1])
+            if ent in ("Users", "User") and rec_id in ALL_USERS:
+                name, gid = ALL_USERS[rec_id]
+                return self.send_json({"success": True, "data": {"ID": rec_id, "FullName": name, "ObjectDescription": name, "DefaultUserGroupID": gid, "Active": True}})
+            if ent in ("UserGroups", "UserGroup") and rec_id in ALL_GROUPS:
+                desc = ALL_GROUPS[rec_id]
+                return self.send_json({"success": True, "data": {"ID": rec_id, "Description": desc, "ObjectDescription": desc, "Active": True}})
+            return self.send_json({"success": False, "result": {"desc": "non trovato"}}, 404)
         if u.path.startswith("/HDAPortal/WSC/Get/"):
             parts = [p for p in u.path.split("/") if p]
             if len(parts) >= 5 and parts[3] == "Incident" and parts[4] in BY_ID:
@@ -555,6 +572,10 @@ class Handler(SimpleHTTPRequestHandler):
                             src = [it for it in src if isinstance(it.get("FirstUpdate"), datetime) and (it["FirstUpdate"] > dv if op == "gt" else it["FirstUpdate"] >= dv if op == "ge" else it["FirstUpdate"] <= dv)]
                 elif ent == "UserGroup":
                     src = [{"ID": i, "Description": d, "Active": True} for i, d in GROUPS]
+                    for c in conds:
+                        if c.get("property") == "ID":
+                            want = set(str(c.get("value", "")).split("|"))
+                            src = [r for r in src if r.get("ID") in want]
                 elif ent == "User":
                     src = [{"ID": i, "FullName": d, "Active": True, "DefaultUserGroupID": ug} for i, d, ug in USERS]
                     for c in conds:

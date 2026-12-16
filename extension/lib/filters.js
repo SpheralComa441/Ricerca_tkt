@@ -8,7 +8,7 @@
 //   2. la configurazione dell'elenco (campi "isFilter" con "filterOperator");
 //   3. i valori predefiniti qui sotto.
 
-import { ticketIdFrom, queryTerms, norm } from "./util.js";
+import { ticketIdFrom, displayTicketNumber, queryTerms, norm } from "./util.js";
 import { stem } from "./relevance.js";
 import { statusInfo, STATUS_GROUPS, statusesOfGroup } from "./statuses.js";
 
@@ -231,7 +231,7 @@ export function describeFilters(f) {
   const text = String(f.text || "").trim();
   if (text) {
     const tid = ticketIdFrom(text);
-    chips.push({ key: "text", label: tid ? `Ticket n. ${tid.replace(/Z$/, "")}` : `Testo: “${text}”` });
+    chips.push({ key: "text", label: tid ? `Ticket n. ${displayTicketNumber(tid)}` : `Testo: “${text}”` });
   }
   if (f.statuses && f.statuses.length) {
     // se gli stati scelti sono esattamente un gruppo, si mostra il nome del gruppo

@@ -91,8 +91,8 @@ export function makeHda(transport, opts = {}) {
       return rows.map((r) => Object.fromEntries(columns.map((c, i) => [c, r[names[i]] ?? r[c] ?? null])));
     },
 
-    async getObject(collection, id) {
-      const data = await get(`/WSCView/GetObjectAndDescription/${encodeURIComponent(id)}${query({ _pl: pl, entity: collection, _dc: Date.now() })}`);
+    async getObject(collection, id, signal) {
+      const data = await get(`/WSCView/GetObjectAndDescription/${encodeURIComponent(id)}${query({ _pl: pl, entity: collection, _dc: Date.now() })}`, signal);
       return data.data || null;
     },
 

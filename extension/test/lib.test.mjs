@@ -3,7 +3,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
-import { parseMsDate, ticketIdFrom, ticketIdVariants, ticketNumber, isLegacyTicketNumber, isTouchNativeId, ticketMergeKey, tokens, queryTerms, matchesAllTokens, norm, csvCell, fmtDate } from "../lib/util.js";
+import { parseMsDate, ticketIdFrom, ticketIdVariants, ticketNumber, displayTicketNumber, isLegacyTicketNumber, isTouchNativeId, ticketMergeKey, tokens, queryTerms, matchesAllTokens, norm, csvCell, fmtDate } from "../lib/util.js";
 import { parseListConfig } from "../lib/listconfig.js";
 import { makeRowReader } from "../lib/rows.js";
 import { buildConditions, emptyFilters, formatDateValue, learnFromConditions, ruleFor, DEF, describeFilters, filterPayload, pickCalibrationSample, isUnconstrained, hasNarrowingFilter, primaryTerm } from "../lib/filters.js";
@@ -45,6 +45,9 @@ test("numero ticket ↔ ID HDA: 8 cifre → Z, 5-7 cifre senza Z, la Z scritta r
   assert.equal(ticketIdFrom("tk"), null);
   assert.equal(ticketNumber("10500123Z"), "10500123");
   assert.equal(ticketNumber("9042633"), "9042633");
+  assert.equal(displayTicketNumber("12044583Z"), "12044583Z");
+  assert.equal(displayTicketNumber("#12044583z"), "12044583Z");
+  assert.equal(displayTicketNumber("9042633"), "9042633");
   assert.equal(isLegacyTicketNumber("9018200"), true);
   assert.equal(isLegacyTicketNumber("#8907717"), true);
   assert.equal(isLegacyTicketNumber("9018200Z"), false);

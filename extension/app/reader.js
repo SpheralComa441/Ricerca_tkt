@@ -1,7 +1,7 @@
 // Lettore: Ticket (Touch / Vecchio Cruscotto / Storico), Knowledge Base (HD Touch) e FAQ (HD Touch).
 
 import { h, clear, icon, highlight, toast } from "./dom.js";
-import { fmtDateTime, fmtDate, ticketNumber, tokens, isLegacyTicketNumber, debounce } from "../lib/util.js";
+import { fmtDateTime, fmtDate, displayTicketNumber, tokens, isLegacyTicketNumber, debounce } from "../lib/util.js";
 import { statusInfo } from "../lib/statuses.js";
 import { sanitizeHtml, textToFragment, splitQuoted, htmlToText } from "../lib/richtext.js";
 import { timelineText, formatTicketTxt, ticketTxtFilename } from "../lib/ticket.js";
@@ -18,7 +18,7 @@ const shownNumber = (id, row, full) =>
     ? kbLabel(row && (row.code || row.kbId) ? row : { id })
     : isFaqRow(id, row, full)
       ? faqLabel(row && (row.code || row.faqId) ? row : { id })
-      : ticketNumber(id);
+      : displayTicketNumber(id);
 
 const ROLE_LABEL = { customer: "Cliente", operator: "Operatore", system: "Sistema" };
 
@@ -909,7 +909,11 @@ function entryEl(ctx, e, parentId, allAttachments, source = "touch") {
   if (e.kind === "doc") { cls = "msg doc"; role = e.author || "Contenuto"; }
   if (e.internal) { cls += " internal"; role = e.secondLevel ? "Nota interna · 2° livello" : "Nota interna"; }
   if (e.secondLevel) cls += " second-level";
-  const who = e.kind === "doc" || e.kind === "question" ? "" : e.author || (e.kind === "request" ? "Cliente" : "");
+  let who = e.kind === "doc" || e.kind === "question" ? "" : e.author || (e.kind === "request" ? "Cliente" : "");
+  const deptName = e.role === "operator" ? String(e.group || "").trim() : "";
+  if (who && deptName && who.endsWith(`(${deptName})`)) {
+    who = who.slice(0, -(`(${deptName})`.length)).trim();
+  }
   const secondLvlTag = e.secondLevel
     ? typeof e.otherDept === "string" && e.otherDept.trim()
       ? e.otherDept.trim()
@@ -917,15 +921,17 @@ function entryEl(ctx, e, parentId, allAttachments, source = "touch") {
         ? `2° livello · ${e.remoteTicket.trim()}`
         : "2° livello"
     : "";
+  const showSecondLvl = secondLvlTag && secondLvlTag.toLowerCase() !== deptName.toLowerCase();
   return h("article", { class: cls, dataset: { internal: e.internal ? "1" : "0" } },
     h("div", { class: "msg-card" },
       h("div", { class: "msg-h" },
         h("span", { class: "role" }, role),
         who ? h("span", { class: "who" }, who) : null,
+        deptName && deptName.toLowerCase() !== who.toLowerCase() ? h("span", { class: "tag-mini dept-tag", title: "Reparto / gruppo dell'operatore" }, deptName) : null,
         e.to ? h("span", { class: "hint" }, "→ " + e.to) : null,
         e.label ? h("span", { class: "tag-mini", title: "Causale del movimento" }, e.label) : null,
         e.account && e.account !== who ? h("span", { class: "hint" }, e.account) : null,
-        secondLvlTag ? h("span", { class: "tag-mini second-lvl", title: "Scambio con secondo livello / altro reparto" }, secondLvlTag) : null,
+        showSecondLvl ? h("span", { class: "tag-mini second-lvl", title: "Scambio con secondo livello / altro reparto" }, secondLvlTag) : null,
         e.internal ? h("span", { class: "tag-mini internal-tag", title: "Non visibile al cliente" }, icon("lock"), " interna") : null,
         e.date ? h("span", { class: "at", title: e.date.toLocaleString("it-IT") }, fmtDateTime(e.date)) : null),
       bodyOf(ctx, e, parentId, allAttachments, source),

@@ -1,13 +1,13 @@
 // Ticket completo: dati, richiesta, conversazione, soluzione, allegati → una sola timeline ordinata.
 
-import { parseMsDate, fmtDateTime, norm, ticketNumber, ticketIdVariants, isLegacyTicketNumber, isTouchNativeId } from "./util.js";
+import { parseMsDate, fmtDateTime, norm, ticketNumber, displayTicketNumber, ticketIdVariants, isLegacyTicketNumber, isTouchNativeId } from "./util.js";
 import { htmlToText, cleanText, isProbablyHtml, unescapeIfEscapedHtml, hasHtmlImages } from "./richtext.js";
 import { guessMimeFromName } from "./hda.js";
 import { statusInfo } from "./statuses.js";
 import { buildArTicket } from "./ar.js";
 
 // Colonne base della conversazione (verificate via Projection su Touch)
-export const CONV_COLUMNS_CORE = ["ID", "Text", "TextHTML", "FirstUpdate", "UserID", "User.FullName", "ContactID", "Contact.FirstName", "Contact.LastName", "Account.CompanyName", "SiteVisible", "MSGDIR", "TicketConversationItemStat.AttachmentCount"];
+export const CONV_COLUMNS_CORE = ["ID", "Text", "TextHTML", "FirstUpdate", "UserID", "User.FullName", "ContactID", "Contact.FirstName", "Contact.LastName", "AccountID", "Account.CompanyName", "SiteVisible", "MSGDIR", "TicketConversationItemStat.AttachmentCount"];
 // Colonne complete della conversazione (include i campi verificati da ConversationHistory: altro reparto / 2° livello, ticket remoto, major incident)
 export const CONV_COLUMNS = [...CONV_COLUMNS_CORE, "OTHERDEPT", "REMOTETKT", "FROMMAJINC"];
 // Alias della vista ConversationHistory di ListData (verificati)
@@ -65,24 +65,36 @@ export function normalizeAttachment(r, ticketId = "") {
 /** Riga grezza della conversazione (Projection o ListData) → messaggio normalizzato */
 export function normalizeItem(r) {
   const userId = String(r.UserID || "").trim();
+  const contactId = String(r.ContactID || "").trim();
+  const accountId = String(r.AccountID || "").trim();
   const contactName = [r["Contact.FirstName"], r["Contact.LastName"]].filter(Boolean).join(" ").trim();
+  const accountName = String(r["Account.CompanyName"] || "").trim();
+  const isInternal = r.SiteVisible === false || r.SiteVisible === 0 || r.SiteVisible === "0";
+  // Regola verificata dal template ConversationHistory di HDA Touch:
+  // i messaggi del cliente/partner hanno ContactID (c4) o AccountID (c1) valorizzati anche quando l'utente tecnico è #BB# (BrainBusiness) o CP.
+  const hasCustomerRef = !!(contactId || accountId || contactName || accountName);
   let role = "operator";
   let author = String(r["User.FullName"] || "").trim();
+  const isPortalUser = userId === "CP" || /customer portal/i.test(author);
+  const isBrainBot = userId === "#BB#" || /^brainbusiness$/i.test(author);
   if (userId === "#HDASRV#") {
     role = "system";
     author = "Sistema";
   } else if (userId === "#HDAMAIL#") {
     role = "customer";
-    author = contactName || String(r["Account.CompanyName"] || "").trim() || "Email del cliente";
-  } else if (userId === "CP" || (!userId && r.ContactID) || (r.ContactID && /customer portal/i.test(author))) {
+    author = contactName || accountName || "Email del cliente";
+  } else if (hasCustomerRef || isPortalUser) {
     role = "customer";
-    author = contactName || String(r["Account.CompanyName"] || "").trim() || "Cliente";
+    author = contactName || accountName || "Cliente";
+  } else if (isBrainBot) {
+    role = isInternal ? "system" : "customer";
+    author = isInternal ? "Sistema" : "Cliente";
   }
   const otherDept = parseFlagOrText(r.OTHERDEPT);
   const remoteTicket = parseFlagOrText(r.REMOTETKT);
   const fromMajorIncident = Boolean(parseFlagOrText(r.FROMMAJINC));
   const secondLevel = !!(otherDept || remoteTicket);
-  const group = String(r.group || r["UserGroup.Description"] || "").trim();
+  const group = String(r.group || r["User.DefaultUserGroup.Description"] || r["UserGroup.Description"] || "").trim();
   const raw = r.TextHTML || r.Text || "";
   const html = isProbablyHtml(unescapeIfEscapedHtml(raw)) ? raw : null;
   const text = html ? htmlToText(html) : cleanText(raw);
@@ -93,8 +105,8 @@ export function normalizeItem(r) {
     userId,
     author,
     group,
-    account: String(r["Account.CompanyName"] || "").trim(),
-    internal: r.SiteVisible === false || r.SiteVisible === 0 || r.SiteVisible === "0",
+    account: accountName,
+    internal: isInternal,
     secondLevel,
     otherDept,
     remoteTicket,
@@ -166,9 +178,16 @@ export function buildTimeline({ ticket = {}, row = {}, items = [], attachments =
     const key = h + "|" + (m.date ? Math.round(m.date.getTime() / 60000) : "");
     if (seen.has(key) && !msgAtts.length && !hasImg) continue;
     seen.add(key);
+    const fallbackAuthor =
+      m.role === "customer" && (!m.author || m.author === "Cliente") && (row.contact || row.account)
+        ? row.contact || row.account
+        : m.author;
+    const fallbackAccount = m.role === "customer" && !m.account && row.account ? row.account : m.account;
     out.push({
       kind: "message",
       ...m,
+      author: fallbackAuthor,
+      account: fallbackAccount,
       attachments: Math.max(Number(m.attachments) || 0, msgAtts.length),
       attachmentItems: msgAtts,
     });
@@ -310,7 +329,7 @@ function visibilityLabel(e) {
 
 /** Nome file pulito per il download dell'estrazione testuale di un ticket. */
 export function ticketTxtFilename(full) {
-  const raw = ticketNumber((full && full.id) || (full && full.row && full.row.id) || "ticket");
+  const raw = displayTicketNumber((full && full.id) || (full && full.row && full.row.id) || "ticket");
   const safe = String(raw || "ticket").replace(/[^A-Za-z0-9_-]+/g, "_").replace(/^_+|_+$/g, "") || "ticket";
   return `ticket_${safe}.txt`;
 }
@@ -326,7 +345,7 @@ export function formatTicketTxt(full, { exportedAt = new Date() } = {}) {
   const row = f.row || {};
   const ticket = f.ticket || {};
   const id = String(f.id || row.id || "").trim();
-  const num = ticketNumber(id);
+  const num = displayTicketNumber(id);
   const source = f.source || row.source || "touch";
   const subject = cleanText(row.subject || ticket.Subject || "") || (num ? `Ticket #${num}` : "Ticket");
   const statusId = row.statusId || ticket.TicketStatusID || "";
@@ -351,7 +370,7 @@ export function formatTicketTxt(full, { exportedAt = new Date() } = {}) {
 
   const meta = [
     ["Fonte", SOURCE_LABELS[source] || source],
-    ["Numero ticket", id && id !== num ? `#${num} (ID portale: ${id})` : `#${num || id}`],
+    ["Numero ticket", id && id.toUpperCase() !== num.toUpperCase() ? `#${num} (ID portale: ${id})` : `#${num || id}`],
     ["Stato", statusLabel],
     ["Tipo", row.typeText],
     ["Priorità", row.priorityText || row.priority],

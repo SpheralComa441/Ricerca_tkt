@@ -255,10 +255,10 @@ test("formatTicketTxt: estrazione cronologica completa con note interne, 2° liv
 
   // Anche se passiamo la timeline invertita, formatTicketTxt la ristampa sempre in ordine cronologico
   const reversedFull = { id: "11973804Z", source: "touch", row, ticket: { TKMAILTO: "m.rossi@alfa.it" }, attachments, timeline: timeline.slice().reverse() };
-  assert.equal(ticketTxtFilename(reversedFull), "ticket_11973804.txt");
+  assert.equal(ticketTxtFilename(reversedFull), "ticket_11973804Z.txt");
 
   const txt = formatTicketTxt(reversedFull, { exportedAt: new Date(2026, 10, 27, 17, 50) });
-  assert.match(txt, /TICKET #11973804 — Detassazione premi di risultato/);
+  assert.match(txt, /TICKET #11973804Z — Detassazione premi di risultato/);
   assert.match(txt, /Cliente \/ Partner:\s+PARTNER ALFA SRL \(cod\. 100234\)/);
   assert.match(txt, /Cliente originale:\s+BETA MECCANICA SPA/);
   assert.match(txt, /Gruppo owner:\s+Paghe 1° Livello/);
@@ -302,5 +302,65 @@ test("buildTimeline & formatTicketTxt: preserva messaggi con sola immagine incol
   const txt = formatTicketTxt({ id: "100Z", source: "touch", row: { id: "100Z", subject: "Solo schermate" }, timeline: tl, attachments: [] });
   assert.equal((txt.match(/\[Immagine incollata nel messaggio\]/g) || []).length, 4);
 });
+
+test("normalizeItem: BrainBusiness (#BB#) con ContactID/AccountID è cliente verde con nome del contatto/partner", () => {
+  // Caso reale dalla cattura HDA Touch (T6241430Z su ticket 12044583Z)
+  const bb = normalizeItem({
+    ID: "T6241430Z",
+    UserID: "#BB#",
+    "User.FullName": "BrainBusiness",
+    ContactID: "C35561X",
+    "Contact.FirstName": "Gino",
+    "Contact.LastName": "Basili",
+    AccountID: "C185995X",
+    "Account.CompanyName": "EVOTRE SRL",
+    SiteVisible: true,
+    Text: "Ciao Mariangela, ma rifare il cedolino è un problema?",
+    FirstUpdate: D("2026-12-10T14:46:00"),
+  });
+  assert.equal(bb.role, "customer");
+  assert.equal(bb.author, "Gino Basili");
+  assert.equal(bb.account, "EVOTRE SRL");
+  assert.equal(bb.internal, false);
+
+  // Solo AccountID senza ContactID → nome azienda/partner, ruolo customer
+  const acctOnly = normalizeItem({
+    ID: "T2",
+    UserID: "#BB#",
+    "User.FullName": "BrainBusiness",
+    AccountID: "C185995X",
+    "Account.CompanyName": "EVOTRE SRL",
+    SiteVisible: true,
+    Text: "Risposta dal partner",
+  });
+  assert.equal(acctOnly.role, "customer");
+  assert.equal(acctOnly.author, "EVOTRE SRL");
+
+  // Nota interna tecnica di BrainBusiness senza ContactID né AccountID → resta sistema (non cliente)
+  const bbSys = normalizeItem({
+    ID: "T3",
+    UserID: "#BB#",
+    "User.FullName": "BrainBusiness",
+    SiteVisible: false,
+    Text: "Aggiornamento automatico stato",
+  });
+  assert.equal(bbSys.role, "system");
+  assert.equal(bbSys.author, "Sistema");
+  assert.equal(bbSys.internal, true);
+
+  // Operatore reale (nessun ContactID/AccountID) → operatore
+  const op = normalizeItem({
+    ID: "T6235728Z",
+    UserID: "P7274X",
+    "User.FullName": "VARRIALE MARIANGELA",
+    ContactID: "",
+    AccountID: "",
+    SiteVisible: true,
+    Text: "Ciao Gino",
+  });
+  assert.equal(op.role, "operator");
+  assert.equal(op.author, "VARRIALE MARIANGELA");
+});
+
 
 
