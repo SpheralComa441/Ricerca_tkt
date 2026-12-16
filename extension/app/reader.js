@@ -997,17 +997,7 @@ function localAnnotationSection(ctx, id, row) {
     }
 
     if (!editing && hasData) {
-      const tagsRow = ann.tags && ann.tags.length
-        ? h("div", { class: "user-tags" },
-            ann.tags.map((tag) =>
-              h("button", {
-                type: "button",
-                class: "user-tag",
-                title: ctx.pickTag ? `Mostra tutti gli elementi con etichetta «${tag}»` : tag,
-                onclick: () => ctx.pickTag && ctx.pickTag(tag),
-              }, icon("tag"), h("span", null, tag))))
-        : null;
-      host.append(
+      host.appendChild(
         h("div", { class: "local-note-head" },
           h("span", { class: "local-note-title" }, icon("note"), "Nota personale ed etichette"),
           h("span", { class: "local-note-badge" }, "Solo locale"),
@@ -1016,9 +1006,22 @@ function localAnnotationSection(ctx, id, row) {
             class: "btn btn-small btn-subtle local-note-actions",
             onclick: () => { editing = true; paint(); const f = host.querySelector("textarea"); if (f) f.focus(); },
           }, "Modifica")),
-        tagsRow,
-        ann.note ? h("div", { class: "local-note-text" }, ann.note) : null,
       );
+      if (ann.tags && ann.tags.length) {
+        host.appendChild(
+          h("div", { class: "user-tags" },
+            ann.tags.map((tag) =>
+              h("button", {
+                type: "button",
+                class: "user-tag",
+                title: ctx.pickTag ? `Mostra tutti gli elementi con etichetta «${tag}»` : tag,
+                onclick: () => ctx.pickTag && ctx.pickTag(tag),
+              }, icon("tag"), h("span", null, tag)))),
+        );
+      }
+      if (ann.note && ann.note.trim()) {
+        host.appendChild(h("div", { class: "local-note-text" }, ann.note));
+      }
       return;
     }
 
