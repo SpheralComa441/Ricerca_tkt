@@ -170,7 +170,7 @@ function triggerBlobDownload(bytes, fileName, contentType) {
   }, 45000);
 }
 
-function exportTicketTxt(full) {
+export function exportTicketTxt(full) {
   const txt = formatTicketTxt(full);
   const bytes = new TextEncoder().encode("\uFEFF" + txt.replace(/\r?\n/g, "\r\n"));
   const name = ticketTxtFilename(full);
@@ -780,7 +780,7 @@ function header(ctx, id, row, full) {
     window.print();
   };
   const arUrl = (full && full.arUrl) || (row && row.arUrl) || "";
-  const favBtn = h("button", { class: "btn btn-icon" + (fav ? " star-on" : ""), title: fav ? "Togli dai preferiti" : "Aggiungi ai preferiti", onclick: () => { ctx.toggleFavorite(id, row); favBtn.classList.toggle("star-on"); } }, icon("star"));
+  const favBtn = h("button", { class: "btn btn-icon" + (fav ? " star-on" : ""), dataset: { favBtn: "1" }, title: fav ? "Togli dai preferiti" : "Aggiungi ai preferiti", onclick: () => { ctx.toggleFavorite(id, row); } }, icon("star"));
 
   let statusPill = null;
   if (isKb) {

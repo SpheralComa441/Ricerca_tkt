@@ -2408,6 +2408,95 @@ textarea.local-note-area {
   color: #e2e8f0;
 }
 
+/* ------------------------------------------------------------------ Menu contestuale (tasto destro sui ticket) */
+.ctx-menu {
+  position: fixed;
+  z-index: 950;
+  min-width: 224px;
+  max-width: 300px;
+  padding: 5px;
+  border-radius: 11px;
+  background: var(--suggest-bg);
+  border: 1px solid var(--line-strong);
+  box-shadow: var(--shadow-pop, 0 14px 36px rgba(0, 0, 0, .45));
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  user-select: none;
+  animation: ctxPop .1s ease-out;
+}
+@keyframes ctxPop {
+  from { opacity: 0; transform: scale(.97); }
+  to { opacity: 1; transform: scale(1); }
+}
+.ctx-head {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  padding: 5px 9px 7px;
+  margin-bottom: 2px;
+  border-bottom: 1px solid var(--line);
+  font-size: calc(11.5px + var(--font-bump));
+  line-height: 1.3;
+  color: var(--muted);
+  overflow: hidden;
+}
+.ctx-head-code {
+  flex: 0 0 auto;
+  font-weight: 700;
+  color: var(--text-strong);
+  font-variant-numeric: tabular-nums;
+}
+.ctx-head-subj {
+  flex: 1 1 auto;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.ctx-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 8px 10px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: calc(13px + var(--font-bump));
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+  transition: background .1s ease, color .1s ease;
+}
+.ctx-item:hover,
+.ctx-item:focus-visible {
+  background: var(--accent-soft);
+  color: var(--text-strong);
+  outline: none;
+}
+.ctx-item .ico {
+  width: 16px;
+  height: 16px;
+  flex: 0 0 auto;
+  color: var(--muted);
+}
+.ctx-item:hover .ico,
+.ctx-item:focus-visible .ico {
+  color: var(--accent-link);
+}
+.ctx-item.star-on .ico,
+.ctx-item.star-on:hover .ico {
+  color: #f59e0b;
+}
+.item.ctx-open,
+.act-item.ctx-open {
+  border-color: var(--accent) !important;
+  box-shadow: 0 0 0 1px var(--accent-border);
+}
+
 /* ------------------------------------------------------------------ Stampa / Salva in PDF pulita */
 @media print {
   @page { margin: 14mm 12mm; }
@@ -2486,6 +2575,7 @@ textarea.local-note-area {
   .date-bar,
   .activity-col,
   #toasts,
+  .ctx-menu,
   dialog,
   .rd-actions,
   .rd-tools,

@@ -6,7 +6,7 @@
 
 import { h, clear, $, highlight, toast, icon } from "./dom.js";
 import { renderSidebar, renderDateBar } from "./sidebar.js";
-import { renderReader, renderReaderLoading, renderReaderError } from "./reader.js";
+import { renderReader, renderReaderLoading, renderReaderError, exportTicketTxt } from "./reader.js";
 import { openDiag, openUpdates, refreshOpenUpdates } from "./diag.js";
 import { makeTransport, AuthError, PORTAL_BASE } from "../lib/transport.js";
 import { makeHda } from "../lib/hda.js";
@@ -2238,6 +2238,7 @@ function renderActivityPanel() {
           type: "button",
           class: `act-item src-${src}`,
           onclick: () => openTicket(r.id, r),
+          oncontextmenu: (e) => { if (!e.shiftKey) openItemContextMenu(e, r); },
         },
           h("span", { class: "act-av", title: sm.label }, sm.short),
           h("span", { class: "act-body" },
@@ -2350,6 +2351,7 @@ function itemEl(it, i) {
     onclick: (e) => { if (e.ctrlKey || e.metaKey) return openInNewPage(r.id, r, { background: true }); S.cursor = i; openTicket(r.id, r); },
     onmousedown: (e) => { if (e.button === 1) e.preventDefault(); },
     onauxclick: (e) => { if (e.button === 1) { e.preventDefault(); openInNewPage(r.id, r, { background: true }); } },
+    oncontextmenu: (e) => { if (!e.shiftKey) openItemContextMenu(e, r); },
   },
     h("div", { class: "item-top" },
       h("div", { class: "subj", title: r.subject || "" }, r.subject || "(senza oggetto)"),
@@ -3128,10 +3130,207 @@ async function openInTouch(id, entity = "Incident", recordView = "") {
 function isFavorite(id) { return S.favorites.some((x) => x.id === id); }
 
 function toggleFavorite(id, row) {
-  if (isFavorite(id)) S.favorites = S.favorites.filter((x) => x.id !== id);
-  else S.favorites.unshift({ id, row: slim(row) || { id }, at: Date.now() });
+  const adding = !isFavorite(id);
+  if (adding) S.favorites.unshift({ id, row: slim(row) || { id }, at: Date.now() });
+  else S.favorites = S.favorites.filter((x) => x.id !== id);
   kvSet("favorites", S.favorites);
+  if (S.current === id) {
+    const rb = $("#reader [data-fav-btn]");
+    if (rb) {
+      rb.classList.toggle("star-on", adding);
+      rb.title = adding ? "Togli dai preferiti" : "Aggiungi ai preferiti";
+    }
+  }
   renderAll();
+  return adding;
+}
+
+const txtExportInFlight = new Set();
+async function quickExportTicketTxt(id, row) {
+  const r = withArNames(row) || { id };
+  const cleanId = String((r && r.id) || id || "").trim();
+  if (!cleanId) return;
+  const label = numberOf(r);
+  if (txtExportInFlight.has(cleanId)) {
+    toast(`Estrazione ${label} già in corso…`, "info", 1800);
+    return;
+  }
+  txtExportInFlight.add(cleanId);
+  toast(`Estrazione storia ${label} in corso…`, "info", 2200);
+  try {
+    let full = r && r.source === "storico"
+      ? await storico.loadTicket(cleanId, { row: r })
+      : await loadTicket(hda, cleanId, { row: r, rowReader, conditionsFor: conditionsForId, caps: S.caps, ar, log });
+    if (full.source === "ar") {
+      setArConn(true);
+      full = await completeArTicket(full);
+    } else if (full.source === "storico") {
+      setArConn(true);
+    } else {
+      const missingOpIds = applyCachedOperatorGroups(full);
+      if (missingOpIds.length && lookups && typeof lookups.resolveUserGroups === "function") {
+        const resolved = await lookups.resolveUserGroups(missingOpIds).catch(() => null);
+        if (resolved) {
+          for (const e of full.timeline || []) {
+            if (e && e.role === "operator" && !e.group && e.userId && resolved[e.userId]) e.group = resolved[e.userId];
+          }
+          for (const it of full.items || []) {
+            if (it && it.role === "operator" && !it.group && it.userId && resolved[it.userId]) it.group = resolved[it.userId];
+          }
+        }
+      }
+    }
+    kvSet("caps", S.caps);
+    if (!full.row && !full.ticket && !(full.items && full.items.length) && !(full.timeline && full.timeline.length)) {
+      throw new Error("ticket non trovato o non visibile con il tuo utente");
+    }
+    if (S.settings.archiveOnRead) {
+      saveTicket(full)
+        .then(() => { S.archived.set(full.id, { savedAt: Date.now(), lastChange: full.row && full.row.lastChange ? +full.row.lastChange : null }); refreshArchiveCount(); })
+        .catch((err) => log("archivio: " + err.message));
+    }
+    exportTicketTxt(full);
+  } catch (e) {
+    log(`estrazione txt ${cleanId}: ${e.message}`);
+    if (e instanceof AuthError) setConn(false);
+    let rec = null;
+    try {
+      rec = (await getTicket(cleanId)) || (!isTouchNativeId(cleanId) && !(r && r.source === "ar") ? await getTicket(ticketNumber(cleanId) + "Z") : null);
+    } catch { /* */ }
+    if (rec) {
+      exportTicketTxt({ id: rec.id, source: rec.row && rec.row.source, row: rec.row, ticket: null, items: [], attachments: rec.attachments || [], timeline: rec.timeline, notes: [] });
+    } else {
+      toast(`Estrazione TXT non riuscita: ${e.message}`, "err", 4500);
+    }
+  } finally {
+    txtExportInFlight.delete(cleanId);
+  }
+}
+
+let activeCtxMenu = null;
+let activeCtxTarget = null;
+let activeCtxCleanup = null;
+
+function closeItemContextMenu() {
+  if (activeCtxCleanup) {
+    activeCtxCleanup();
+    activeCtxCleanup = null;
+  }
+  if (activeCtxTarget) {
+    activeCtxTarget.classList.remove("ctx-open");
+    activeCtxTarget = null;
+  }
+  if (activeCtxMenu) {
+    activeCtxMenu.remove();
+    activeCtxMenu = null;
+  }
+}
+
+function openItemContextMenu(ev, row) {
+  ev.preventDefault();
+  ev.stopPropagation();
+  closeItemContextMenu();
+  const r = withArNames(row);
+  if (!r || !r.id) return;
+  const src = sourceOf(r);
+  const isDoc = src === "kb" || src === "faq";
+  const fav = isFavorite(r.id);
+  const code = numberOf(r);
+
+  const buttons = [];
+  const addAction = (label, ico, onSelect, { cls = "" } = {}) => {
+    const btn = h("button", {
+      type: "button",
+      class: "ctx-item" + (cls ? " " + cls : ""),
+      role: "menuitem",
+      onclick: (e) => {
+        e.stopPropagation();
+        closeItemContextMenu();
+        onSelect();
+      },
+    }, icon(ico), h("span", null, label));
+    buttons.push(btn);
+    return btn;
+  };
+
+  addAction("Apri in nuova scheda", "external", () => openInNewPage(r.id, r));
+  addAction(fav ? "Rimuovi dai preferiti" : "Aggiungi ai preferiti", "star", () => {
+    const nowFav = toggleFavorite(r.id, r);
+    toast(nowFav ? `${code} aggiunto ai preferiti` : `${code} rimosso dai preferiti`, "ok", 1800);
+  }, { cls: fav ? "star-on" : "" });
+  if (!isDoc) {
+    addAction("Estrai storia (.txt)", "fileText", () => quickExportTicketTxt(r.id, r));
+  }
+
+  const menu = h("div", {
+    id: "itemCtxMenu",
+    class: "ctx-menu",
+    role: "menu",
+    tabindex: "-1",
+    "aria-label": `Azioni rapide per ${code}`,
+    oncontextmenu: (e) => e.preventDefault(),
+    onkeydown: (e) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        closeItemContextMenu();
+        return;
+      }
+      if (!buttons.length) return;
+      const idx = buttons.indexOf(document.activeElement);
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        buttons[(idx + 1) % buttons.length].focus();
+      } else if (e.key === "ArrowUp") {
+        e.preventDefault();
+        buttons[idx <= 0 ? buttons.length - 1 : idx - 1].focus();
+      } else if (e.key === "Home") {
+        e.preventDefault();
+        buttons[0].focus();
+      } else if (e.key === "End") {
+        e.preventDefault();
+        buttons[buttons.length - 1].focus();
+      }
+    },
+  },
+    h("div", { class: "ctx-head" },
+      h("span", { class: "ctx-head-code" }, code),
+      r.subject ? h("span", { class: "ctx-head-subj", title: r.subject }, r.subject) : null),
+    ...buttons);
+
+  menu.style.left = `${ev.clientX}px`;
+  menu.style.top = `${ev.clientY}px`;
+  document.body.appendChild(menu);
+
+  const rect = menu.getBoundingClientRect();
+  const pad = 8;
+  const left = Math.max(pad, Math.min(ev.clientX, window.innerWidth - rect.width - pad));
+  const top = Math.max(pad, Math.min(ev.clientY, window.innerHeight - rect.height - pad));
+  menu.style.left = `${left}px`;
+  menu.style.top = `${top}px`;
+
+  const targetEl = ev.currentTarget || (ev.target && ev.target.closest && ev.target.closest(".item, .act-item")) || null;
+  if (targetEl) {
+    targetEl.classList.add("ctx-open");
+    activeCtxTarget = targetEl;
+  }
+  activeCtxMenu = menu;
+
+  const onOutside = (e) => { if (!menu.contains(e.target)) closeItemContextMenu(); };
+  const onDismiss = () => closeItemContextMenu();
+  document.addEventListener("pointerdown", onOutside, true);
+  document.addEventListener("contextmenu", onOutside, true);
+  window.addEventListener("scroll", onDismiss, true);
+  window.addEventListener("resize", onDismiss);
+  window.addEventListener("blur", onDismiss);
+  activeCtxCleanup = () => {
+    document.removeEventListener("pointerdown", onOutside, true);
+    document.removeEventListener("contextmenu", onOutside, true);
+    window.removeEventListener("scroll", onDismiss, true);
+    window.removeEventListener("resize", onDismiss);
+    window.removeEventListener("blur", onDismiss);
+  };
+  menu.focus({ preventScroll: true });
 }
 
 function addRecent(id, row) {
@@ -3351,6 +3550,7 @@ function onKey(e) {
   const typing = t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT" || t.isContentEditable);
   if (document.querySelector("dialog[open]")) return;
   if (e.key === "Escape") {
+    if (activeCtxMenu) return closeItemContextMenu();
     if (typing && (t.id === "q" || t.id === "faqQ")) return t.blur();
     if (!$("#reader").hidden && !S.solo) closeReader();
     return;
@@ -3458,7 +3658,7 @@ function renderUpdateChrome() {
   const hasUpd = !!(lc && lc.status === "update_available");
 
   if (verEl) {
-    const curVer = (st && st.currentVersion) || (inExtension ? chrome.runtime.getManifest().version : "5.3.1");
+    const curVer = (st && st.currentVersion) || (inExtension ? chrome.runtime.getManifest().version : "5.3.2");
     verEl.textContent = hasUpd ? `↑ ${lc.remoteVersion}` : `v${curVer}`;
   }
   if (updBtn) updBtn.classList.toggle("has-update", hasUpd);
