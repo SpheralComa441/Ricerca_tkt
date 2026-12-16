@@ -4,6 +4,83 @@ import { h, clear, icon } from "./dom.js";
 import { STATUS_GROUPS, STATUSES, statusesOfGroup, PRIORITIES } from "../lib/statuses.js";
 import { isoDay, debounce } from "../lib/util.js";
 import { DEF, ruleFor } from "../lib/filters.js";
+import { orderSavedForSource } from "../lib/saved.js";
+
+const SAVED_SOURCE_META = {
+  touch: { short: "T", label: "HDA Touch" },
+  ar: { short: "VC", label: "Vecchio Cruscotto" },
+  storico: { short: "RA", label: "Ricerca avanzata" },
+  kb: { short: "KB", label: "Knowledge Base" },
+  faq: { short: "FQ", label: "FAQ" },
+};
+
+function savedSection(ctx, activeSource) {
+  const { S, ui } = ctx;
+  if (!S.saved || !S.saved.length) return null;
+  const ordered = orderSavedForSource(S.saved, activeSource);
+  return section("saved", "Ricerche salvate", S.saved.length, ui.openSections.saved ?? true,
+    h("div", { class: "presets" }, ordered.map(({ rec, index, source }) => {
+      const meta = SAVED_SOURCE_META[source] || SAVED_SOURCE_META.touch;
+      return h("span", { class: "chip saved-chip" + (source === activeSource ? " same-src" : "") },
+        h("span", {
+          class: "saved-chip-main",
+          style: { cursor: "pointer" },
+          title: `Applica ricerca salvata (${meta.label})`,
+          onclick: () => ctx.applySaved(index),
+        },
+          h("span", { class: `saved-src src-${source}` }, meta.short),
+          h("span", { class: "saved-name" }, rec.name)),
+        h("button", { type: "button", title: "Elimina", onclick: () => ctx.deleteSaved(index) }, "×"));
+    })), ctx);
+}
+
+function personalTagsSection(ctx) {
+  if (!ctx || typeof ctx.allAnnotationTags !== "function") return null;
+  const tags = ctx.allAnnotationTags();
+  const notesCount = typeof ctx.annotationNotesCount === "function" ? ctx.annotationNotesCount() : 0;
+  if (!tags.length && !notesCount) return null;
+  const activeTag = ctx.S.view === "favorites" ? ctx.S.favFilters.tag : ctx.S.view === "archive" ? ctx.S.archiveFilters.tag : "";
+  const activeNotes = (ctx.S.view === "favorites" && ctx.S.favFilters.onlyNotes) || (ctx.S.view === "archive" && ctx.S.archiveFilters.onlyNotes);
+  const listWrap = h("div", { class: "presets" });
+  const drawTags = (q = "") => {
+    clear(listWrap);
+    const low = String(q || "").trim().toLowerCase();
+    const shown = low ? tags.filter((t) => t.tag.toLowerCase().includes(low)) : tags;
+    for (const t of shown) {
+      const on = activeTag && activeTag.toLowerCase() === t.tag.toLowerCase();
+      listWrap.appendChild(
+        h("button", {
+          type: "button",
+          class: "preset user-tag-pill" + (on ? " on" : ""),
+          title: `Mostra tutti gli elementi con etichetta «${t.tag}»`,
+          onclick: () => ctx.pickTag && ctx.pickTag(on ? "" : t.tag),
+        }, icon("tag"), h("span", null, t.tag), h("span", { class: "tag-n" }, String(t.count))),
+      );
+    }
+    if (notesCount && (!low || "note".includes(low))) {
+      listWrap.appendChild(
+        h("button", {
+          type: "button",
+          class: "preset user-tag-pill" + (activeNotes ? " on" : ""),
+          title: "Mostra tutti gli elementi con una nota personale",
+          onclick: () => ctx.pickOnlyNotes && ctx.pickOnlyNotes(!activeNotes),
+        }, icon("note"), h("span", null, "Con note"), h("span", { class: "tag-n" }, String(notesCount))),
+      );
+    }
+    if (!listWrap.childNodes.length) {
+      listWrap.appendChild(h("span", { class: "hint" }, "Nessuna etichetta trovata."));
+    }
+  };
+  drawTags();
+  const body = [];
+  if (tags.length > 8) {
+    const inp = h("input", { class: "input", type: "search", placeholder: "Filtra etichette…" });
+    inp.addEventListener("input", () => drawTags(inp.value));
+    body.push(inp);
+  }
+  body.push(listWrap);
+  return section("personalTags", "Etichette e note personali", tags.length || notesCount, ctx.ui.openSections.personalTags ?? false, body, ctx);
+}
 
 /** Casella con suggerimenti e valori scelti come "gettoni" */
 function tokenInput({ values, onChange, search, placeholder }) {
@@ -224,6 +301,8 @@ function renderStoricoSidebar(ctx) {
   const el = clear(document.getElementById("sidebar"));
   el.dataset.source = "storico";
   el.appendChild(h("div", { class: "side-head" }, h("h2", null, "Filtri Ricerca avanzata"), h("button", { class: "linkbtn", onclick: () => ctx.storicoReset() }, "Azzera tutto")));
+  const savedEl = savedSection(ctx, "storico");
+  if (savedEl) el.appendChild(savedEl);
   el.appendChild(h("div", { class: "side-note src-storico" },
     "Ricerca avanzata dell'Area Riservata: contiene tutti i ticket storici, anche prima del 2024. Non cerca per parole; scegli il periodo nella barra sopra i risultati."));
 
@@ -254,6 +333,8 @@ function renderStoricoSidebar(ctx) {
       onChange: (v) => ctx.storicoSetFilter("operator", v[v.length - 1] || null),
       search: (q) => ctx.storicoLookup("operators", q),
     }), "Operatori già comparsi nei risultati di Ricerca avanzata.")));
+  const tagsEl = personalTagsSection(ctx);
+  if (tagsEl) el.appendChild(tagsEl);
 }
 
 /** Filtri della scheda Vecchio Cruscotto: quelli della «Ricerca rapida» dell'Area Riservata. */
@@ -262,6 +343,8 @@ function renderArSidebar(ctx) {
   const el = clear(document.getElementById("sidebar"));
   el.dataset.source = "ar";
   el.appendChild(h("div", { class: "side-head" }, h("h2", null, "Filtri Vecchio Cruscotto"), h("button", { class: "linkbtn", onclick: () => ctx.arReset() }, "Azzera tutto")));
+  const savedEl = savedSection(ctx, "ar");
+  if (savedEl) el.appendChild(savedEl);
   el.appendChild(h("div", { class: "side-note src-ar" },
     "Filtri della Ricerca rapida dell'Area Riservata. Le parole si scrivono nella barra in alto e il periodo nella barra sopra i risultati."));
 
@@ -293,6 +376,8 @@ function renderArSidebar(ctx) {
     field("Gruppo partecipante", groupField("groupIn", "groupInLabel", "es. Paghe Infinity - Test…")),
     field("Operatore partecipante", operatorField("operatorIn")),
     field("Dove cercare le parole", seg("searchIn", [["2", "Testo e oggetto"], ["0", "Solo testo"], ["1", "Solo oggetto"]], "2"))));
+  const tagsEl = personalTagsSection(ctx);
+  if (tagsEl) el.appendChild(tagsEl);
 }
 
 /** Filtri della scheda Knowledge Base (HD Touch — Articoli Knowledge Base). */
@@ -304,6 +389,8 @@ function renderKbSidebar(ctx) {
   const n = (...keys) => keys.reduce((a, k) => a + (Array.isArray(f[k]) ? f[k].length : f[k] ? 1 : 0), 0);
 
   el.appendChild(h("div", { class: "side-head" }, h("h2", null, "Filtri Knowledge Base"), h("button", { class: "linkbtn", onclick: () => ctx.kbReset() }, "Azzera tutto")));
+  const savedEl = savedSection(ctx, "kb");
+  if (savedEl) el.appendChild(savedEl);
   el.appendChild(h("div", { class: "side-note src-kb" },
     "Articoli Knowledge Base aggiornati di HDA Touch. Scrivi parole o un codice (es. KB25631HR) nella barra in alto, oppure filtra qui sotto."));
 
@@ -354,6 +441,8 @@ function renderKbSidebar(ctx) {
     field("Codice articolo", liveTextInput(f.code, "es. KB25631HR", (v) => ctx.kbSetFilter("code", v))),
     field("Lingua", multiPills(f.languages, kbLanguages.slice(0, 8), (v) => ctx.kbSetFilter("languages", v))),
   ], ctx));
+  const tagsEl = personalTagsSection(ctx);
+  if (tagsEl) el.appendChild(tagsEl);
 }
 
 /** Filtri della scheda FAQ (HD Touch — Faqs; Categoria e Tags omessi perché non funzionanti in Touch). */
@@ -365,6 +454,8 @@ function renderFaqSidebar(ctx) {
   const n = (...keys) => keys.reduce((a, k) => a + (Array.isArray(f[k]) ? f[k].length : String(f[k] ?? "").trim() !== "" ? 1 : 0), 0);
 
   el.appendChild(h("div", { class: "side-head" }, h("h2", null, "Filtri FAQ"), h("button", { class: "linkbtn", onclick: () => ctx.faqReset() }, "Azzera tutto")));
+  const savedEl = savedSection(ctx, "faq");
+  if (savedEl) el.appendChild(savedEl);
   el.appendChild(h("div", { class: "side-note src-faq" },
     "La barra in alto cerca in Domanda e Risposta insieme (con più parole, singolare/plurale e attinenza). Qui sotto trovi anche i campi separati di HD Touch."));
 
@@ -401,6 +492,8 @@ function renderFaqSidebar(ctx) {
       return inp;
     })()),
   ], ctx));
+  const tagsEl = personalTagsSection(ctx);
+  if (tagsEl) el.appendChild(tagsEl);
 }
 
 export function renderSidebar(ctx) {
@@ -416,12 +509,8 @@ export function renderSidebar(ctx) {
   const n = (...keys) => keys.reduce((a, k) => a + (Array.isArray(f[k]) ? f[k].length : f[k] ? 1 : 0), 0);
 
   el.appendChild(h("div", { class: "side-head" }, h("h2", null, "Filtri HDA Touch"), h("button", { class: "linkbtn", onclick: () => ctx.resetFilters() }, "Azzera tutto")));
-  if (S.saved.length) {
-    el.appendChild(section("saved", "Ricerche salvate", 0, ui.openSections.saved ?? true,
-      h("div", { class: "presets" }, S.saved.map((s, i) => h("span", { class: "chip" },
-        h("span", { style: { cursor: "pointer" }, title: "Applica", onclick: () => ctx.applySaved(i) }, s.name),
-        h("button", { title: "Elimina", onclick: () => ctx.deleteSaved(i) }, "×")))), ctx));
-  }
+  const savedEl = savedSection(ctx, "touch");
+  if (savedEl) el.appendChild(savedEl);
 
   const wild = S.settings.autoWildcard !== false;
   el.appendChild(h("div", { class: "fbody plain", style: { marginBottom: "10px" } },
@@ -508,14 +597,17 @@ export function renderSidebar(ctx) {
       f.touch.length ? h("button", { class: "linkbtn", onclick: () => ctx.setFilter("touch", []) }, "Togli i filtri di Touch") : null,
     ], ctx));
   }
+
+  const tagsEl = personalTagsSection(ctx);
+  if (tagsEl) el.appendChild(tagsEl);
 }
 
-/** Barra compatta dei filtri Date posizionata subito sopra l'elenco dei risultati per ogni fonte. */
+/** Barra compatta dei filtri Date posizionata subito sopra l'elenco dei risultati per ogni fonte (e Archivio locale). */
 export function renderDateBar(ctx) {
   const el = document.getElementById("dateBar");
   if (!el) return;
   const { S, ui } = ctx;
-  if (S.solo || S.view !== "results") {
+  if (S.solo || (S.view !== "results" && S.view !== "archive")) {
     el.hidden = true;
     clear(el);
     return;
@@ -523,7 +615,7 @@ export function renderDateBar(ctx) {
 
   clear(el);
   el.hidden = false;
-  el.dataset.source = S.source;
+  el.dataset.source = S.view === "archive" ? "archive" : S.source;
 
   const makeDayInput = (val, label, onVal) => {
     const inp = h("input", { class: "input db-date" + (val ? " has-val" : ""), type: "date", value: val || "", "aria-label": label, title: label });
@@ -548,6 +640,18 @@ export function renderDateBar(ctx) {
         : null);
     return [inputs, pills];
   };
+
+  if (S.view === "archive") {
+    const f = S.archiveFilters || {};
+    const [inputs, pills] = makeRangeControls(
+      f.dateFrom,
+      f.dateTo,
+      (a, b) => ctx.archiveSetFilter && ctx.archiveSetFilter({ dateFrom: a, dateTo: b }),
+      standardDatePresets(),
+    );
+    el.append(h("span", { class: "db-lbl" }, icon("calendar"), h("span", null, "Periodo archivio")), inputs, pills);
+    return;
+  }
 
   if (S.source === "touch") {
     const f = S.filters;

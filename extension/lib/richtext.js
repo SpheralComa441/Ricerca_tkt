@@ -363,7 +363,7 @@ function appendLinkified(text, parent, doc, inLink) {
       a.href = "#";
       a.className = "rt-ticket";
       a.dataset.ticket = p.id;
-      a.title = "Apri il ticket " + p.id.replace(/Z$/, "");
+      a.title = "Apri il ticket " + p.id;
       a.textContent = p.v;
       parent.appendChild(a);
     }

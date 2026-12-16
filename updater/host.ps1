@@ -174,8 +174,7 @@ $hasGit = Test-Path -LiteralPath (Join-Path $installDir ".git")
 try {
   $msg = Read-NativeMessage
   if ($null -eq $msg) { exit 0 }
-  $action = [string]$msg["action"]
-  if (-not $action -and $msg.action) { $action = [string]$msg.action }
+  $action = if ($msg -is [System.Collections.IDictionary]) { [string]$msg["action"] } else { [string]$msg.action }
 
   switch ($action) {
     "ping" {

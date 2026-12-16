@@ -118,6 +118,11 @@ export function icon(name) {
     calendar: "M7 2h2v2h6V2h2v2h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2V2zm12 8H5v10h14V10zm0-4H5v2h14V6z",
     fileText: "M6 2h9l5 5v15a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2zm8 1.5V8h4.5L14 3.5zM8 11v2h8v-2H8zm0 4v2h8v-2H8zm0 4v2h5v-2H8z",
     textSize: "M2.5 5h13v2.5h-5.25V19h-2.5V7.5H2.5V5zm12 5h7v2h-2.5v7h-2v-7H14.5v-2z",
+    print: "M6 3h12v4H6V3zm12 6H6a3 3 0 0 0-3 3v5h4v4h10v-4h4v-5a3 3 0 0 0-3-3zm-3 10H9v-5h6v5zm3-6.5a1 1 0 1 1 0-2 1 1 0 0 1 0 2z",
+    tag: "M21.4 11.6l-9-9A2 2 0 0 0 11 2H4a2 2 0 0 0-2 2v7a2 2 0 0 0 .6 1.4l9 9a2 2 0 0 0 2.8 0l7-7a2 2 0 0 0 0-2.8zM6.5 8A1.5 1.5 0 1 1 8 6.5 1.5 1.5 0 0 1 6.5 8z",
+    note: "M4 4a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v10l-6 6H6a2 2 0 0 1-2-2V4zm2 0v14h7v-5h5V4H6zm2 3h8v2H8V7zm0 4h6v2H8v-2z",
+    arrowUp: "M7.4 15.4 12 10.8l4.6 4.6L18 14l-6-6-6 6z",
+    arrowDown: "M7.4 8.6 12 13.2l4.6-4.6L18 10l-6 6-6-6z",
   };
   const ns = "http://www.w3.org/2000/svg";
   const svg = document.createElementNS(ns, "svg");

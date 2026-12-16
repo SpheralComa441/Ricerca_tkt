@@ -12,7 +12,7 @@
   }
   window.__rtktBridge = 2;
 
-  const ALLOWED = /^\/(WSCView\/(ListData|List|GetObjectAndDescription|GetObjectAndDescriptionHierarchy|GetMultiObjectAndDescription|GetMultiObjectAndDescriptionHierarchy|GetStaticList|GetStaticSimpleList|ObjectSearch|TreeData|GetHierarchyTree|HTMLPreview|GetAttachmentContentType|PreviewAttachment)|WSC\/(Projection|Get|RunAnalysis)|Image\/(InlineImage\/|GetInlineImage\b)|EntityImage\/GetEntityImage\b|Attachment\/(GetThumbnailBlob|GetBlob|Download|GetAttachment)\b)/;
+  const ALLOWED = /^\/(WSCView\/(ListData|List|GetObjectAndDescription|GetObjectAndDescriptionHierarchy|GetMultiObjectAndDescription|GetMultiObjectAndDescriptionHierarchy|GetStaticList|GetStaticSimpleList|ObjectSearch|TreeData|GetHierarchyTree|HTMLPreview|GetAttachmentContentType|PreviewAttachment)|WSC\/(Projection|Get|RunAnalysis)|Image\/(InlineImage\/|GetInlineImage\b)|EntityImage\/GetEntityImage\b|Attachment\/(GetThumbnailBlob|GetBlob|Download|GetAttachment)\b)/i;
 
   const onMessage = (msg, _sender, sendResponse) => {
     if (!msg || msg.type !== "hda-fetch") return;

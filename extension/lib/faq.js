@@ -42,12 +42,13 @@ export const FAQ_STATUSES = {
   "3": { id: "3", label: "Non Pubblicato", statusType: 0, tone: "draft" },
 };
 
-export function faqStatusInfo(statusTypeOrId, statusText = "") {
+export function faqStatusInfo(statusTypeOrId, statusText = "", { byId = false } = {}) {
   const low = String(statusText || "").trim().toLowerCase();
   if (low.includes("interna")) return { id: "2", label: statusText || "Pubblicato internamente", tone: "int" };
-  if (low.includes("non pub")) return { id: "3", label: statusText || "Non Pubblicato", tone: "draft" };
-  if (low.includes("pubblic")) return { id: "1", label: statusText || "Pubblicato", tone: "pub" };
+  if (/non pub|not pub|unpub|draft|bozza/.test(low)) return { id: "3", label: statusText || "Non Pubblicato", tone: "draft" };
+  if (/pubblic|publish/.test(low)) return { id: "1", label: statusText || "Pubblicato", tone: "pub" };
   const s = String(statusTypeOrId ?? "").trim();
+  if (byId && FAQ_STATUSES[s]) return FAQ_STATUSES[s];
   if (s === "2") return FAQ_STATUSES["1"];
   if (s === "1") return FAQ_STATUSES["2"];
   if (s === "0") return FAQ_STATUSES["3"];
@@ -298,7 +299,7 @@ export function buildFaqDoc({ row, preview = null, attachments = [] } = {}) {
   }
 
   const notes = [];
-  const st = faqStatusInfo(r.statusId, r.statusText);
+  const st = faqStatusInfo(r.statusId, r.statusText, { byId: true });
   if (st.tone === "int") notes.push("FAQ a visibilità interna (Pubblicato internamente): non è visibile al cliente.");
   else if (st.tone === "draft") notes.push("FAQ non pubblicata.");
   if (!hasHtml && ansText) {
@@ -403,7 +404,7 @@ export function makeFaq({ hda, log = () => {} } = {}) {
         statuses = st.map((x) => {
           const id = String(x.ID || "").trim();
           const lbl = String(x.ObjectDescription || x.Description || id).trim();
-          const info = faqStatusInfo(id, lbl);
+          const info = faqStatusInfo(id, lbl, { byId: true });
           return { id, label: lbl, tone: info.tone };
         });
       }

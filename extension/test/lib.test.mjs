@@ -779,6 +779,8 @@ test("ar: centro servizi ricavato dai ticket del proprio gruppo; le parole non s
   assert.equal(manual.state.idCenSer, "PAOX");
   manual.setCentre("non valido!");
   assert.equal(manual.state.idCenSer, "PAOX");
+  manual.setCentre("");
+  assert.equal(manual.state.idCenSer, "");
 });
 
 test("ar: centro servizi letto dal modulo di ricerca del portale; i ticket degli altri centri si scartano", async () => {

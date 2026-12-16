@@ -3,14 +3,18 @@
 // Archivio: i ticket letti o scaricati con "Archivia" restano nel browser con tutto il testo
 // della conversazione, così si può cercare anche dentro i messaggi (cosa che Touch non fa).
 
-import { norm, tokens } from "./util.js";
+import { norm } from "./util.js";
 import { timelineText } from "./ticket.js";
+import { listFilter, searchTerms, relevance, bestSnippet } from "./relevance.js";
+import { STATUSES, statusInfo } from "./statuses.js";
+import { isKbId, kbStatusInfo } from "./kb.js";
+import { isFaqId, faqStatusInfo } from "./faq.js";
 
 const DB_NAME = "ricerca-tkt";
 // v2: oltre ai ticket completi ("tickets") c'è un indice leggero ("index": id, riga, testo normalizzato, date)
-// usato per la ricerca nell'archivio e per sapere quali risultati sono già archiviati, senza leggere
-// ogni volta le conversazioni complete con l'HTML.
-const DB_VER = 2;
+//     usato per la ricerca nell'archivio e per sapere quali risultati sono già archiviati.
+// v3: aggiunge "annotations" per note personali ed etichette locali (mai cancellate da clearArchive).
+const DB_VER = 3;
 
 const indexRec = (rec) => ({ id: rec.id, row: rec.row, text: rec.text || "", savedAt: rec.savedAt, lastChange: rec.lastChange || null });
 
@@ -37,6 +41,10 @@ function db() {
             c.continue();
           };
         }
+      }
+      if (!d.objectStoreNames.contains("annotations")) {
+        const an = d.createObjectStore("annotations", { keyPath: "id" });
+        an.createIndex("updatedAt", "updatedAt");
       }
     };
     req.onsuccess = () => resolve(req.result);
@@ -124,7 +132,7 @@ export async function saveTicket(full) {
     attachments,
     timeline: full.timeline.map((e) => ({
       ...e,
-      date: e.date ? e.date.getTime() : null,
+      date: e.date instanceof Date ? e.date.getTime() : typeof e.date === "number" ? e.date : null,
       attachmentItems: (e.attachmentItems || []).map((a) => ({
         ...a,
         date: a.date instanceof Date ? a.date.getTime() : a.date || null,
@@ -174,24 +182,320 @@ export async function archivedMap(ids) {
   return out;
 }
 
-/**
- * Ricerca nell'archivio: tutte le parole devono comparire (senza accenti, maiuscole indifferenti).
- * Ritorna le righe con un estratto del testo intorno alla prima parola trovata.
- */
-export async function searchArchive(q, { limit = 500 } = {}) {
-  const words = tokens(q);
-  if (!words.length) return [];
-  const hits = [];
-  const index = await loadIndex();
-  for (const rec of index.values()) {
-    const text = rec.text || "";
-    if (words.every((w) => text.includes(w))) {
-      const i = text.indexOf(words[0]);
-      hits.push({ row: reviveRow(rec.row) || { id: rec.id }, snippet: text.slice(Math.max(0, i - 90), i + 160), savedAt: rec.savedAt });
+// ---------------------------------------------------------------- note personali ed etichette locali (IndexedDB)
+
+const MAX_TAGS = 20;
+const MAX_TAG_LEN = 40;
+const MAX_NOTE_LEN = 4000;
+
+/** Normalizza un elenco di etichette personali (array o stringa separata da virgole/punto e virgola). */
+export function normalizeTags(input) {
+  const raw = Array.isArray(input) ? input : String(input || "").split(/[,;\n]/);
+  const seen = new Set();
+  const out = [];
+  for (const item of raw) {
+    const clean = String(item || "").replace(/\s+/g, " ").trim().slice(0, MAX_TAG_LEN);
+    if (!clean) continue;
+    const key = norm(clean);
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    out.push(clean);
+    if (out.length >= MAX_TAGS) break;
+  }
+  return out;
+}
+
+/** Normalizza una nota/etichetta locale; ritorna null se sia nota che etichette sono vuote. */
+export function normalizeAnnotation(id, { note = "", tags = [], row = null, updatedAt = null } = {}) {
+  const cleanId = String(id || "").trim();
+  if (!cleanId) return null;
+  const cleanNote = String(note || "").trim().slice(0, MAX_NOTE_LEN);
+  const cleanTags = normalizeTags(tags);
+  if (!cleanNote && !cleanTags.length) return null;
+  return {
+    id: cleanId,
+    note: cleanNote,
+    tags: cleanTags,
+    row: row ? slimRow(row) : null,
+    updatedAt: typeof updatedAt === "number" && updatedAt > 0 ? updatedAt : Date.now(),
+  };
+}
+
+/** Raccoglie tutte le etichette personali usate, ordinate per frequenza (e poi alfabeticamente). */
+export function collectAnnotationTags(annotations) {
+  const counts = new Map();
+  const labels = new Map();
+  const iter = annotations instanceof Map ? annotations.values() : Array.isArray(annotations) ? annotations : Object.values(annotations || {});
+  for (const a of iter) {
+    if (!a || !Array.isArray(a.tags)) continue;
+    for (const t of a.tags) {
+      const k = norm(t);
+      if (!k) continue;
+      counts.set(k, (counts.get(k) || 0) + 1);
+      if (!labels.has(k)) labels.set(k, t);
     }
   }
-  hits.sort((a, b) => (b.row.date?.getTime?.() || 0) - (a.row.date?.getTime?.() || 0));
-  return hits.slice(0, limit);
+  return [...counts.entries()]
+    .map(([key, count]) => ({ key, tag: labels.get(key), count }))
+    .sort((a, b) => b.count - a.count || a.tag.localeCompare(b.tag, "it", { sensitivity: "base" }));
+}
+
+export async function getAllAnnotations() {
+  const list = await tx("annotations", "readonly", (s) => reqP(s.getAll()));
+  const out = new Map();
+  for (const rec of list || []) {
+    if (!rec || !rec.id) continue;
+    const clean = normalizeAnnotation(rec.id, rec);
+    if (clean) out.set(clean.id, clean);
+  }
+  return out;
+}
+
+export async function saveAnnotation(id, { note = "", tags = [], row = null } = {}) {
+  const cleanId = String(id || "").trim();
+  if (!cleanId) return null;
+  const clean = normalizeAnnotation(cleanId, { note, tags, row, updatedAt: Date.now() });
+  if (!clean) {
+    await tx("annotations", "readwrite", (s) => s.delete(cleanId));
+    return null;
+  }
+  return tx("annotations", "readwrite", (s) => new Promise((resolve, reject) => {
+    const getReq = s.get(cleanId);
+    getReq.onsuccess = () => {
+      const prev = getReq.result;
+      const merged = { ...clean, row: clean.row || (prev && prev.row) || null };
+      const putReq = s.put(merged);
+      putReq.onsuccess = () => resolve(merged);
+      putReq.onerror = () => reject(putReq.error || new Error("errore salvataggio nota locale"));
+    };
+    getReq.onerror = () => reject(getReq.error || new Error("errore lettura nota locale"));
+  }));
+}
+
+export async function deleteAnnotation(id) {
+  const cleanId = String(id || "").trim();
+  if (!cleanId) return;
+  await tx("annotations", "readwrite", (s) => s.delete(cleanId));
+}
+
+// ---------------------------------------------------------------- ricerca avanzata nell'archivio locale
+
+/** Fonte canonica di una riga archiviata o salvata. */
+export function rowSourceOf(row, id = "") {
+  const src = row && row.source;
+  if (src === "ar" || src === "storico" || src === "kb" || src === "faq" || src === "touch") return src;
+  const rid = String((row && row.id) || id || "");
+  if (isKbId(rid)) return "kb";
+  if (isFaqId(rid)) return "faq";
+  return "touch";
+}
+
+/** Gruppo di stato normalizzato di una riga (ticket: open/waiting/closed; KB/FAQ: pub/int/draft/arch). */
+export function rowStatusGroup(row, id = "") {
+  const r = row || {};
+  const src = rowSourceOf(r, id);
+  if (src === "kb") return kbStatusInfo(r.statusId, r.statusText).tone;
+  if (src === "faq") return faqStatusInfo(r.statusId, r.statusText, { byId: true }).tone;
+  if (r.statusId && STATUSES[r.statusId]) return statusInfo(r.statusId, r.statusText).group;
+  const txt = String(r.statusText || "").trim();
+  if (txt) {
+    if (/await|attesa|sospes|pending|draft|bozza|waiting/i.test(txt)) return "waiting";
+    if (/clos|chius|solv|risolt|discard|scart/i.test(txt)) return "closed";
+  }
+  return statusInfo(r.statusId, r.statusText).group;
+}
+
+/** Data ISO YYYY-MM-DD → millisecondi locali (inizio o fine giornata), senza shift di fuso orario. */
+function localDayBoundMs(iso, endOfDay = false) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(iso || "").trim());
+  if (!m) return null;
+  const d = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]), endOfDay ? 23 : 0, endOfDay ? 59 : 0, endOfDay ? 59 : 0, endOfDay ? 999 : 0);
+  return isNaN(d) ? null : d.getTime();
+}
+
+function toMs(v) {
+  if (v instanceof Date) return v.getTime();
+  if (typeof v === "number" && Number.isFinite(v)) return v;
+  if (typeof v === "string" && v.trim()) {
+    const t = Date.parse(v);
+    return Number.isFinite(t) ? t : 0;
+  }
+  return 0;
+}
+
+function getAnn(annotations, id) {
+  if (!annotations || !id) return null;
+  if (annotations instanceof Map) return annotations.get(id) || null;
+  return annotations[id] || null;
+}
+
+export function emptyArchiveFilters() {
+  return { source: "", statusGroup: "", dateFrom: "", dateTo: "", tag: "", onlyNotes: false };
+}
+
+export function hasArchiveFilter(f) {
+  if (!f) return false;
+  return !!(f.source || f.statusGroup || f.dateFrom || f.dateTo || f.tag || f.onlyNotes);
+}
+
+/**
+ * Motore puro di filtro e ordinamento dell'archivio locale (testabile senza DOM/IndexedDB).
+ * Supporta: singolare/plurale, frasi tra virgolette, -esclusione, fonte, stato, periodo (dal/al),
+ * etichette/note personali e ordinamento per attinenza / data / ultimo aggiornamento / salvataggio.
+ */
+export function filterAndRankArchive(
+  records,
+  q = "",
+  {
+    limit = 500,
+    source = "",
+    statusGroup = "",
+    dateFrom = "",
+    dateTo = "",
+    tag = "",
+    onlyNotes = false,
+    sort = "relevance",
+    dir = "DESC",
+    allowEmpty = false,
+    annotations = null,
+  } = {},
+) {
+  const query = String(q || "").trim();
+  const matcher = listFilter(query);
+  const terms = searchTerms(query);
+  const fromMs = localDayBoundMs(dateFrom, false);
+  const toMsBound = localDayBoundMs(dateTo, true);
+  const tagNorm = norm(tag);
+  const hasFilter = !!(source || statusGroup || fromMs != null || toMsBound != null || tagNorm || onlyNotes);
+
+  if (!matcher && !hasFilter && !allowEmpty) return [];
+
+  const hits = [];
+  for (const rec of records || []) {
+    if (!rec) continue;
+    const rawRow = rec.row || { id: rec.id };
+    const src = rowSourceOf(rawRow, rec.id);
+    if (source && src !== source) continue;
+
+    if (statusGroup && rowStatusGroup(rawRow, rec.id) !== statusGroup) continue;
+
+    const refDateMs = toMs(rawRow.date) || toMs(rec.savedAt);
+    if (fromMs != null && (!refDateMs || refDateMs < fromMs)) continue;
+    if (toMsBound != null && (!refDateMs || refDateMs > toMsBound)) continue;
+
+    const ann = getAnn(annotations, rec.id);
+    if (onlyNotes && !(ann && ann.note)) continue;
+    if (tagNorm && !(ann && Array.isArray(ann.tags) && ann.tags.some((t) => norm(t) === tagNorm))) continue;
+
+    const annText = ann ? `${ann.note || ""} ${(ann.tags || []).join(" ")}`.trim() : "";
+    const baseText = rec.text || "";
+    const haystack = annText ? `${baseText} ${annText}` : baseText;
+    if (matcher && !matcher(haystack)) continue;
+
+    const row = reviveRow(rawRow) || { id: rec.id };
+    let score = 0;
+    if (terms.length) {
+      score = relevance({ subject: row.subject || "", problem: row.problem || "", solution: row.solution || "", fullText: haystack }, terms).score;
+    }
+
+    let snippet = "";
+    if (terms.length) {
+      const baseScore = baseText ? relevance({ fullText: baseText }, terms).score : 0;
+      snippet = bestSnippet(baseScore > 0 ? baseText : annText || baseText, terms, 240);
+    } else if (baseText) {
+      snippet = baseText.slice(0, 220);
+    }
+
+    hits.push({
+      row,
+      snippet,
+      savedAt: rec.savedAt || 0,
+      lastChange: toMs(rawRow.lastChange) || toMs(rec.lastChange) || 0,
+      dateMs: toMs(rawRow.date) || 0,
+      score,
+    });
+  }
+
+  const mul = dir === "ASC" ? 1 : -1;
+  hits.sort((a, b) => {
+    if (sort === "relevance" && terms.length) {
+      return (b.score - a.score) || ((b.dateMs || b.savedAt) - (a.dateMs || a.savedAt));
+    }
+    if (sort === "savedAt") return ((a.savedAt || 0) - (b.savedAt || 0)) * mul;
+    if (sort === "lastChange") return ((a.lastChange || a.dateMs || a.savedAt) - (b.lastChange || b.dateMs || b.savedAt)) * mul;
+    return ((a.dateMs || a.savedAt) - (b.dateMs || b.savedAt)) * mul;
+  });
+
+  return hits.slice(0, limit).map(({ row, snippet, savedAt, score }) => ({ row, snippet, savedAt, score }));
+}
+
+/**
+ * Ricerca nell'archivio locale: supporta singolare/plurale, "-esclusione", "frasi",
+ * filtri per fonte, stato, periodo, etichetta/nota personale e ordinamento per attinenza.
+ */
+export async function searchArchive(q, opts = {}) {
+  const index = await loadIndex();
+  return filterAndRankArchive(index.values(), q, opts);
+}
+
+/**
+ * Filtra l'elenco Preferiti (ed eventualmente tutti gli elementi con note/etichette locali).
+ */
+export function filterAnnotatedList(
+  favorites,
+  {
+    query = "",
+    tag = "",
+    onlyNotes = false,
+    source = "",
+    includeAllAnnotated = false,
+    annotations = null,
+  } = {},
+) {
+  const byId = new Map();
+  for (const fav of favorites || []) {
+    if (!fav || !fav.id) continue;
+    byId.set(fav.id, { id: fav.id, row: reviveRow(fav.row) || { id: fav.id }, at: fav.at || 0, isFav: true });
+  }
+  if (includeAllAnnotated && annotations) {
+    const iter = annotations instanceof Map ? annotations.values() : Object.values(annotations);
+    for (const ann of iter) {
+      if (!ann || !ann.id || byId.has(ann.id)) continue;
+      byId.set(ann.id, { id: ann.id, row: reviveRow(ann.row) || { id: ann.id }, at: ann.updatedAt || 0, isFav: false });
+    }
+  }
+
+  const matcher = listFilter(String(query || "").trim());
+  const tagNorm = norm(tag);
+  const out = [];
+  for (const item of byId.values()) {
+    const r = item.row;
+    const src = rowSourceOf(r, item.id);
+    if (source && src !== source) continue;
+    const ann = getAnn(annotations, item.id);
+    if (onlyNotes && !(ann && ann.note)) continue;
+    if (tagNorm && !(ann && Array.isArray(ann.tags) && ann.tags.some((t) => norm(t) === tagNorm))) continue;
+    if (matcher) {
+      const hay = [
+        item.id,
+        r.code,
+        r.subject,
+        r.account,
+        r.customerCode,
+        r.contact,
+        r.ownerGroup,
+        r.assigned,
+        r.catalog,
+        r.topic,
+        r.problem,
+        ann && ann.note,
+        ann && Array.isArray(ann.tags) ? ann.tags.join(" ") : "",
+      ].filter(Boolean).join(" ");
+      if (!matcher(hay)) continue;
+    }
+    out.push(item);
+  }
+  return out;
 }
 
 export async function clearArchive() {

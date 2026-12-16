@@ -339,3 +339,215 @@ ${move("m4", { date: "10-03-2026 16:45", cause: "Risposta a cliente", serial: "0
   assert.match(txt, /\[4\] RISPOSTA OPERATORE[\s\S]*Data e ora:\s+10\/03\/2026 16:45[\s\S]*Fix rilasciato, rielaborare\./);
 });
 
+test("ar/storico senza scheda aperta: sessione fredda → riscaldamento gspv_psearch.jsp → Ricerca avanzata e centro servizi funzionano direttamente", async () => {
+  const { makeAr } = await import("../lib/ar.js");
+  let sessionWarm = false;
+  const calls = [];
+  const fetchImpl = async (url, init = {}) => {
+    calls.push(`${init.method || "GET"} ${url}`);
+    if (url.endsWith("/areariservata/jsp/gspv_psearch.jsp")) {
+      sessionWarm = true;
+      return { ok: true, status: 200, url, text: async () => "<html><body><script>ZtVWeb.init();</script></body></html>" };
+    }
+    if (!sessionWarm) {
+      return { ok: true, status: 200, url: "https://sso.zucchetti.it/login", text: async () => "<html><title>Login</title><form action='/login'><input type='password'></form></html>" };
+    }
+    if (url.includes("/servlet/gspv_winf_search")) {
+      return { ok: true, status: 200, url, text: async () => `<select name='CentroServizi'><option value=''></option><option value='PAOW'>HR</option></select>` };
+    }
+    if (url.endsWith("/areariservata/jsp/gspv_psearch_res.jsp")) {
+      return { ok: true, status: 200, url, text: async () => RES_PAGE };
+    }
+    if (url.endsWith("/areariservata/servlet/SQLDataProviderServer")) {
+      return { ok: true, status: 200, url, text: async () => sqlResponse([sqlRow("5123456", "Errore Uniemens", "2021-02-22")], 1) };
+    }
+    return { ok: false, status: 404, url, text: async () => "" };
+  };
+
+  const ar = makeAr({
+    fetch: fetchImpl,
+    sendMessage: async () => ({ error: "no-tab", origin: "https://www.zucchetti.it" }),
+  });
+  const st = makeStorico({
+    request: (path, o) => ar.request(path, o),
+    centro: () => ar.state.idCenSer,
+    origin: () => ar.state.origin,
+  });
+
+  // 1. Senza scheda Area Riservata aperta, findCentre scalda la sessione e trova PAOW
+  assert.equal(await ar.findCentre(), "PAOW");
+  assert.equal(ar.state.connected, true);
+
+  // 2. Anche ripartendo da sessione fredda su ensureHash, Ricerca avanzata funziona direttamente senza scheda
+  sessionWarm = false;
+  const res = await st.search({ ...emptyStoricoFilters(), number: "5123456" });
+  assert.equal(res.rows.length, 1);
+  assert.equal(res.rows[0].id, "5123456");
+  assert.equal(st.state.connected, true);
+  assert.equal(ar.state.connected, true);
+  assert.ok(calls.some((c) => c === "GET https://www.zucchetti.it/areariservata/jsp/gspv_psearch.jsp"));
+});
+
+test("ar: alla chiusura della scheda Vecchio Cruscotto conserva l'origine reale e continua in diretto (con rinnovo m_cID su sessione fredda)", async () => {
+  const { makeAr } = await import("../lib/ar.js");
+  let tabOpen = true;
+  let directWarmed = false;
+  const originEvents = [];
+  const fetchUrls = [];
+  const sampleJson = `<!-- Function return value:{"fields":["id","numtic","oggetto","testi","url1","idcenser"],"data":[["000000008900042","8900042","Cedolino","Testo","../jsp/gspv_psearch_card.jsp?w_TTCODICE=000000008900042","PAOW"]],"maxResults":[210]}-->`;
+
+  const ar = makeAr({
+    onOriginChange: (o) => originEvents.push(o),
+    sendMessage: async (msg) => {
+      if (msg.type === "ar-set-origin") return { ok: true, origin: msg.origin };
+      if (tabOpen && msg.cmd === "search") {
+        return { ok: true, text: sampleJson, mcid: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", idCenSer: "PAOW", origin: "https://my.zucchetti.it" };
+      }
+      return { error: "no-tab", origin: "https://my.zucchetti.it" };
+    },
+    fetch: async (url, init = {}) => {
+      fetchUrls.push(`${init.method || "GET"} ${url}`);
+      if (url === "https://my.zucchetti.it/areariservata/jsp/sipv_psearch_infi.jsp") {
+        directWarmed = true;
+        return { ok: true, status: 200, url, text: async () => "<html><body><script>ZtVWeb.init();</script></body></html>" };
+      }
+      if (url === "https://my.zucchetti.it/areariservata/jsp/spsl_wsolrresultsgrid_portlet.jsp") {
+        if (!directWarmed) return { ok: true, status: 200, url, text: async () => "<html>login</html>" };
+        return { ok: true, status: 200, url, text: async () => "this.splResults.m_cID='bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';" };
+      }
+      if (url === "https://my.zucchetti.it/areariservata/servlet/spsl_fquery_mc") {
+        // Il vecchio m_cID della scheda chiusa viene rifiutato; il nuovo m_cID ottenuto in diretto funziona
+        if (String(init.body || "").includes("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")) {
+          return { ok: true, status: 200, url, text: async () => sampleJson };
+        }
+        return { ok: true, status: 200, url, text: async () => "<html>sessione scaduta</html>" };
+      }
+      return { ok: false, status: 404, url, text: async () => "" };
+    },
+  });
+
+  // 1. Ricerca iniziale con scheda aperta su https://my.zucchetti.it
+  const rowsTab = await ar.search({ text: "cedolino" });
+  assert.equal(rowsTab.length, 1);
+  assert.equal(ar.state.origin, "https://my.zucchetti.it");
+  assert.deepEqual(originEvents, ["https://my.zucchetti.it"]);
+
+  // 2. L'utente chiude la scheda Area Riservata → la ricerca prosegue in diretto sullo stesso host
+  tabOpen = false;
+  const rowsDirect = await ar.search({ text: "cedolino" });
+  assert.equal(rowsDirect.length, 1);
+  assert.equal(rowsDirect[0].arUrl, "https://my.zucchetti.it/areariservata/jsp/gspv_psearch_card.jsp?w_TTCODICE=000000008900042");
+  assert.equal(ar.state.connected, true);
+  assert.ok(fetchUrls.every((u) => u.includes("https://my.zucchetti.it/")), "tutte le chiamate dirette usano l'origine reale: " + fetchUrls.join(", "));
+  assert.ok(fetchUrls.includes("GET https://my.zucchetti.it/areariservata/jsp/sipv_psearch_infi.jsp"), "scalda la sessione prima di riprovare la portlet");
+});
+
+test("ar: solrText non segna connected=true su risposta login; force=true (Riprova) supera il cooldown", async () => {
+  const { makeAr } = await import("../lib/ar.js");
+  let loggedIn = false;
+  let calls = 0;
+  const sampleJson = `<!-- Function return value:{"fields":["id","numtic","oggetto","testi"],"data":[["000000008900042","8900042","Cedolino","Testo"]],"maxResults":[210]}-->`;
+
+  const ar = makeAr({
+    fetch: async (url) => {
+      calls++;
+      if (!loggedIn) return { ok: true, status: 200, url, text: async () => "<html>login</html>" };
+      if (/portlet\.jsp$/.test(url)) return { ok: true, status: 200, url, text: async () => "this.splResults.m_cID='cccccccccccccccccccccccccccccccc';" };
+      if (/spsl_fquery_mc$/.test(url)) return { ok: true, status: 200, url, text: async () => sampleJson };
+      return { ok: true, status: 200, url, text: async () => "<html><body>ZtVWeb</body></html>" };
+    },
+  });
+
+  await assert.rejects(() => ar.search({ text: "cedolino" }), /non collegato/);
+  assert.equal(ar.state.connected, false);
+  const callsAfterFail = calls;
+
+  // Senza force resta nel cooldown di 60 s
+  loggedIn = true;
+  await assert.rejects(() => ar.search({ text: "cedolino" }), /non collegato/);
+  assert.equal(calls, callsAfterFail);
+
+  // Con force=true (pulsante Riprova) ritenta subito e si ricollega
+  const rows = await ar.search({ text: "cedolino", force: true });
+  assert.equal(rows.length, 1);
+  assert.equal(ar.state.connected, true);
+});
+
+test("ar: sicurezza SSO (extractZucchettiSsoForm, looksLikeArLogin) e completamento transito SAML *.zucchetti.it", async () => {
+  const { extractZucchettiSsoForm, looksLikeArLogin, makeAr } = await import("../lib/ar.js");
+
+  // Modulo SAML valido verso *.zucchetti.it → estratto
+  const samlHtml = `<html><body onload="document.forms[0].submit()"><form method="POST" action="https://www.zucchetti.it/areariservata/sso?a=1&amp;b=2"><input type="hidden" name="SAMLResponse" value="PHNhbWw+&#x2b;=="><input type="hidden" name="RelayState" value="xyz"></form></body></html>`;
+  const form = extractZucchettiSsoForm(samlHtml, "https://sso.zucchetti.it/idp/saml");
+  assert.ok(form);
+  assert.equal(form.action, "https://www.zucchetti.it/areariservata/sso?a=1&b=2");
+  assert.equal(form.method, "POST");
+  assert.match(form.body, /SAMLResponse=PHNhbWw%2B%2B%3D%3D/);
+  assert.match(form.body, /RelayState=xyz/);
+
+  // Moduli NON ammessi: password, host esterno, captcha, input visibile, metodo GET
+  assert.equal(extractZucchettiSsoForm(`<form method="POST" action="https://www.zucchetti.it/login"><input type="hidden" name="SAMLResponse" value="x"><input type="password" name="pwd"></form>`), null);
+  assert.equal(extractZucchettiSsoForm(`<form method="POST" action="https://evil.example/sso"><input type="hidden" name="SAMLResponse" value="x"></form>`), null);
+  assert.equal(extractZucchettiSsoForm(`<form method="POST" action="https://notzucchetti.it/sso"><input type="hidden" name="SAMLResponse" value="x"></form>`), null);
+  assert.equal(extractZucchettiSsoForm(`<form method="POST" action="https://www.zucchetti.it/sso"><div class="g-recaptcha"></div><input type="hidden" name="SAMLResponse" value="x"></form>`), null);
+  assert.equal(extractZucchettiSsoForm(`<form method="POST" action="https://www.zucchetti.it/sso"><input type="text" name="otp"><input type="hidden" name="RelayState" value="x"></form>`), null);
+  assert.equal(extractZucchettiSsoForm(`<form method="GET" action="https://www.zucchetti.it/sso"><input type="hidden" name="SAMLResponse" value="x"></form>`), null);
+
+  // looksLikeArLogin non scambia una vera pagina SitePainter per login
+  assert.equal(looksLikeArLogin("<html><script>var lastLogin='2026'; ZtVWeb.init();</script></html>"), false);
+  assert.equal(looksLikeArLogin("<html><title>Login</title><input type='password'></html>"), true);
+  assert.equal(looksLikeArLogin("<html>ok</html>", { status: 401 }), true);
+  assert.equal(looksLikeArLogin("<html></html>", { status: 200, url: "https://sso.zucchetti.it/idp/login" }), true);
+
+  // End-to-end: cold GET su sipv_psearch_infi.jsp risponde con form SAML verso www.zucchetti.it → completato → portlet e allegato binario funzionano
+  let ssoDone = false;
+  const pdfBytes = new Uint8Array([0x25, 0x50, 0x44, 0x46, 0x2d]);
+  const ar = makeAr({
+    fetch: async (url, init = {}) => {
+      if (url === "https://www.zucchetti.it/areariservata/sso?a=1&b=2" && init.method === "POST") {
+        ssoDone = true;
+        return { ok: true, status: 200, url: "https://www.zucchetti.it/areariservata/jsp/sipv_psearch_infi.jsp", text: async () => "<html><body>ZtVWeb</body></html>" };
+      }
+      if (url.endsWith("/jsp/sipv_psearch_infi.jsp") || url.endsWith("/jsp/gspv_psearch.jsp")) {
+        return {
+          ok: true,
+          status: 200,
+          url: "https://sso.zucchetti.it/idp/saml",
+          text: async () => (ssoDone ? "<html><body>ZtVWeb</body></html>" : samlHtml),
+        };
+      }
+      if (url.includes("/servlet/gsdm_btlk_openfile")) {
+        if (!ssoDone) {
+          return {
+            ok: true,
+            status: 200,
+            headers: new Headers({ "content-type": "text/html" }),
+            arrayBuffer: async () => new TextEncoder().encode("<html><body>Login richiesto</body></html>").buffer,
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ "content-type": "application/pdf", "content-disposition": 'attachment; filename="ok.pdf"' }),
+          arrayBuffer: async () => pdfBytes.buffer,
+        };
+      }
+      if (/portlet\.jsp$/.test(url)) {
+        return { ok: true, status: 200, url, text: async () => (ssoDone ? "this.splResults.m_cID='dddddddddddddddddddddddddddddddd';" : "<html>login</html>") };
+      }
+      return { ok: false, status: 404, url, text: async () => "" };
+    },
+  });
+
+  const st = await ar.checkStatus();
+  assert.equal(st.connected, true);
+  assert.equal(st.mode, "direct");
+
+  // Anche requestBinary recupera su sessione fredda via transito SSO senza scheda aperta
+  ssoDone = false;
+  const bin = await ar.requestBinary("/servlet/gsdm_btlk_openfile?p_VFCODICEID=1&p_VFAUTHCODE=abc", { fileName: "ok.pdf" });
+  assert.equal(bin.contentType, "application/pdf");
+  assert.deepEqual([...bin.bytes], [0x25, 0x50, 0x44, 0x46, 0x2d]);
+});
+
+

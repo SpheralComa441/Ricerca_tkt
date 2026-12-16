@@ -90,7 +90,7 @@ export function makeLookups(hda, { kvGet, kvSet, log = () => {} }) {
       return;
     }
     if (!prev || prev.label !== lbl) {
-      m.set(sid, { id: sid, label: lbl, ...prev, ...extra, label: lbl });
+      m.set(sid, { id: sid, ...prev, ...extra, label: lbl });
       dirty = true;
     }
   }
@@ -141,7 +141,7 @@ export function makeLookups(hda, { kvGet, kvSet, log = () => {} }) {
       add("groups", r.assignedGroupId, r.assignedGroup);
       add("users", r.ownerUserId, r.ownerUser);
       if (r.assignedId && r.assigned) {
-        add(/^G/.test(r.assignedId) ? "groups" : "users", r.assignedId, r.assigned);
+        add(/^G\d/i.test(r.assignedId) ? "groups" : "users", r.assignedId, r.assigned);
       }
       if (r.accountId) add("accounts", r.accountId, r.account, { code: r.customerCode || "" });
     }

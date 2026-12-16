@@ -50,6 +50,7 @@
         const r = await fetch(`${base}/jsp/${portlet}`, {
           method: "POST",
           credentials: "same-origin",
+          cache: "no-store",
           headers: { "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8" },
           body: "clientsideinclusion=true",
         });
@@ -102,11 +103,13 @@
     }
 
     if (!state.idCenSer || !state.mcid) {
+      let warmed = false;
       const pages = [`${base}/jsp/sipv_psearch_infi.jsp`, `${base}/jsp/gspv_psearch.jsp`];
       for (const url of pages) {
         try {
-          const r = await fetch(url, { credentials: "same-origin" });
+          const r = await fetch(url, { credentials: "same-origin", cache: "no-store" });
           if (!r.ok) continue;
+          warmed = true;
           const html = await r.text();
           const id = extractFromHtml(html);
           if (id && !state.mcid) state.mcid = id;
@@ -114,6 +117,10 @@
         } catch {
           /* */
         }
+      }
+      if (!state.mcid && warmed) {
+        const retryId = await fetchPortletMcid(base);
+        if (retryId) state.mcid = retryId;
       }
     }
     return state;
@@ -128,7 +135,7 @@
 
   async function runSearch(msg) {
     await discover(msg.hint || {});
-    if (!state.mcid) return { error: "no-mcid" };
+    if (!state.mcid) return { error: "no-mcid", origin: location.origin };
     const doPost = async (mcid) => {
       const body =
         `pKeyword=${encodeURIComponent(msg.query || "")}` +
@@ -137,6 +144,7 @@
       const r = await fetch(location.origin + "/areariservata/servlet/spsl_fquery_mc", {
         method: "POST",
         credentials: "same-origin",
+        cache: "no-store",
         headers: { "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8" },
         body,
       });
@@ -144,10 +152,12 @@
     };
     let res = await doPost(state.mcid);
     if (!hasValidArPayload(res.text)) {
+      state.mcid = null;
       await discover({ ...(msg.hint || {}), force: true });
       if (state.mcid) res = await doPost(state.mcid);
     }
-    return { ok: true, status: res.status, text: res.text, mcid: state.mcid, pArea: state.pArea, idCenSer: state.idCenSer };
+    const valid = hasValidArPayload(res.text);
+    return { ok: valid, status: res.status, text: res.text, mcid: state.mcid, pArea: state.pArea, idCenSer: state.idCenSer, origin: location.origin };
   }
 
   // La pagina e i suoi riquadri (anche annidati: le schede del portale sono fatte di riquadri dentro riquadri)
@@ -358,32 +368,33 @@
 
   // Richiesta di sola lettura a una pagina dell'Area Riservata (Storico): stessa sessione della scheda
   async function plainFetch({ path, method = "GET", body = null }) {
-    if (!/^\/(jsp|servlet)\//.test(String(path || ""))) return { error: "percorso-non-ammesso" };
+    if (!/^\/(jsp|servlet)\//i.test(String(path || ""))) return { error: "percorso-non-ammesso" };
     const base = location.origin + "/areariservata";
     const r = await fetch(base + path, {
       method,
       credentials: "include",
+      cache: "no-store",
       headers: body != null ? { "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8" } : {},
       body: body != null ? body : undefined,
     });
-    return { ok: true, status: r.status, text: await r.text() };
+    return { ok: r.ok, status: r.status, url: r.url, redirected: r.redirected, origin: location.origin, text: await r.text() };
   }
 
   // Scaricamento binario di un allegato dell'Area Riservata (es. /servlet/gsdm_btlk_openfile?...)
   async function plainFetchBinary({ path }) {
-    if (!/^\/(jsp|servlet)\//.test(String(path || ""))) return { error: "percorso-non-ammesso" };
+    if (!/^\/(jsp|servlet)\//i.test(String(path || ""))) return { error: "percorso-non-ammesso" };
     const base = location.origin + "/areariservata";
-    const r = await fetch(base + path, { method: "GET", credentials: "include" });
+    const r = await fetch(base + path, { method: "GET", credentials: "include", cache: "no-store" });
     const contentType = r.headers.get("content-type") || "";
     const contentDisposition = r.headers.get("content-disposition") || "";
-    if (!r.ok) return { ok: false, status: r.status, contentType, contentDisposition };
+    if (!r.ok) return { ok: false, status: r.status, contentType, contentDisposition, origin: location.origin };
     const buf = new Uint8Array(await r.arrayBuffer());
     const chunk = 0x8000;
     let bin = "";
     for (let i = 0; i < buf.length; i += chunk) {
       bin += String.fromCharCode.apply(null, buf.subarray(i, i + chunk));
     }
-    return { ok: true, status: r.status, contentType, contentDisposition, base64: btoa(bin) };
+    return { ok: true, status: r.status, contentType, contentDisposition, base64: btoa(bin), origin: location.origin };
   }
 
   chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
@@ -391,7 +402,7 @@
     const run = async () => {
       if (msg.cmd === "status") {
         const st = await discover(msg.hint || {});
-        return { ok: !!st.mcid, mcid: st.mcid, pArea: st.pArea, idCenSer: st.idCenSer, url: location.href };
+        return { ok: !!st.mcid, mcid: st.mcid, pArea: st.pArea, idCenSer: st.idCenSer, url: location.href, origin: location.origin };
       }
       if (msg.cmd === "search") return await runSearch(msg);
       if (msg.cmd === "read") return await readDetail(msg.url, msg.deep === true);

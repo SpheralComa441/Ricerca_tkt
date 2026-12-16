@@ -1,7 +1,7 @@
 // Lettore: Ticket (Touch / Vecchio Cruscotto / Storico), Knowledge Base (HD Touch) e FAQ (HD Touch).
 
 import { h, clear, icon, highlight, toast } from "./dom.js";
-import { fmtDateTime, fmtDate, displayTicketNumber, tokens, isLegacyTicketNumber, debounce } from "../lib/util.js";
+import { fmtDateTime, fmtDate, ticketNumber, displayTicketNumber, isLegacyTicketNumber, debounce } from "../lib/util.js";
 import { statusInfo } from "../lib/statuses.js";
 import { sanitizeHtml, textToFragment, splitQuoted, htmlToText } from "../lib/richtext.js";
 import { timelineText, formatTicketTxt, ticketTxtFilename } from "../lib/ticket.js";
@@ -360,7 +360,7 @@ function hydrateInlineImages(root, ctx, { entry = null, parentId = "", allAttach
   const usedCidAtts = new Set();
   const isKb = source === "kb" || isKbId(parentId);
   const isFaq = source === "faq" || isFaqId(parentId);
-  const warmedEntities = new Set();
+  const warmedEntities = new Map();
 
   for (const img of imgs) {
     const kind = img.dataset.rtKind;
@@ -404,13 +404,13 @@ function hydrateInlineImages(root, ctx, { entry = null, parentId = "", allAttach
                 : "";
             if (entName && entId) {
               const warmKey = `${entName}:${entId}`;
-              if (!warmedEntities.has(warmKey)) {
-                warmedEntities.add(warmKey);
-                await ctx.hda.wscGet(entName, entId).catch(() => null);
-                res = await ctx.hda.fetchBinary(path);
-              } else {
-                throw err;
+              let warmP = warmedEntities.get(warmKey);
+              if (!warmP) {
+                warmP = ctx.hda.wscGet(entName, entId).catch(() => null);
+                warmedEntities.set(warmKey, warmP);
               }
+              await warmP;
+              res = await ctx.hda.fetchBinary(path);
             } else {
               throw err;
             }
@@ -764,6 +764,21 @@ function header(ctx, id, row, full) {
     navigator.clipboard.writeText(timelineText(entries, `${kindLbl} ${num}${subject ? " — " + subject : ""}`));
     toast(isKb ? "Articolo copiato negli appunti" : isFaq ? "FAQ copiata negli appunti" : ctx.ui.showInternal ? "Ticket copiato negli appunti" : "Ticket copiato negli appunti (senza note interne)", "ok", 1800);
   };
+  const printDoc = () => {
+    const prevTitle = document.title;
+    const kindLbl = isKb ? "KB" : isFaq ? "FAQ" : "Ticket";
+    const safeSubj = String(subject || "").replace(/[\\/:*?"<>|]+/g, " ").replace(/\s+/g, " ").trim().slice(0, 80);
+    document.title = `${kindLbl} ${num}${safeSubj ? " - " + safeSubj : ""}`;
+    let restored = false;
+    const restore = () => {
+      if (restored) return;
+      restored = true;
+      document.title = prevTitle;
+    };
+    window.addEventListener("afterprint", restore, { once: true });
+    setTimeout(restore, 1500);
+    window.print();
+  };
   const arUrl = (full && full.arUrl) || (row && row.arUrl) || "";
   const favBtn = h("button", { class: "btn btn-icon" + (fav ? " star-on" : ""), title: fav ? "Togli dai preferiti" : "Aggiungi ai preferiti", onclick: () => { ctx.toggleFavorite(id, row); favBtn.classList.toggle("star-on"); } }, icon("star"));
 
@@ -772,7 +787,7 @@ function header(ctx, id, row, full) {
     const st = kbStatusInfo(row && row.statusId, row && row.statusText);
     statusPill = h("span", { class: `pill ${st.tone}` }, st.label);
   } else if (isFaq) {
-    const st = faqStatusInfo(row && row.statusId, row && row.statusText);
+    const st = faqStatusInfo(row && row.statusId, row && row.statusText, { byId: true });
     statusPill = h("span", { class: `pill ${st.tone}` }, st.label);
   } else if (statusId || (row && row.statusText)) {
     statusPill = pill(statusId, row && row.statusText);
@@ -798,6 +813,7 @@ function header(ctx, id, row, full) {
       h("div", { class: "rd-actions" },
         favBtn,
         full ? h("button", { class: "btn", title: "Copia come testo", onclick: copyText }, icon("copy"), "Copia") : null,
+        full ? h("button", { class: "btn", title: "Stampa o salva in PDF (layout pulito)", onclick: printDoc }, icon("print"), "Stampa") : null,
         ctx.openInNewPage && !ctx.S.solo
           ? h("button", { class: "btn", title: "Apri in una nuova pagina del browser", onclick: () => ctx.openInNewPage(id, (full && full.row) || row) }, icon("external"), "Nuova pagina")
           : null,
@@ -939,6 +955,185 @@ function entryEl(ctx, e, parentId, allAttachments, source = "touch") {
       messageAttachmentsEl(ctx, e, parentId, allAttachments)));
 }
 
+const DEFAULT_SUGGESTED_TAGS = ["Caso guida", "Bug noto", "Da monitorare"];
+
+function revealQuotedAncestor(node) {
+  let cur = node && node.closest ? node.closest("[hidden]") : null;
+  while (cur) {
+    cur.hidden = false;
+    if (cur.classList && cur.classList.contains("quoted") && cur.parentElement) {
+      const btn = cur.parentElement.querySelector(".quoted-toggle");
+      if (btn) btn.textContent = "Nascondi il testo citato";
+    }
+    cur = cur.parentElement ? cur.parentElement.closest("[hidden]") : null;
+  }
+}
+
+function localAnnotationSection(ctx, id, row) {
+  if (!ctx || typeof ctx.getAnnotation !== "function" || typeof ctx.saveAnnotation !== "function") return null;
+  const host = h("section", { class: "local-note-box", "aria-label": "Nota personale ed etichette locali" });
+  let editing = false;
+
+  const paint = () => {
+    clear(host);
+    const ann = ctx.getAnnotation(id);
+    const hasData = !!(ann && ((ann.note && ann.note.trim()) || (ann.tags && ann.tags.length)));
+    host.classList.toggle("local-note-empty", !hasData && !editing);
+    host.classList.toggle("editing", editing);
+
+    if (!editing && !hasData) {
+      host.appendChild(
+        h("button", {
+          type: "button",
+          class: "local-note-trigger",
+          title: "Aggiungi una nota personale o un'etichetta (salvata solo su questo browser)",
+          onclick: () => { editing = true; paint(); const f = host.querySelector("textarea, input"); if (f) f.focus(); },
+        },
+          icon("note"),
+          h("span", null, "Aggiungi nota personale o etichetta locale…"),
+          h("span", { class: "local-note-badge" }, "Solo locale")),
+      );
+      return;
+    }
+
+    if (!editing && hasData) {
+      const tagsRow = ann.tags && ann.tags.length
+        ? h("div", { class: "user-tags" },
+            ann.tags.map((tag) =>
+              h("button", {
+                type: "button",
+                class: "user-tag",
+                title: ctx.pickTag ? `Mostra tutti gli elementi con etichetta «${tag}»` : tag,
+                onclick: () => ctx.pickTag && ctx.pickTag(tag),
+              }, icon("tag"), h("span", null, tag))))
+        : null;
+      host.append(
+        h("div", { class: "local-note-head" },
+          h("span", { class: "local-note-title" }, icon("note"), "Nota personale ed etichette"),
+          h("span", { class: "local-note-badge" }, "Solo locale"),
+          h("button", {
+            type: "button",
+            class: "btn btn-small btn-subtle local-note-actions",
+            onclick: () => { editing = true; paint(); const f = host.querySelector("textarea"); if (f) f.focus(); },
+          }, "Modifica")),
+        tagsRow,
+        ann.note ? h("div", { class: "local-note-text" }, ann.note) : null,
+      );
+      return;
+    }
+
+    // Modalità modifica
+    let draftTags = ann && Array.isArray(ann.tags) ? ann.tags.slice() : [];
+    const tagList = h("div", { class: "user-tags" });
+    const tagInp = h("input", { class: "input local-tag-input", type: "text", placeholder: "Nuova etichetta (es. Caso guida) + Invio…", maxlength: "40" });
+    const sugWrap = h("div", { class: "local-tag-sugs" });
+    const noteArea = h("textarea", {
+      class: "input local-note-area",
+      rows: "3",
+      maxlength: "4000",
+      placeholder: "Scrivi una nota personale utile per ricordare questo caso (salvata solo su questo browser)…",
+    }, (ann && ann.note) || "");
+
+    const hasTag = (t) => draftTags.some((x) => x.toLowerCase() === t.toLowerCase());
+    const addTag = (raw) => {
+      for (const part of String(raw || "").split(/[,;\n]/)) {
+        const clean = part.replace(/\s+/g, " ").trim().slice(0, 40);
+        if (clean && !hasTag(clean) && draftTags.length < 20) draftTags.push(clean);
+      }
+      tagInp.value = "";
+      drawTags();
+    };
+    const drawTags = () => {
+      clear(tagList);
+      for (const t of draftTags) {
+        tagList.appendChild(
+          h("span", { class: "user-tag editable" },
+            icon("tag"),
+            h("span", null, t),
+            h("button", { type: "button", "aria-label": `Rimuovi ${t}`, onclick: () => { draftTags = draftTags.filter((x) => x !== t); drawTags(); } }, "×")),
+        );
+      }
+      clear(sugWrap);
+      const existing = typeof ctx.allAnnotationTags === "function" ? ctx.allAnnotationTags().map((x) => x.tag) : [];
+      const pool = [...existing, ...DEFAULT_SUGGESTED_TAGS].filter((t, i, arr) => !hasTag(t) && arr.findIndex((y) => y.toLowerCase() === t.toLowerCase()) === i).slice(0, 8);
+      if (pool.length) {
+        sugWrap.appendChild(h("span", { class: "hint" }, "Rapide:"));
+        for (const t of pool) {
+          sugWrap.appendChild(h("button", { type: "button", class: "preset", onclick: () => addTag(t) }, "+ " + t));
+        }
+      }
+    };
+
+    tagInp.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" || e.key === ",") {
+        e.preventDefault();
+        if (tagInp.value.trim()) addTag(tagInp.value);
+      } else if (e.key === "Backspace" && !tagInp.value && draftTags.length) {
+        draftTags.pop();
+        drawTags();
+      }
+    });
+
+    const commit = async () => {
+      if (tagInp.value.trim()) addTag(tagInp.value);
+      try {
+        await ctx.saveAnnotation(id, { note: noteArea.value, tags: draftTags, row });
+        editing = false;
+        paint();
+      } catch (e) {
+        toast("Errore salvataggio nota: " + (e && e.message ? e.message : e), "err", 4000);
+      }
+    };
+
+    noteArea.addEventListener("keydown", (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+        e.preventDefault();
+        commit();
+      } else if (e.key === "Escape") {
+        e.stopPropagation();
+        editing = false;
+        paint();
+      }
+    });
+
+    drawTags();
+    host.append(
+      h("div", { class: "local-note-head" },
+        h("span", { class: "local-note-title" }, icon("note"), "Nota personale ed etichette"),
+        h("span", { class: "local-note-badge" }, "Solo locale")),
+      h("div", { class: "local-note-editor" },
+        tagList,
+        h("div", { class: "local-tag-row" },
+          tagInp,
+          h("button", { type: "button", class: "btn btn-small", onclick: () => tagInp.value.trim() && addTag(tagInp.value) }, "Aggiungi")),
+        sugWrap,
+        noteArea,
+        h("div", { class: "local-note-foot" },
+          h("button", { type: "button", class: "btn btn-small btn-primary", onclick: commit }, "Salva"),
+          h("button", { type: "button", class: "btn btn-small btn-subtle", onclick: () => { editing = false; paint(); } }, "Annulla"),
+          hasData
+            ? h("button", {
+                type: "button",
+                class: "linkbtn local-note-del",
+                onclick: async () => {
+                  try {
+                    await ctx.saveAnnotation(id, { note: "", tags: [], row });
+                    editing = false;
+                    paint();
+                  } catch (e) {
+                    toast("Errore rimozione nota: " + (e && e.message ? e.message : e), "err", 4000);
+                  }
+                },
+              }, "Rimuovi tutto")
+            : null,
+          h("span", { class: "hint" }, "Salvata solo nel browser (Ctrl+Invio per salvare) · mai inviata al portale."))),
+    );
+  };
+
+  paint();
+  return host;
+}
+
 export function renderReader(ctx, full, { fromArchive = null } = {}) {
   const el = document.getElementById("reader");
   el.hidden = false;
@@ -963,6 +1158,8 @@ export function renderReader(ctx, full, { fromArchive = null } = {}) {
   el.appendChild(body);
   const factsEl = isKb ? kbFacts(row, full.extraFacts) : isFaq ? faqFacts(row, full.extraFacts) : facts(row, full.ticket, full.extraFacts);
   if (factsEl) body.appendChild(factsEl);
+  const noteEl = localAnnotationSection(ctx, full.id, row);
+  if (noteEl) body.appendChild(noteEl);
   if (!isKb && !isFaq) body.appendChild(ticketExportSection(full));
   const attBox = attachmentsSection(ctx, attachments, parentId, zipName);
   if (attBox) body.appendChild(attBox);
@@ -986,36 +1183,114 @@ export function renderReader(ctx, full, { fromArchive = null } = {}) {
   const nMsg = entries.filter((e) => e.kind === "message").length;
   const tl = h("div", { class: "timeline" });
   const search = h("input", { class: "input", type: "search", placeholder: isKb ? "Cerca nell'articolo…" : isFaq ? "Cerca nella FAQ…" : "Cerca nel ticket…", value: ui.readerSearch || "" });
+  const countEl = h("span", { class: "rd-search-count", hidden: true });
+  const prevBtn = h("button", { type: "button", class: "btn btn-small btn-icon btn-subtle", title: "Occorrenza precedente (Shift+Invio)", "aria-label": "Occorrenza precedente", disabled: true }, icon("arrowUp"));
+  const nextBtn = h("button", { type: "button", class: "btn btn-small btn-icon btn-subtle", title: "Occorrenza successiva (Invio)", "aria-label": "Occorrenza successiva", disabled: true }, icon("arrowDown"));
+  const searchNav = h("div", { class: "rd-search-nav" }, search, countEl, prevBtn, nextBtn);
 
   const activeQuery = isFaq
     ? [ctx.S.faqS.filters.query, ctx.S.faqS.filters.question, ctx.S.faqS.filters.answer].filter(Boolean).join(" ")
     : ctx.S.filters.text;
 
-  function draw() {
+  let marks = [];
+  let curMarkIdx = -1;
+
+  function updateSearchNav() {
+    const hasSearch = Boolean(search.value.trim());
+    const n = marks.length;
+    const showNav = hasSearch || n > 0;
+    countEl.hidden = !showNav;
+    prevBtn.hidden = !showNav;
+    nextBtn.hidden = !showNav;
+    prevBtn.disabled = n === 0;
+    nextBtn.disabled = n === 0;
+    countEl.classList.toggle("none", hasSearch && n === 0);
+    if (!showNav) {
+      countEl.textContent = "";
+    } else if (!n) {
+      countEl.textContent = "0 / 0";
+    } else if (curMarkIdx < 0) {
+      countEl.textContent = String(n);
+    } else {
+      countEl.textContent = `${curMarkIdx + 1} / ${n}`;
+    }
+    search.title = hasSearch ? (n ? `${n} occorrenze (Invio / Shift+Invio per scorrere)` : "Nessuna occorrenza") : "";
+  }
+
+  function focusMark(idx, { scroll = true } = {}) {
+    if (!marks.length) {
+      curMarkIdx = -1;
+      updateSearchNav();
+      return;
+    }
+    if (curMarkIdx >= 0 && marks[curMarkIdx]) marks[curMarkIdx].classList.remove("cur");
+    curMarkIdx = ((idx % marks.length) + marks.length) % marks.length;
+    const m = marks[curMarkIdx];
+    revealQuotedAncestor(m);
+    m.classList.add("cur");
+    updateSearchNav();
+    if (scroll) m.scrollIntoView({ block: "center", behavior: "smooth" });
+  }
+
+  function draw({ jumpToFirst = false } = {}) {
     clear(tl);
     let list = entries.filter((e) => ui.showInternal || !e.internal);
     if (!isKb && !isFaq && ui.newestFirst) list = list.slice().reverse();
     if (!list.length) tl.appendChild(h("div", { class: "empty-state" }, "Nessun contenuto."));
     for (const e of list) tl.appendChild(entryEl(ctx, e, parentId, attachments, source));
-    const words = tokens(search.value);
-    const hits = highlight(tl, highlightPatterns(words.length ? words : tokens(activeQuery)));
-    if (search.value.trim()) search.title = hits ? `${hits} occorrenze` : "Nessuna occorrenza";
+    const qVal = search.value.trim();
+    const patterns = highlightPatterns(qVal || activeQuery);
+    highlight(tl, patterns);
+    marks = [...tl.querySelectorAll("mark")];
+    curMarkIdx = -1;
+    // Quando l'operatore cerca esplicitamente dentro il ticket, espande subito i blocchi citati che contengono risultati
+    if (qVal && marks.length) {
+      for (const m of marks) {
+        if (m.closest(".quoted[hidden]")) revealQuotedAncestor(m);
+      }
+    }
+    if (jumpToFirst && marks.length) {
+      const firstVisible = marks.findIndex((x) => !x.closest("[hidden]"));
+      focusMark(firstVisible >= 0 ? firstVisible : 0, { scroll: true });
+    } else {
+      updateSearchNav();
+    }
   }
+
   const searchNow = debounce(() => {
     ui.readerSearch = search.value;
-    draw();
-    const marks = [...tl.querySelectorAll("mark")];
-    const m = marks.find((x) => !x.closest("[hidden]")) || marks[0];
-    if (m && search.value.trim()) {
-      const q = m.closest("[hidden]");
-      if (q) q.hidden = false;
-      m.scrollIntoView({ block: "center" });
-    }
+    draw({ jumpToFirst: Boolean(search.value.trim()) });
   }, 200);
   search.addEventListener("input", searchNow);
+  search.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      if (search.value !== ui.readerSearch) {
+        searchNow.cancel();
+        ui.readerSearch = search.value;
+        draw({ jumpToFirst: Boolean(search.value.trim()) });
+      } else if (marks.length) {
+        focusMark(curMarkIdx < 0 ? (e.shiftKey ? marks.length - 1 : 0) : curMarkIdx + (e.shiftKey ? -1 : 1));
+      }
+    } else if (e.key === "Escape" && search.value) {
+      e.stopPropagation();
+      searchNow.cancel();
+      search.value = "";
+      ui.readerSearch = "";
+      draw();
+    }
+  });
+  prevBtn.addEventListener("click", () => {
+    if (!marks.length) return;
+    focusMark(curMarkIdx <= 0 ? marks.length - 1 : curMarkIdx - 1);
+  });
+  nextBtn.addEventListener("click", () => {
+    if (!marks.length) return;
+    focusMark(curMarkIdx < 0 ? 0 : curMarkIdx + 1);
+  });
 
-  const btnInternal = h("button", { class: "btn btn-small" + (ui.showInternal ? " on" : ""), title: "Note visibili solo agli operatori", onclick: () => { ui.showInternal = !ui.showInternal; btnInternal.classList.toggle("on", ui.showInternal); ctx.saveUi(); draw(); } }, `Note interne (${nInternal})`);
-  const btnOrder = h("button", { class: "btn btn-small", title: "Cambia l'ordine", onclick: () => { ui.newestFirst = !ui.newestFirst; btnOrder.textContent = ui.newestFirst ? "Dal più recente" : "Dal più vecchio"; ctx.saveUi(); draw(); } }, ui.newestFirst ? "Dal più recente" : "Dal più vecchio");
+  const btnInternal = h("button", { class: "btn btn-small" + (ui.showInternal ? " on" : ""), title: "Note visibili solo agli operatori", onclick: () => { ui.showInternal = !ui.showInternal; btnInternal.classList.toggle("on", ui.showInternal); ctx.saveUi(); draw({ jumpToFirst: Boolean(search.value.trim()) }); } }, `Note interne (${nInternal})`);
+  const btnOrder = h("button", { class: "btn btn-small", title: "Cambia l'ordine", onclick: () => { ui.newestFirst = !ui.newestFirst; btnOrder.textContent = ui.newestFirst ? "Dal più recente" : "Dal più vecchio"; ctx.saveUi(); draw({ jumpToFirst: Boolean(search.value.trim()) }); } }, ui.newestFirst ? "Dal più recente" : "Dal più vecchio");
   const curFs = document.documentElement.dataset.fontSize || "normal";
   const fontSeg = ctx.setFontSize ? h("div", { class: "font-seg", role: "group", "aria-label": "Dimensione testo" },
     [["normal", "A", "Testo normale"], ["large", "A+", "Testo grande"], ["xlarge", "A++", "Testo molto grande"]].map(([sz, lbl, ttl]) =>
@@ -1033,7 +1308,7 @@ export function renderReader(ctx, full, { fromArchive = null } = {}) {
     nInternal ? btnInternal : null,
     isKb || isFaq ? null : btnOrder,
     fontSeg,
-    search));
+    searchNav));
   body.appendChild(tl);
   draw();
 

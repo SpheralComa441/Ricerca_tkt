@@ -346,8 +346,7 @@ function centroField(ctx) {
   const found = ctx.arCentre ? ctx.arCentre() : "";
   const inp = h("input", { class: "input", type: "text", value: ctx.S.settings.arCentro || "", placeholder: found ? `trovato: ${found}` : "es. PAOW", maxlength: "12", style: { maxWidth: "160px", textTransform: "uppercase" } });
   inp.addEventListener("change", () => {
-    ctx.S.settings.arCentro = inp.value.trim().toUpperCase();
-    ctx.saveSettings();
+    ctx.saveSettings({ arCentro: inp.value.trim().toUpperCase() });
   });
   return h("div", { class: "field" }, h("label", null, "Centro servizi dell'Area Riservata"), inp,
     h("div", { class: "hint" }, "Serve al Vecchio Cruscotto e a Ricerca avanzata per cercare solo tra i ticket del tuo centro. Vuoto = lo trova l'app" + (found ? ` (ora: ${found}).` : ".")));
@@ -359,10 +358,12 @@ function archiveSection(ctx) {
     h("h3", null, "Archivio locale"),
     h("div", { style: { display: "flex", gap: "10px", alignItems: "center" } }, info,
       h("button", { class: "btn btn-small", onclick: async () => {
-        if (!confirm("Cancellare tutti i ticket salvati nell'archivio locale?")) return;
+        if (!confirm("Cancellare tutti i ticket salvati nell'archivio locale? Le note ed etichette personali non vengono toccate.")) return;
         await clearArchive();
         await ctx.refreshArchiveCount();
         ctx.S.archived.clear();
+        ctx.S.archiveHits = [];
+        if (ctx.archiveReset) ctx.archiveReset();
         info.textContent = "Archivio svuotato.";
         toast("Archivio svuotato", "ok");
       } }, "Svuota")));

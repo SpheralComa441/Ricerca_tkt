@@ -12,6 +12,110 @@ const APP_URL = chrome.runtime.getURL("app/index.html");
 const TOUCH_MATCH = "https://zucchetti.support/HDAPortal/*";
 const TOUCH_HOME = "https://zucchetti.support/HDAPortal/";
 const AR_MATCH = "https://*.zucchetti.it/areariservata/*";
+const DEFAULT_AR_ORIGIN = "https://www.zucchetti.it";
+const AR_DNR_POST_RULE_ID = 101;
+const AR_DNR_GET_RULE_ID = 102;
+
+function normalizeArOrigin(raw) {
+  try {
+    const u = new URL(String(raw || ""));
+    if (u.protocol === "https:" && /^(?:[a-z0-9-]+\.)*zucchetti\.it$/i.test(u.hostname)) return u.origin;
+  } catch {
+    /* */
+  }
+  return DEFAULT_AR_ORIGIN;
+}
+
+function buildArHeaderRules(origin, includeSecFetch = true) {
+  const extId = chrome.runtime && chrome.runtime.id ? chrome.runtime.id : "";
+  if (!extId) return [];
+  const referer = `${origin}/areariservata/jsp/sipv_psearch_infi.jsp`;
+  const postHeaders = [
+    { header: "Origin", operation: "set", value: origin },
+    { header: "Referer", operation: "set", value: referer },
+  ];
+  const getHeaders = [
+    { header: "Origin", operation: "remove" },
+    { header: "Referer", operation: "set", value: referer },
+  ];
+  if (includeSecFetch) {
+    postHeaders.push({ header: "Sec-Fetch-Site", operation: "set", value: "same-origin" });
+    getHeaders.push({ header: "Sec-Fetch-Site", operation: "set", value: "same-origin" });
+  }
+  return [
+    {
+      id: AR_DNR_POST_RULE_ID,
+      priority: 1,
+      action: { type: "modifyHeaders", requestHeaders: postHeaders },
+      condition: {
+        urlFilter: "||zucchetti.it/areariservata/",
+        initiatorDomains: [extId],
+        requestMethods: ["post"],
+        resourceTypes: ["xmlhttprequest", "other"],
+      },
+    },
+    {
+      id: AR_DNR_GET_RULE_ID,
+      priority: 1,
+      action: { type: "modifyHeaders", requestHeaders: getHeaders },
+      condition: {
+        urlFilter: "||zucchetti.it/areariservata/",
+        initiatorDomains: [extId],
+        requestMethods: ["get"],
+        resourceTypes: ["xmlhttprequest", "other"],
+      },
+    },
+  ];
+}
+
+let currentArOrigin = DEFAULT_AR_ORIGIN;
+let arRulesReady = false;
+let arRulesChain = Promise.resolve(DEFAULT_AR_ORIGIN);
+
+// Le chiamate dirette dall'estensione inviano Origin: chrome-extension://… e nessun Referer:
+// SitePainter/WAF dell'Area Riservata le rifiuta appena si chiude la scheda. Queste regole DNR
+// valgono solo per le fetch dell'estensione stessa (initiatorDomains: [chrome.runtime.id]).
+function syncArHeaderRules(originInput) {
+  const nextOrigin = normalizeArOrigin(originInput || currentArOrigin);
+  if (arRulesReady && nextOrigin === currentArOrigin) return Promise.resolve(currentArOrigin);
+  const run = async () => {
+    if (arRulesReady && nextOrigin === currentArOrigin) return currentArOrigin;
+    const dnr = chrome.declarativeNetRequest;
+    if (dnr && typeof dnr.updateDynamicRules === "function") {
+      const removeRuleIds = [AR_DNR_POST_RULE_ID, AR_DNR_GET_RULE_ID];
+      const rulesFull = buildArHeaderRules(nextOrigin, true);
+      if (rulesFull.length) {
+        try {
+          await dnr.updateDynamicRules({ removeRuleIds, addRules: rulesFull });
+        } catch {
+          try {
+            await dnr.updateDynamicRules({ removeRuleIds, addRules: buildArHeaderRules(nextOrigin, false) });
+          } catch {
+            /* */
+          }
+        }
+      }
+    }
+    currentArOrigin = nextOrigin;
+    arRulesReady = true;
+    return currentArOrigin;
+  };
+  arRulesChain = arRulesChain.then(run, run);
+  return arRulesChain;
+}
+
+async function ensureArHeaderRules(originInput = "") {
+  if (originInput) return syncArHeaderRules(originInput);
+  if (arRulesReady) return currentArOrigin;
+  let saved = "";
+  try {
+    const st = await chrome.storage.local.get("caps");
+    saved = (st && st.caps && st.caps.arOrigin) || "";
+  } catch {
+    /* */
+  }
+  return syncArHeaderRules(saved || currentArOrigin);
+}
 
 async function openApp() {
   const tabs = await chrome.tabs.query({ url: APP_URL + "*" });
@@ -115,13 +219,25 @@ async function readArHint(tab) {
 }
 
 chrome.tabs.onRemoved.addListener((tabId) => arHints.delete(tabId));
-chrome.tabs.onUpdated.addListener((tabId, info) => {
+chrome.tabs.onUpdated.addListener((tabId, info, tab) => {
   if (info.status === "loading" || info.url) arHints.delete(tabId);
+  const u = info.url || (tab && tab.url) || "";
+  if (/^https:\/\/(?:[a-z0-9-]+\.)*zucchetti\.it\/areariservata\//i.test(u)) {
+    const origin = normalizeArOrigin(u);
+    if (origin !== currentArOrigin || !arRulesReady) syncArHeaderRules(origin).catch(() => {});
+  }
 });
 
 async function arProxy(msg) {
   const tab = await arTab();
-  if (!tab) return { error: "no-tab" };
+  if (!tab) {
+    const origin = await ensureArHeaderRules();
+    return { error: "no-tab", origin };
+  }
+  const tabOrigin = normalizeArOrigin(tab.url);
+  if (tabOrigin !== currentArOrigin || !arRulesReady) {
+    syncArHeaderRules(tabOrigin).catch(() => {});
+  }
   const cached = arHints.get(tab.id);
   const fresh = !cached || cached.url !== tab.url || msg.cmd === "status";
   const hint = fresh ? await readArHint(tab) : cached.hint;
@@ -138,6 +254,7 @@ async function arProxy(msg) {
     arHints.delete(tab.id);
     res = await send(await readArHint(tab));
   }
+  if (res && typeof res === "object" && !res.origin) res.origin = tabOrigin;
   return res;
 }
 
@@ -188,6 +305,10 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   }
   if (msg.type === "ar-proxy") {
     arProxy(msg).then(sendResponse, (e) => sendResponse({ error: String(e && e.message) }));
+    return true;
+  }
+  if (msg.type === "ar-set-origin") {
+    ensureArHeaderRules(msg.origin || "").then((origin) => sendResponse({ ok: true, origin }), (e) => sendResponse({ ok: false, error: String(e && e.message) }));
     return true;
   }
   if (msg.type === "open-in-touch") {
@@ -408,7 +529,7 @@ async function getUpdaterStatus(ping = false) {
   const [cfg, st, helper] = await Promise.all([
     getUpdaterConfig(),
     chrome.storage.local.get(["updaterLastCheck", "updaterInstalledSha", "updaterLastApplied"]),
-    ping ? pingNativeHelper(true) : Promise.resolve(cachedHelper || (await pingNativeHelper(false))),
+    pingNativeHelper(ping),
   ]);
   const nextCheckAt = await getScheduledNextCheck(cfg.autoCheck);
   return {
@@ -567,16 +688,23 @@ if (chrome.alarms) {
   });
 }
 
+let postReloadInFlight = null;
 async function handlePostReload() {
-  try {
-    const st = await chrome.storage.local.get("reopenAppAfterUpdate");
-    if (st.reopenAppAfterUpdate) {
-      await chrome.storage.local.remove("reopenAppAfterUpdate");
-      await openApp();
+  if (postReloadInFlight) return postReloadInFlight;
+  postReloadInFlight = (async () => {
+    try {
+      const st = await chrome.storage.local.get("reopenAppAfterUpdate");
+      if (st.reopenAppAfterUpdate) {
+        await chrome.storage.local.remove("reopenAppAfterUpdate");
+        await openApp();
+      }
+    } catch {
+      /* */
+    } finally {
+      postReloadInFlight = null;
     }
-  } catch {
-    /* */
-  }
+  })();
+  return postReloadInFlight;
 }
 
 async function bootstrapUpdater({ runIfOverdue = false } = {}) {
@@ -598,15 +726,18 @@ async function bootstrapUpdater({ runIfOverdue = false } = {}) {
 }
 
 chrome.runtime.onInstalled.addListener(async () => {
+  await ensureArHeaderRules();
   await bootstrapUpdater({ runIfOverdue: false });
   await handlePostReload();
 });
 
 chrome.runtime.onStartup.addListener(async () => {
+  await ensureArHeaderRules();
   await bootstrapUpdater({ runIfOverdue: true });
 });
 
-// Assicura alarm attivo, riapertura dell'app dopo chrome.runtime.reload() e recupero controlli scaduti ad ogni risveglio del service worker
+// Assicura regole DNR Area Riservata, alarm attivo, riapertura dell'app dopo chrome.runtime.reload() e recupero controlli scaduti ad ogni risveglio del service worker
+ensureArHeaderRules();
 handlePostReload();
 bootstrapUpdater({ runIfOverdue: true });
 

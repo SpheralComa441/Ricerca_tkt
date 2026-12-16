@@ -20,7 +20,11 @@ import { emptyFilters, buildConditions, describeFilters, DOMAIN_CONDITION, OPEN_
 import { statusInfo, mergePortalStatuses } from "../lib/statuses.js";
 import { loadTicket } from "../lib/ticket.js";
 import { searchParticipatingGroups } from "../lib/participating.js";
-import { saveTicket, getTicket, searchArchive, archivedMap, archiveInfo, kvGet, kvSet, onKvChange, reviveRow } from "../lib/store.js";
+import {
+  saveTicket, getTicket, searchArchive, archivedMap, archiveInfo, kvGet, kvSet, onKvChange, reviveRow,
+  emptyArchiveFilters, hasArchiveFilter, getAllAnnotations, saveAnnotation as dbSaveAnnotation, collectAnnotationTags, filterAnnotatedList, rowSourceOf,
+} from "../lib/store.js";
+import { buildSavedRecord, upsertSavedSearch, savedSourceOf } from "../lib/saved.js";
 import { makeLookups } from "../lib/lookups.js";
 import { htmlToText, cleanText, isProbablyHtml, unescapeIfEscapedHtml } from "../lib/richtext.js";
 import { ticketIdFrom, ticketIdVariants, ticketNumber, displayTicketNumber, isLegacyTicketNumber, isTouchNativeId, ticketMergeKey, fmtRelative, fmtDate, fmtDateTime, tokens, queryTerms, pool, sleep, csvCell, debounce } from "../lib/util.js";
@@ -57,6 +61,13 @@ const FAQ_SORTS = {
   id: { label: "Codice" },
 };
 
+const ARCHIVE_SORTS = {
+  relevance: { label: "Attinenza" },
+  date: { label: "Data apertura / creazione" },
+  lastChange: { label: "Ultimo aggiornamento" },
+  savedAt: { label: "Salvato in archivio" },
+};
+
 // ---------------------------------------------------------------- registro (per la Diagnostica)
 const LOG = [];
 function log(msg) {
@@ -89,7 +100,11 @@ const S = {
   stLookups: { groups: {}, operators: {}, clients: {} },
   archiveHits: [],
   archiveCount: 0,
+  archiveFilters: emptyArchiveFilters(),
+  archiveSort: { key: "relevance", dir: "DESC" },
   archived: new Map(),
+  annotations: new Map(),
+  favFilters: { query: "", tag: "", onlyNotes: false, source: "", includeAllAnnotated: false },
   saved: [],
   captures: [],
   calib: { learned: {}, config: [], overrides: {}, containsText: null },
@@ -116,6 +131,7 @@ let searchAbort = null;
 let kbAbort = null;
 let faqAbort = null;
 let openSeq = 0;
+let resultsTextDirty = false;
 
 const ctx = {
   S,
@@ -153,6 +169,14 @@ const ctx = {
   reloadExtension,
   reloadCalibration,
   refreshArchiveCount,
+  archiveSetFilter,
+  archiveReset,
+  getAnnotation: (id) => S.annotations.get(id) || null,
+  saveAnnotation: saveLocalAnnotation,
+  allAnnotationTags: () => collectAnnotationTags(S.annotations),
+  annotationNotesCount: () => [...S.annotations.values()].filter((a) => a && a.note).length,
+  pickTag,
+  pickOnlyNotes,
   storicoSetFilter,
   storicoReset,
   storicoLookup,
@@ -164,7 +188,7 @@ const ctx = {
   faqReset,
   setAutoWildcard,
   openInNewPage,
-  arCentre: () => (ar && ar.state.idCenSer) || S.caps.arCentro || "",
+  arCentre: () => S.settings.arCentro || (ar && ar.state.idCenSer) || S.caps.arCentro || "",
 };
 
 // ---------------------------------------------------------------- metadati delle 5 fonti
@@ -486,12 +510,45 @@ function syncSearchBoxes() {
 function applySaved(i) {
   const s = S.saved[i];
   if (!s) return;
-  S.source = "touch";
+  const src = savedSourceOf(s);
+  pickPending = false;
+  S.source = src;
   S.view = "results";
-  S.filters = { ...emptyFilters(), ...s.filters };
-  if (s.sort) S.sort = { ...s.sort };
-  filtersChanged(true);
-  toast(`Ricerca «${s.name}» applicata`, "ok", 1500);
+  S.cursor = -1;
+  resultsTextDirty = false;
+  if (src === "touch") {
+    S.filters = { ...emptyFilters(), ...(s.filters || {}) };
+    if (s.sort && SORTS[s.sort.key]) S.sort = { ...s.sort };
+    filtersChanged(true);
+  } else if (src === "ar") {
+    S.filters.text = String(s.text || "");
+    S.arS.filters = { ...emptyArFilters(), ...(s.filters || {}) };
+    if (s.sort && SORTS[s.sort.key]) S.sort = { ...s.sort };
+    syncSearchBoxes();
+    arChanged();
+    runArchiveSearch(S.filters.text);
+  } else if (src === "storico") {
+    S.filters.text = String(s.text || "");
+    S.storico.filters = { ...emptyStoricoFilters(), ...(s.filters || {}) };
+    syncSearchBoxes();
+    storicoChanged();
+    runArchiveSearch(S.filters.text);
+  } else if (src === "kb") {
+    S.filters.text = String(s.text || "");
+    S.kbS.filters = { ...emptyKbFilters(), ...(s.filters || {}) };
+    S.kbS.browseAll = !!s.browseAll;
+    if (s.sort && KB_SORTS[s.sort.key]) S.kbS.sort = { ...s.sort };
+    syncSearchBoxes();
+    refreshSidebar();
+    runKb({ fresh: false });
+    runArchiveSearch(S.filters.text);
+    renderAll();
+  } else if (src === "faq") {
+    S.faqS.filters = { ...emptyFaqFilters(), ...(s.filters || {}) };
+    if (s.sort && FAQ_SORTS[s.sort.key]) S.faqS.sort = { ...s.sort };
+    faqChanged();
+  }
+  toast(`Ricerca «${s.name}» applicata (${(SOURCES[src] || SOURCES.touch).label})`, "ok", 1800);
 }
 
 function deleteSaved(i) {
@@ -505,26 +562,57 @@ function deleteSaved(i) {
 function saveSearchDialog() {
   const dlg = $("#saveDlg");
   clear(dlg);
-  const name = h("input", { class: "input", type: "text", placeholder: "es. Aperti del mio gruppo", value: "" });
+  const src = S.source;
+  const meta = SOURCES[src] || SOURCES.touch;
+  const placeholders = {
+    touch: "es. Aperti del mio gruppo",
+    ar: "es. Cedolini Vecchio Cruscotto",
+    storico: "es. Ticket cliente 1234 su Storico",
+    kb: "es. Articoli KB Paghe Infinity",
+    faq: "es. FAQ CU e 770",
+  };
+  const chips =
+    src === "ar"
+      ? describeAr()
+      : src === "storico"
+        ? describeStorico()
+        : src === "kb"
+          ? describeKb()
+          : src === "faq"
+            ? describeFaq()
+            : describeFilters(S.filters);
+  const name = h("input", { class: "input", type: "text", placeholder: placeholders[src] || "Nome ricerca salvata", value: "" });
   const save = () => {
     const n = name.value.trim();
     if (!n) return name.focus();
-    const i = S.saved.findIndex((s) => s.name.toLowerCase() === n.toLowerCase());
-    const rec = { name: n, filters: JSON.parse(JSON.stringify(S.filters)), sort: { ...S.sort } };
-    if (i >= 0) S.saved[i] = rec;
-    else S.saved.push(rec);
+    const rec =
+      src === "ar"
+        ? buildSavedRecord({ name: n, source: "ar", text: S.filters.text, filters: S.arS.filters, sort: S.sort })
+        : src === "storico"
+          ? buildSavedRecord({ name: n, source: "storico", text: S.filters.text, filters: S.storico.filters })
+          : src === "kb"
+            ? buildSavedRecord({ name: n, source: "kb", text: S.filters.text, filters: S.kbS.filters, sort: S.kbS.sort, browseAll: S.kbS.browseAll })
+            : src === "faq"
+              ? buildSavedRecord({ name: n, source: "faq", filters: S.faqS.filters, sort: S.faqS.sort })
+              : buildSavedRecord({ name: n, source: "touch", filters: S.filters, sort: S.sort });
+    S.saved = upsertSavedSearch(S.saved, rec);
     kvSet("saved", S.saved);
     dlg.close();
     ui.openSections.saved = true;
     refreshSidebar();
-    toast("Ricerca salvata", "ok", 1500);
+    toast(`Ricerca salvata (${meta.label})`, "ok", 1800);
   };
   name.addEventListener("keydown", (e) => e.key === "Enter" && (e.preventDefault(), save()));
   dlg.append(
-    h("div", { class: "dlg-h" }, h("h2", null, "Salva la ricerca"), h("button", { class: "btn btn-icon", onclick: () => dlg.close() }, icon("close"))),
+    h("div", { class: "dlg-h" },
+      h("h2", null, "Salva la ricerca"),
+      h("span", { class: `src-badge src-${src}`, style: { marginLeft: "10px" } }, meta.label),
+      h("button", { class: "btn btn-icon", onclick: () => dlg.close() }, icon("close"))),
     h("div", { class: "dlg-b" },
       h("div", { class: "field" }, h("label", null, "Nome"), name),
-      h("div", { class: "chips" }, describeFilters(S.filters).map((c) => h("span", { class: "chip" }, h("span", null, c.label)))),
+      chips.length
+        ? h("div", { class: "chips" }, chips.map((c) => h("span", { class: "chip" }, h("span", null, c.label))))
+        : h("div", { class: "hint" }, "Nessun filtro attivo (verrà salvata la vista corrente di questa fonte)."),
       h("div", null, h("button", { class: "btn btn-primary", onclick: save }, "Salva"))),
   );
   dlg.showModal();
@@ -1214,12 +1302,28 @@ function harvestTypes(rows) {
 }
 
 let archiveSeq = 0;
-async function runArchiveSearch(text) {
+async function runArchiveSearch(text = S.filters.text) {
   const my = ++archiveSeq;
-  const q = String(text || "").trim();
-  if (!q || ticketIdFrom(q)) { S.archiveHits = []; return; }
+  const q = String(text ?? S.filters.text ?? "").trim();
+  const f = S.archiveFilters;
+  const inArchiveView = S.view === "archive";
+  if (!q && !hasArchiveFilter(f) && !inArchiveView) {
+    S.archiveHits = [];
+    return;
+  }
   try {
-    const hits = await searchArchive(q);
+    const hits = await searchArchive(q, {
+      source: f.source,
+      statusGroup: f.statusGroup,
+      dateFrom: f.dateFrom,
+      dateTo: f.dateTo,
+      tag: f.tag,
+      onlyNotes: f.onlyNotes,
+      sort: S.archiveSort.key,
+      dir: S.archiveSort.dir,
+      allowEmpty: inArchiveView,
+      annotations: S.annotations,
+    });
     if (my !== archiveSeq) return;
     S.archiveHits = hits;
     renderAll();
@@ -1228,9 +1332,80 @@ async function runArchiveSearch(text) {
   }
 }
 
+function archiveSetFilter(key, val) {
+  const prevSource = S.archiveFilters.source;
+  if (key && typeof key === "object") Object.assign(S.archiveFilters, key);
+  else S.archiveFilters[key] = val;
+  const nextSource = S.archiveFilters.source;
+  const wasDoc = prevSource === "kb" || prevSource === "faq";
+  const isDoc = nextSource === "kb" || nextSource === "faq";
+  if (wasDoc !== isDoc) S.archiveFilters.statusGroup = "";
+  refreshSidebar();
+  runArchiveSearch();
+  renderAll();
+}
+
+function archiveReset() {
+  S.archiveFilters = emptyArchiveFilters();
+  refreshSidebar();
+  runArchiveSearch();
+  renderAll();
+}
+
 async function refreshArchiveCount() {
   try { S.archiveCount = await archiveInfo(); }
   catch { S.archiveCount = 0; }
+}
+
+async function loadAnnotations() {
+  try {
+    S.annotations = await getAllAnnotations();
+  } catch (e) {
+    log("note locali: " + e.message);
+    S.annotations = new Map();
+  }
+}
+
+async function saveLocalAnnotation(id, { note = "", tags = [], row = null } = {}) {
+  const saved = await dbSaveAnnotation(id, { note, tags, row });
+  if (saved) S.annotations.set(id, saved);
+  else S.annotations.delete(id);
+  kvSet("annotationsUpdatedAt", Date.now()).catch(() => {});
+  refreshSidebar();
+  if (S.view === "archive" || S.archiveHits.length) runArchiveSearch();
+  else renderAll();
+  toast(saved ? "Nota ed etichette salvate in locale" : "Nota ed etichette rimosse", "ok", 1800);
+  return saved;
+}
+
+function pickTag(tag) {
+  const clean = String(tag || "").trim();
+  if (S.solo) leaveSolo();
+  if (S.view === "archive") {
+    archiveSetFilter("tag", clean);
+    return;
+  }
+  S.view = "favorites";
+  S.cursor = -1;
+  S.favFilters.tag = clean;
+  if (clean) S.favFilters.includeAllAnnotated = true;
+  refreshSidebar();
+  renderAll();
+}
+
+function pickOnlyNotes(on) {
+  const flag = !!on;
+  if (S.solo) leaveSolo();
+  if (S.view === "archive") {
+    archiveSetFilter("onlyNotes", flag);
+    return;
+  }
+  S.view = "favorites";
+  S.cursor = -1;
+  S.favFilters.onlyNotes = flag;
+  if (flag) S.favFilters.includeAllAnnotated = true;
+  refreshSidebar();
+  renderAll();
 }
 
 // ---------------------------------------------------------------- conteggi e auto-switch fonti
@@ -1272,7 +1447,7 @@ function ensureCentre() {
   if (S.caps.arCentro) { ar.setCentre(S.caps.arCentro); return Promise.resolve(ar.state.idCenSer); }
   if (!centrePromise) {
     const g = /^G(\d+)/i.exec(String(S.caps.defaultGroupId || ""));
-    centrePromise = (g ? ar.findCentre([g[1]]) : Promise.resolve(""))
+    centrePromise = ar.findCentre(g ? [g[1]] : [])
       .catch((e) => (log(`centro servizi: ${e.message}`), ""))
       .then((c) => {
         centrePromise = null;
@@ -1344,7 +1519,7 @@ function runAr({ fresh = false } = {}) {
   renderAll();
   const info = {};
   const promise = ensureCentre()
-    .then(() => ar.search(q, info))
+    .then(() => ar.search({ ...q, force: fresh }, info))
     .then((rows) => {
       if (ar.state.connected) setArConn(true);
       if (my !== arSeq) return rows || [];
@@ -1365,6 +1540,7 @@ function runAr({ fresh = false } = {}) {
     })
     .catch((e) => {
       log(`vecchio cruscotto: ${e.message}`);
+      if (ar && ar.state.connected === false) setArConn(false);
       if (my === arSeq) st.error = e;
       return [];
     })
@@ -1405,6 +1581,7 @@ async function runArAll() {
     Object.assign(st, { key, at: Date.now(), full: true });
     st.notices.push(`Ricerca completa: ${res.rows.length.toLocaleString("it-IT")} ticket in ${res.queries} periodi.`);
   } catch (e) {
+    if (ar && ar.state.connected === false) setArConn(false);
     if (my === arSeq) st.error = e;
   } finally {
     if (my === arSeq) { Object.assign(st, { loading: false, progress: "" }); renderAll(); }
@@ -1704,8 +1881,9 @@ async function runStorico({ more = false, fresh = false } = {}) {
   renderAll();
   try {
     await ensureCentre();
-    const res = await storico.search(q, { start: more ? st.results.length : 0, rows: Number(S.settings.pageSize) || 50 });
+    const res = await storico.search(q, { start: more ? st.results.length : 0, rows: Number(S.settings.pageSize) || 50, force: fresh });
     if (my !== storicoSeq) return [];
+    setArConn(true);
     const seen = new Set(more ? st.results.map((r) => r.ttCodice) : []);
     const fresh_ = res.rows.filter((r) => !seen.has(r.ttCodice));
     st.results = more ? [...st.results, ...fresh_] : fresh_;
@@ -1719,6 +1897,7 @@ async function runStorico({ more = false, fresh = false } = {}) {
     return st.results;
   } catch (e) {
     if (my !== storicoSeq) return [];
+    if (ar && ar.state.connected === false) setArConn(false);
     st.error = e;
     st.key = "";
     log("storico: " + e.message);
@@ -1872,6 +2051,10 @@ function pickSource(src) {
   S.cursor = -1;
   if (changed) renderSidebar(ctx);
   syncSearchBoxes();
+  if (resultsTextDirty) {
+    resultsTextDirty = false;
+    search();
+  }
   // Prima visita alla scheda FAQ: carica automaticamente le FAQ di Touch (1 richiesta rapida)
   if (src === "faq" && !S.faqS.loadedOnce && S.connected !== false) {
     runFaq();
@@ -1881,8 +2064,15 @@ function pickSource(src) {
 
 function pickView(view) {
   pickPending = false;
+  const prev = S.view;
   S.view = view;
   S.cursor = -1;
+  if (view === "results" && resultsTextDirty) {
+    resultsTextDirty = false;
+    search();
+  }
+  if (view === "archive") runArchiveSearch();
+  if (prev !== view) refreshSidebar();
   renderAll();
 }
 
@@ -1947,37 +2137,47 @@ function renderWorkspaceHeader() {
   titleEl.textContent = meta.label;
   if (subEl) subEl.textContent = meta.subtitle;
 
-  // Pulsanti azione in alto a destra (come "New ticket" nello stamp)
+  // Pulsanti azione in alto a destra
   clear(ctaEl);
-  const items = visibleItems();
+  const saveBtn = (primary = false) =>
+    h("button", { type: "button", class: primary ? "btn btn-primary" : "btn btn-subtle", onclick: saveSearchDialog, title: `Salva la ricerca corrente (${meta.label})` }, icon("save"), "Salva ricerca");
+
   if (S.source === "touch") {
     ctaEl.append(
       h("button", { type: "button", class: "btn btn-subtle", onclick: exportCsv, disabled: !S.total || S.job ? true : null, title: "Scarica in Excel (max 1000)" }, icon("download"), "Excel"),
       h("button", { type: "button", class: "btn btn-subtle", onclick: archiveResults, disabled: !S.total || S.job ? true : null, title: "Archivia i risultati in locale" }, icon("archive"), "Archivia"),
-      h("button", { type: "button", class: "btn btn-primary", onclick: saveSearchDialog, title: "Salva questi filtri" }, icon("save"), "Salva ricerca"),
+      saveBtn(true),
     );
   } else if (S.source === "ar") {
-    ctaEl.append(h("button", { type: "button", class: "btn btn-primary", onclick: exportCsv, disabled: !items.length || S.job ? true : null }, icon("download"), "Esporta Excel"));
+    ctaEl.append(
+      saveBtn(false),
+      h("button", { type: "button", class: "btn btn-primary", onclick: exportCsv, disabled: !arRows().length || S.job ? true : null }, icon("download"), "Esporta Excel"),
+    );
+  } else if (S.source === "storico") {
+    ctaEl.append(saveBtn(true));
   } else if (S.source === "kb") {
     ctaEl.append(
       h("button", { type: "button", class: "btn btn-subtle", onclick: exportCsv, disabled: !S.kbS.results.length || S.job ? true : null }, icon("download"), "Excel"),
+      saveBtn(false),
       h("button", { type: "button", class: "btn btn-primary", onclick: kbBrowseAll, title: "Mostra tutti gli articoli KB di HD Touch" }, icon("book"), "Sfoglia tutti"),
     );
   } else if (S.source === "faq") {
     ctaEl.append(
       h("button", { type: "button", class: "btn btn-subtle", onclick: exportCsv, disabled: !S.faqS.results.length || S.job ? true : null }, icon("download"), "Excel"),
+      saveBtn(false),
       h("button", { type: "button", class: "btn btn-primary", onclick: () => { if (hasFaqFilter(S.faqS.filters)) faqReset(); else runFaq({ fresh: true }); }, title: "Carica tutte le FAQ di HD Touch" }, icon("reload"), hasFaqFilter(S.faqS.filters) ? "Mostra tutte" : "Aggiorna FAQ"),
     );
   }
 
-  // Schede sottolineate (Risultati | Archivio locale | Preferiti | Recenti) — stile stamp!
+  // Schede sottolineate (Risultati | Archivio locale | Preferiti | Recenti)
   clear(tabsEl);
   const counts = sourceCounts();
   const fmtN = (n) => Number(n || 0).toLocaleString("it-IT");
   const resCount = counts[S.source];
+  const archFiltered = Boolean(String(S.filters.text || "").trim() || hasArchiveFilter(S.archiveFilters));
   const viewDefs = [
     ["results", "Risultati", resCount > 0 ? fmtN(resCount) : null],
-    ["archive", "Archivio locale", S.filters.text && S.archiveHits.length ? fmtN(S.archiveHits.length) : S.archiveCount ? fmtN(S.archiveCount) : null],
+    ["archive", "Archivio locale", S.archiveCount ? fmtN(archFiltered ? S.archiveHits.length : S.archiveCount) : null],
     ["favorites", "Preferiti", S.favorites.length ? fmtN(S.favorites.length) : null],
     ["recent", "Recenti", S.recent.length ? fmtN(S.recent.length) : null],
   ];
@@ -1993,12 +2193,18 @@ function renderWorkspaceHeader() {
     );
   }
 
-  // Barra ricerca: principale vs dedicata FAQ
-  const isFaq = S.source === "faq";
+  // Barra ricerca: dedicata FAQ solo quando si è su FAQ → Risultati; in Archivio locale si usa sempre #q
+  const showFaqSearch = S.source === "faq" && S.view === "results";
   const sf = $("#searchForm");
   const fsf = $("#faqSearchForm");
-  if (sf) sf.hidden = isFaq;
-  if (fsf) fsf.hidden = !isFaq;
+  if (sf) sf.hidden = showFaqSearch;
+  if (fsf) fsf.hidden = !showFaqSearch;
+  const qInp = $("#q");
+  if (qInp) {
+    qInp.placeholder = S.view === "archive"
+      ? "Cerca nell'archivio locale (parole, -escludi, \"frase\")…  ( / )"
+      : "Cerca ticket, codice KB o parole…  ( / )";
+  }
 
   // Tasto Filtri
   const ft = $("#filterToggle");
@@ -2050,8 +2256,18 @@ function renderActivityPanel() {
 // ---------------------------------------------------------------- elenco risultati
 
 function visibleItems() {
-  if (S.view === "archive") return S.archiveHits.map((x) => ({ row: x.row, snippet: x.snippet }));
-  if (S.view === "favorites") return S.favorites.map((x) => ({ row: reviveRow(x.row) || { id: x.id } }));
+  if (S.view === "archive") return S.archiveHits.map((x) => ({ row: x.row, snippet: x.snippet, savedAt: x.savedAt }));
+  if (S.view === "favorites") {
+    const f = S.favFilters;
+    return filterAnnotatedList(S.favorites, {
+      query: f.query,
+      tag: f.tag,
+      onlyNotes: f.onlyNotes,
+      source: f.source,
+      includeAllAnnotated: f.includeAllAnnotated,
+      annotations: S.annotations,
+    }).map((x) => ({ row: x.row }));
+  }
   if (S.view === "recent") return S.recent.map((x) => ({ row: reviveRow(x.row) || { id: x.id } }));
   if (S.source === "touch") return touchRows().map((row) => ({ row }));
   if (S.source === "ar") return arRows().map((row) => ({ row }));
@@ -2085,9 +2301,17 @@ function itemEl(it, i) {
   const fav = isFavorite(r.id);
   const seen = S.recent.some((x) => x.id === r.id);
   const arch = S.archived.get(r.id);
+  const ann = S.annotations.get(r.id);
 
-  const sortObj = isKb ? S.kbS.sort : isFaq ? S.faqS.sort : S.sort;
-  const when = sortObj.key === "lastChange" ? r.lastChange : sortObj.key === "publishDate" ? r.publishDate || r.date : r.date;
+  const sortObj = S.view === "archive" ? S.archiveSort : isKb ? S.kbS.sort : isFaq ? S.faqS.sort : S.sort;
+  const when =
+    sortObj.key === "savedAt" && it.savedAt
+      ? new Date(it.savedAt)
+      : sortObj.key === "lastChange"
+        ? r.lastChange || r.date
+        : sortObj.key === "publishDate"
+          ? r.publishDate || r.date
+          : r.date;
   const snip = it.snippet || snippetOf(r, src);
 
   let statusPill = null;
@@ -2095,7 +2319,7 @@ function itemEl(it, i) {
     const st = kbStatusInfo(r.statusId, r.statusText);
     statusPill = h("span", { class: `pill ${st.tone}` }, st.label);
   } else if (isFaq) {
-    const st = faqStatusInfo(r.statusId, r.statusText);
+    const st = faqStatusInfo(r.statusId, r.statusText, { byId: true });
     statusPill = h("span", { class: `pill ${st.tone}` }, st.label);
   } else if (r.statusId || r.statusText) {
     const st = statusInfo(r.statusId, r.statusText);
@@ -2104,6 +2328,19 @@ function itemEl(it, i) {
 
   const kbTypePill = isKb && r.typeText
     ? h("span", { class: r.typeText.toLowerCase().includes("error") ? "pill err" : "tag-mini" }, r.typeText)
+    : null;
+
+  const userTagPills = ann && ann.tags && ann.tags.length
+    ? [
+        ...ann.tags.slice(0, 3).map((tag) =>
+          h("button", {
+            type: "button",
+            class: "user-tag-mini",
+            title: `Etichetta personale «${tag}» (clicca per filtrare)`,
+            onclick: (e) => { e.stopPropagation(); pickTag(tag); },
+          }, icon("tag"), tag)),
+        ann.tags.length > 3 ? h("span", { class: "tag-mini", title: ann.tags.slice(3).join(", ") }, `+${ann.tags.length - 3}`) : null,
+      ]
     : null;
 
   return h("article", {
@@ -2120,6 +2357,7 @@ function itemEl(it, i) {
         h("span", { class: "when", title: when ? fmtDateTime(when) : "" }, isKb || isFaq ? fmtDate(when) : fmtRelative(when)),
         h("button", { class: "item-open", type: "button", title: "Apri in una nuova pagina (o Ctrl+clic)", "aria-label": "Apri in una nuova pagina", onclick: (e) => { e.stopPropagation(); openInNewPage(r.id, r); } }, icon("external")))),
     snip ? h("div", { class: "snip" }, snip) : null,
+    ann && ann.note ? h("div", { class: "item-note", title: ann.note }, icon("note"), h("span", null, ann.note)) : null,
     h("div", { class: "item-foot" },
       statusPill,
       kbTypePill,
@@ -2128,14 +2366,17 @@ function itemEl(it, i) {
       arch ? h("span", { class: "tag-mini", title: `Nell'archivio locale (${fmtDateTime(arch.savedAt)})` }, icon("archive")) : null,
       r.hasAttachments ? h("span", { class: "tag-mini", title: "Contiene allegati" }, icon("clip")) : null,
       fav ? h("span", { class: "star-on", title: "Preferito" }, icon("star")) : null,
+      userTagPills,
       metaEl(r)));
 }
 
 function filterTextOf(row) {
   const r = withArNames(row);
-  if (r.source === "kb") return [numberOf(r), r.code, r.kbId, r.subject, r.problem, r.catalog, r.version, r.topic, r.typeText, r.statusText, r.assigned].filter(Boolean).join(" ");
-  if (r.source === "faq") return [numberOf(r), r.code, r.faqId, r.subject, r.fullAnswer || r.problem, r.statusText, r.lang].filter(Boolean).join(" ");
-  return [displayTicketNumber(r.id), ticketNumber(r.id), r.subject, r.problem, r.solution, r.fullText, r.account, r.customerCode, r.contact, r.ownerGroup, r.assigned, r.catalog, r.topic, statusInfo(r.statusId, r.statusText).label].filter(Boolean).join(" ");
+  const ann = S.annotations.get(r.id);
+  const annParts = ann ? [ann.note, ...(ann.tags || [])] : [];
+  if (r.source === "kb") return [numberOf(r), r.code, r.kbId, r.subject, r.problem, r.catalog, r.version, r.topic, r.typeText, r.statusText, r.assigned, ...annParts].filter(Boolean).join(" ");
+  if (r.source === "faq") return [numberOf(r), r.code, r.faqId, r.subject, r.fullAnswer || r.problem, r.statusText, r.lang, ...annParts].filter(Boolean).join(" ");
+  return [displayTicketNumber(r.id), ticketNumber(r.id), r.subject, r.problem, r.solution, r.fullText, r.account, r.customerCode, r.contact, r.ownerGroup, r.assigned, r.catalog, r.topic, statusInfo(r.statusId, r.statusText).label, ...annParts].filter(Boolean).join(" ");
 }
 
 function filteredRows(rows, src = S.source) {
@@ -2173,6 +2414,137 @@ function listFilterBox() {
   return h("div", { class: "list-filter" }, icon("filter"), inp, h("span", { class: "lf-count" }));
 }
 
+function archiveFilterBar() {
+  const f = S.archiveFilters;
+  const isDoc = f.source === "kb" || f.source === "faq";
+  const srcOpts = [
+    ["", "Tutte le fonti"],
+    ["touch", "HDA Touch"],
+    ["ar", "Vecchio Cruscotto"],
+    ["storico", "Ricerca avanzata"],
+    ["kb", "Knowledge Base"],
+    ["faq", "FAQ"],
+  ];
+  const stOpts = isDoc
+    ? [["", "Tutti gli stati"], ["pub", "Pubblicati"], ["int", "Interni"], ["draft", "Non pubbl."]]
+    : [["", "Tutti gli stati"], ["open", "Aperti"], ["waiting", "In attesa"], ["closed", "Chiusi"]];
+  const tags = collectAnnotationTags(S.annotations);
+  const notesCount = [...S.annotations.values()].filter((a) => a && a.note).length;
+
+  const row1 = h("div", { class: "lfb-row" },
+    h("span", { class: "lfb-lbl" }, "Fonte"),
+    h("div", { class: "seg" }, srcOpts.map(([k, lbl]) =>
+      h("button", { type: "button", class: "preset" + (f.source === k ? " on" : ""), onclick: () => f.source !== k && archiveSetFilter("source", k) }, lbl))));
+
+  const row2 = h("div", { class: "lfb-row" },
+    h("span", { class: "lfb-lbl" }, "Stato"),
+    h("div", { class: "seg" }, stOpts.map(([k, lbl]) =>
+      h("button", { type: "button", class: "preset" + (f.statusGroup === k ? " on" : ""), onclick: () => f.statusGroup !== k && archiveSetFilter("statusGroup", k) }, lbl))),
+    hasArchiveFilter(f)
+      ? h("button", { type: "button", class: "linkbtn lfb-reset", onclick: archiveReset }, "Azzera filtri archivio")
+      : null);
+
+  let row3 = null;
+  if (tags.length || notesCount || f.tag || f.onlyNotes) {
+    row3 = h("div", { class: "lfb-row" },
+      h("span", { class: "lfb-lbl" }, "Etichette"),
+      h("div", { class: "seg" },
+        h("button", { type: "button", class: "preset" + (!f.tag && !f.onlyNotes ? " on" : ""), onclick: () => archiveSetFilter({ tag: "", onlyNotes: false }) }, "Tutte"),
+        tags.slice(0, 10).map((t) => {
+          const on = f.tag && f.tag.toLowerCase() === t.tag.toLowerCase();
+          return h("button", { type: "button", class: "preset user-tag-pill" + (on ? " on" : ""), onclick: () => archiveSetFilter("tag", on ? "" : t.tag) }, icon("tag"), t.tag);
+        }),
+        notesCount || f.onlyNotes
+          ? h("button", { type: "button", class: "preset user-tag-pill" + (f.onlyNotes ? " on" : ""), onclick: () => archiveSetFilter("onlyNotes", !f.onlyNotes) }, icon("note"), "Solo con note")
+          : null));
+  }
+
+  return h("div", { class: "local-filter-bar" }, row1, row2, row3);
+}
+
+const applyFavSearchSoon = debounce(() => renderAll(), 150);
+
+function favoritesFilterBar() {
+  const f = S.favFilters;
+  const favIds = new Set(S.favorites.map((x) => x.id));
+  const extraAnnotated = [...S.annotations.values()].filter((a) => a && !favIds.has(a.id)).length;
+  const totalScope = S.favorites.length + (f.includeAllAnnotated ? extraAnnotated : 0);
+  if (!totalScope && !extraAnnotated && !f.query && !f.tag && !f.onlyNotes && !f.source) return null;
+
+  const scopePool = filterAnnotatedList(S.favorites, { includeAllAnnotated: f.includeAllAnnotated, annotations: S.annotations });
+  const scopeAnns = scopePool.map((x) => S.annotations.get(x.id)).filter(Boolean);
+  const tags = collectAnnotationTags(scopeAnns);
+  const notesInScope = scopeAnns.filter((a) => a.note).length;
+  const sourcesInScope = [...new Set(scopePool.map((x) => rowSourceOf(x.row, x.id)))];
+
+  const inp = h("input", {
+    type: "search",
+    class: "fav-search-inp",
+    value: f.query || "",
+    placeholder: "Cerca per titolo, cliente, nota personale o etichetta (-escludi)…",
+    "aria-label": "Cerca nei preferiti e nelle note personali",
+  });
+  inp.addEventListener("input", () => { f.query = inp.value; applyFavSearchSoon(); });
+  inp.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && inp.value) { e.stopPropagation(); inp.value = ""; f.query = ""; applyFavSearchSoon.cancel(); renderAll(); }
+    if (e.key === "Enter") { e.preventDefault(); applyFavSearchSoon.cancel(); renderAll(); }
+  });
+
+  const hasAnyFavFilter = Boolean(f.query || f.tag || f.onlyNotes || f.source);
+  const resetFav = () => {
+    Object.assign(S.favFilters, { query: "", tag: "", onlyNotes: false, source: "" });
+    refreshSidebar();
+    renderAll();
+  };
+
+  const rows = [
+    h("div", { class: "list-filter fav-filter-input" + (f.query ? " on" : "") }, icon("search"), inp),
+  ];
+
+  if (extraAnnotated > 0) {
+    rows.push(
+      h("div", { class: "lfb-row" },
+        h("span", { class: "lfb-lbl" }, "Mostra"),
+        h("div", { class: "seg" },
+          h("button", { type: "button", class: "preset" + (!f.includeAllAnnotated ? " on" : ""), onclick: () => { f.includeAllAnnotated = false; refreshSidebar(); renderAll(); } }, `Solo preferiti (${S.favorites.length})`),
+          h("button", { type: "button", class: "preset" + (f.includeAllAnnotated ? " on" : ""), onclick: () => { f.includeAllAnnotated = true; refreshSidebar(); renderAll(); } }, `Preferiti + note/etichette (${S.favorites.length + extraAnnotated})`))),
+    );
+  }
+
+  if (tags.length || notesInScope || f.tag || f.onlyNotes) {
+    rows.push(
+      h("div", { class: "lfb-row" },
+        h("span", { class: "lfb-lbl" }, "Etichette"),
+        h("div", { class: "seg" },
+          h("button", { type: "button", class: "preset" + (!f.tag && !f.onlyNotes ? " on" : ""), onclick: () => { f.tag = ""; f.onlyNotes = false; refreshSidebar(); renderAll(); } }, "Tutte"),
+          tags.map((t) => {
+            const on = f.tag && f.tag.toLowerCase() === t.tag.toLowerCase();
+            return h("button", { type: "button", class: "preset user-tag-pill" + (on ? " on" : ""), onclick: () => { f.tag = on ? "" : t.tag; refreshSidebar(); renderAll(); } }, icon("tag"), h("span", null, t.tag), h("span", { class: "tag-n" }, String(t.count)));
+          }),
+          notesInScope || f.onlyNotes
+            ? h("button", { type: "button", class: "preset user-tag-pill" + (f.onlyNotes ? " on" : ""), onclick: () => { f.onlyNotes = !f.onlyNotes; refreshSidebar(); renderAll(); } }, icon("note"), h("span", null, "Con note"), h("span", { class: "tag-n" }, String(notesInScope)))
+            : null)),
+    );
+  }
+
+  if (sourcesInScope.length > 1 || f.source) {
+    rows.push(
+      h("div", { class: "lfb-row" },
+        h("span", { class: "lfb-lbl" }, "Fonte"),
+        h("div", { class: "seg" },
+          h("button", { type: "button", class: "preset" + (!f.source ? " on" : ""), onclick: () => { f.source = ""; renderAll(); } }, "Tutte"),
+          Object.entries(SOURCES)
+            .filter(([k]) => sourcesInScope.includes(k) || f.source === k)
+            .map(([k, meta]) => h("button", { type: "button", class: "preset" + (f.source === k ? " on" : ""), onclick: () => { f.source = f.source === k ? "" : k; renderAll(); } }, meta.label))),
+        hasAnyFavFilter ? h("button", { type: "button", class: "linkbtn lfb-reset", onclick: resetFav }, "Azzera filtri") : null),
+    );
+  } else if (hasAnyFavFilter) {
+    rows.push(h("div", { class: "lfb-row" }, h("button", { type: "button", class: "linkbtn", onclick: resetFav }, "Azzera filtri")));
+  }
+
+  return h("div", { class: "local-filter-bar" }, rows);
+}
+
 function renderAll() {
   renderNavRail();
   renderWorkspaceHeader();
@@ -2186,7 +2558,8 @@ function renderResults() {
   if (!el) return;
   const top = el.scrollTop;
   const ae = document.activeElement;
-  const typingFilter = ae && ae.closest && ae.closest("#results .list-filter") ? [ae.selectionStart, ae.selectionEnd] : null;
+  const typingFilter = ae && ae.closest && ae.closest("#results .list-filter:not(.fav-filter-input)") ? [ae.selectionStart, ae.selectionEnd] : null;
+  const typingFavFilter = ae && ae.classList && ae.classList.contains("fav-search-inp") ? [ae.selectionStart, ae.selectionEnd] : null;
   clear(el);
 
   const fmtN = (n) => Number(n || 0).toLocaleString("it-IT");
@@ -2207,7 +2580,11 @@ function renderResults() {
   };
   const busy = onRes && (src === "storico" ? st.loading : src === "ar" ? arS.loading : src === "kb" ? kbS.loading : src === "faq" ? faqS.loading : S.loading);
   const total = onRes ? counts[src] : items.length;
-  const what = { archive: "nell'archivio", favorites: "preferiti", recent: "recenti" }[S.view];
+  const what = {
+    archive: "nell'archivio",
+    favorites: S.favFilters.includeAllAnnotated ? "preferiti / annotati" : "preferiti",
+    recent: "recenti",
+  }[S.view];
   const asked = src === "touch" ? !isUnconstrained(S.filters) : src === "ar" ? !!arQuery() : src === "storico" ? !!storicoQuery() : src === "kb" ? !!kbQuery() : true;
 
   const countText = onRes
@@ -2231,6 +2608,16 @@ function renderResults() {
       : h("button", { class: "btn btn-small btn-subtle", title: "Inverti ordine", onclick: () => { curSort.dir = curSort.dir === "DESC" ? "ASC" : "DESC"; onSortChange(); } },
           icon("sort"), curSort.dir === "DESC" ? "Decrescente" : "Crescente");
     sortControls = [sortSel, dirBtn];
+  } else if (S.view === "archive") {
+    const curSort = S.archiveSort;
+    const hasQuery = searchTerms(S.filters.text).length > 0;
+    const sortSel = h("select", { class: "input", title: "Ordina archivio per", onchange: (e) => { curSort.key = e.target.value; runArchiveSearch(); } },
+      Object.entries(ARCHIVE_SORTS).map(([k, s]) => h("option", { value: k, selected: curSort.key === k ? true : null }, s.label)));
+    const dirBtn = curSort.key === "relevance" && hasQuery
+      ? null
+      : h("button", { class: "btn btn-small btn-subtle", title: "Inverti ordine", onclick: () => { curSort.dir = curSort.dir === "DESC" ? "ASC" : "DESC"; runArchiveSearch(); } },
+          icon("sort"), curSort.dir === "DESC" ? "Decrescente" : "Crescente");
+    sortControls = [sortSel, dirBtn];
   }
 
   const refreshBtn = onRes
@@ -2250,6 +2637,11 @@ function renderResults() {
   );
 
   if (onRes && (items.length > 5 || listFilters[src])) el.appendChild(listFilterBox());
+  if (S.view === "archive" && S.archiveCount > 0) el.appendChild(archiveFilterBar());
+  if (S.view === "favorites") {
+    const favBar = favoritesFilterBar();
+    if (favBar) el.appendChild(favBar);
+  }
 
   // Chip dei filtri attivi
   if (onRes) {
@@ -2287,13 +2679,13 @@ function renderResults() {
 
   if (onRes && src === "ar") {
     for (const n of arS.notices) el.appendChild(noticeEl(n));
-    if (S.arConnected !== true) {
-      el.appendChild(noticeEl({ text: "L'Area Riservata non è collegata: aprila ed esegui l'accesso per cercare nel Vecchio Cruscotto.", action: () => openArHome(), actionLabel: "Collega Area Riservata" }));
-    } else if (arS.error) {
+    if (arS.error) {
       el.appendChild(h("div", { class: "err-box" }, "Ricerca nel Vecchio Cruscotto non riuscita: " + arS.error.message,
         h("div", { style: { display: "flex", gap: "8px" } },
           h("button", { class: "btn", onclick: () => openArHome() }, icon("external"), "Apri Area Riservata"),
           h("button", { class: "btn", onclick: () => runAr({ fresh: true }) }, "Riprova"))));
+    } else if (S.arConnected === false) {
+      el.appendChild(noticeEl({ text: "L'Area Riservata non è collegata: aprila ed esegui l'accesso per cercare nel Vecchio Cruscotto.", action: () => openArHome(), actionLabel: "Collega Area Riservata" }));
     }
   }
   if (onRes && src === "kb") {
@@ -2344,7 +2736,7 @@ function renderResults() {
   if (S.view === "archive") {
     el.appendChild(h("div", { class: "notice" },
       S.archiveCount
-        ? `Archivio locale: ${fmtN(S.archiveCount)} elementi salvati sul browser. Cerca dalla barra in alto per trovare parole dentro tutti i testi salvati.`
+        ? `Archivio locale: ${fmtN(S.archiveCount)} elementi salvati sul browser. Supporta singolare/plurale, "frasi", -esclusione, filtri per fonte/stato/periodo ed etichette personali.`
         : "L'archivio locale è vuoto. Ogni ticket, articolo KB o FAQ che apri viene salvato qui automaticamente."));
   }
 
@@ -2358,9 +2750,23 @@ function renderResults() {
     let desc = "";
     let cta = null;
     if (!onRes) {
-      if (S.view === "archive") { heading = S.filters.text ? "Nessun elemento nell'archivio contiene queste parole" : "Scrivi una o più parole nella barra in alto"; }
-      else if (S.view === "favorites") { heading = "Nessun preferito"; desc = "Apri un ticket, un articolo KB o una FAQ e clicca la stella per ritrovarlo qui."; }
-      else { heading = "Nessun elemento aperto di recente"; }
+      if (S.view === "archive") {
+        const filtered = Boolean(String(S.filters.text || "").trim() || hasArchiveFilter(S.archiveFilters));
+        heading = !S.archiveCount ? "Archivio locale vuoto" : filtered ? "Nessun elemento nell'archivio corrisponde ai filtri" : "Nessun elemento trovato";
+        desc = !S.archiveCount
+          ? "Apri un ticket, un articolo KB o una FAQ (oppure usa «Archivia») per salvarlo sul browser."
+          : "Prova a rimuovere qualche filtro o a modificare le parole cercate.";
+        if (hasArchiveFilter(S.archiveFilters)) cta = h("button", { type: "button", class: "btn", onclick: archiveReset }, "Azzera filtri archivio");
+      } else if (S.view === "favorites") {
+        const filtered = Boolean(S.favFilters.query || S.favFilters.tag || S.favFilters.onlyNotes || S.favFilters.source);
+        heading = filtered ? "Nessun elemento corrisponde ai filtri" : "Nessun preferito";
+        desc = filtered
+          ? "Prova a togliere un'etichetta o a modificare la ricerca."
+          : "Apri un ticket, un articolo KB o una FAQ e clicca la stella (o aggiungi un'etichetta locale) per ritrovarlo qui.";
+        if (filtered) cta = h("button", { type: "button", class: "btn", onclick: () => { Object.assign(S.favFilters, { query: "", tag: "", onlyNotes: false, source: "" }); refreshSidebar(); renderAll(); } }, "Azzera filtri");
+      } else {
+        heading = "Nessun elemento aperto di recente";
+      }
     } else if (src === "touch") {
       heading = isUnconstrained(S.filters) ? "Cerca in HDA Touch" : "Nessun ticket trovato";
       desc = isUnconstrained(S.filters)
@@ -2419,19 +2825,25 @@ function renderResults() {
   el.appendChild(list);
 
   // Evidenziazione parole cercate
-  const qStr = onRes ? rankQueryFor(src) : S.filters.text;
+  const qStr = onRes ? rankQueryFor(src) : S.view === "favorites" ? S.favFilters.query : S.filters.text;
   const words = tokens(qStr);
   if (onRes && src !== "storico" && words.length && !(src !== "faq" && ticketIdFrom(S.filters.text))) {
     highlight(list, highlightPatterns(qStr));
-  } else if (S.view === "archive" && words.length) {
-    highlight(list, words);
+  } else if ((S.view === "archive" || S.view === "favorites") && words.length) {
+    highlight(list, highlightPatterns(qStr));
   }
   applyListFilter();
   if (typingFilter) {
-    const inp = el.querySelector(".list-filter input");
+    const inp = el.querySelector(".list-filter:not(.fav-filter-input) input");
     if (inp) {
       inp.focus();
       try { inp.setSelectionRange(typingFilter[0], typingFilter[1]); } catch { /* */ }
+    }
+  } else if (typingFavFilter) {
+    const inp = el.querySelector(".fav-search-inp");
+    if (inp) {
+      inp.focus();
+      try { inp.setSelectionRange(typingFavFilter[0], typingFavFilter[1]); } catch { /* */ }
     }
   }
   el.scrollTop = top;
@@ -2480,6 +2892,8 @@ async function openTicket(id, row, { force = false } = {}) {
       (ticketIdFrom(want) ? pickExactTicket(mergeRowLists(S.results, S.arS.results), want, { allowSingle: false }) : null) ||
       S.arS.results.find((r) => r.id === want) ||
       S.storico.results.find((r) => r.id === want) ||
+      reviveRow((S.favorites.find((x) => x.id === want) || {}).row) ||
+      reviveRow((S.annotations.get(want) || {}).row) ||
       null;
   }
   id = row && row.id ? String(row.id) : isKbId(id) || isFaqId(id) ? String(id).toUpperCase() : ticketIdFrom(id) || String(id || "").trim();
@@ -2507,12 +2921,15 @@ async function openTicket(id, row, { force = false } = {}) {
     if (full.source === "ar") {
       setArConn(true);
       full = await completeArTicket(full);
+    } else if (full.source === "storico") {
+      setArConn(true);
     }
-    S.current = full.id || id;
     kvSet("caps", S.caps);
+    if (my !== openSeq) return;
     if (!full.row && !full.ticket && !full.items.length && !(full.timeline && full.timeline.length)) {
       throw new Error("elemento non trovato o non visibile con il tuo utente");
     }
+    S.current = full.id || id;
     const isTouchTicket = full.source !== "ar" && full.source !== "storico" && full.source !== "kb" && full.source !== "faq";
     const missingOpIds = isTouchTicket ? applyCachedOperatorGroups(full) : [];
     addRecent(full.id, full.row);
@@ -2524,7 +2941,6 @@ async function openTicket(id, row, { force = false } = {}) {
         .then(() => { S.archived.set(full.id, { savedAt: Date.now(), lastChange: full.row && full.row.lastChange ? +full.row.lastChange : null }); refreshArchiveCount(); })
         .catch((e) => log("archivio: " + e.message));
     }
-    if (my !== openSeq) return;
     renderReader(ctx, full);
     renderActivityPanel();
     soloTitle(full.row);
@@ -2546,7 +2962,7 @@ async function openTicket(id, row, { force = false } = {}) {
           }
           if (!changed) return;
           if (S.settings.archiveOnRead) saveTicket(full).catch(() => {});
-          if (my === openSeq && S.current === full.id && !$("#reader").hidden) renderReader(ctx, full);
+          if (my === openSeq && S.current === full.id && !$("#reader").hidden && !$("#reader .local-note-box.editing")) renderReader(ctx, full);
         })
         .catch((err) => log("reparto operatori: " + (err && err.message ? err.message : err)));
     }
@@ -2729,9 +3145,10 @@ function saveUi() {
 }
 
 async function saveSettings(patch) {
-  Object.assign(S.settings, patch);
+  if (patch) Object.assign(S.settings, patch);
   await kvSet("settings", S.settings);
-  if (ar && S.settings.arCentro) ar.setCentre(S.settings.arCentro);
+  if (ar && patch && "arCentro" in patch) ar.setCentre(S.settings.arCentro || S.caps.arCentro || "");
+  else if (ar && S.settings.arCentro) ar.setCentre(S.settings.arCentro);
 }
 
 // ---------------------------------------------------------------- CSV e archiviazione
@@ -2846,7 +3263,7 @@ async function exportCsv() {
       rows = src === "ar" ? filteredRows(arRows(), "ar").map(withArNames) : filteredRows(await fetchAllRows(1000, job), "touch");
       cols = [
         ["Numero", (r) => displayTicketNumber(r.id)], ["Oggetto", (r) => r.subject], ["Stato", (r) => statusInfo(r.statusId, r.statusText).label],
-        ["Tipo", (r) => r.typeText], ["Priorità", (r) => r.priorityText], ["Cliente", (r) => r.account], ["Codice cliente", (r) => r.customerCode],
+        ["Tipo", (r) => r.typeText], ["Priorità", (r) => r.priorityText || r.priority], ["Cliente", (r) => r.account], ["Codice cliente", (r) => r.customerCode],
         ["Contatto", (r) => r.contact], ["Gruppo owner", (r) => r.ownerGroup], ["Assegnato a", (r) => r.assigned], ["Owner del ticket", (r) => r.ownerUser],
         ["Prodotto", (r) => r.catalog], ["Classificazione", (r) => r.classCli], ["Aperto il", (r) => fmtDateTime(r.date)], ["Ultimo aggiornamento", (r) => fmtDateTime(r.lastChange)],
       ];
@@ -2941,7 +3358,7 @@ function onKey(e) {
   if (typing || e.ctrlKey || e.metaKey || e.altKey) return;
   if (e.key === "/") {
     e.preventDefault();
-    const box = S.source === "faq" ? $("#faqQ") : $("#q");
+    const box = S.source === "faq" && S.view === "results" ? $("#faqQ") : $("#q");
     if (box) { box.focus(); box.select(); }
   }
   else if (e.key === "ArrowDown" || e.key === "j") { e.preventDefault(); moveCursor(1); }
@@ -3041,7 +3458,7 @@ function renderUpdateChrome() {
   const hasUpd = !!(lc && lc.status === "update_available");
 
   if (verEl) {
-    const curVer = (st && st.currentVersion) || (inExtension ? chrome.runtime.getManifest().version : "5.2.10");
+    const curVer = (st && st.currentVersion) || (inExtension ? chrome.runtime.getManifest().version : "5.3.0");
     verEl.textContent = hasUpd ? `↑ ${lc.remoteVersion}` : `v${curVer}`;
   }
   if (updBtn) updBtn.classList.toggle("has-update", hasUpd);
@@ -3211,15 +3628,30 @@ async function init() {
     },
   });
   hda = makeHda(transport, { lang: portalLang(S.settings, touchLang) });
-  ar = makeAr({ log });
-  storico = makeStorico({ log, request: (path, o) => ar.request(path, o), centro: () => ar.state.idCenSer || S.caps.arCentro || "" });
+  ar = makeAr({
+    log,
+    origin: S.caps.arOrigin || "",
+    onOriginChange: (origin) => {
+      if (origin && S.caps.arOrigin !== origin) {
+        S.caps.arOrigin = origin;
+        kvSet("caps", S.caps);
+      }
+    },
+  });
+  if (S.settings.arCentro || S.caps.arCentro) ar.setCentre(S.settings.arCentro || S.caps.arCentro);
+  storico = makeStorico({
+    log,
+    request: (path, o) => ar.request(path, o),
+    centro: () => S.settings.arCentro || ar.state.idCenSer || S.caps.arCentro || "",
+    origin: () => ar.state.origin,
+  });
   kb = makeKb({ hda, log });
   faq = makeFaq({ hda, log });
 
   const openReq = readOpenRequest();
   if (openReq) enterSolo();
   lookups = makeLookups(hda, { kvGet, kvSet, log });
-  await lookups.restore();
+  await Promise.all([lookups.restore(), loadAnnotations()]);
   refreshArchiveCount();
 
   onKvChange((ch) => {
@@ -3239,10 +3671,18 @@ async function init() {
     }
     if (ch.learned) S.calib.learned = ch.learned.newValue || {};
     if (ch.captures) S.captures = ch.captures.newValue || [];
-    if (ch.learned || ch.captures) refreshSidebar();
+    if (ch.saved) S.saved = ch.saved.newValue || [];
+    if (ch.learned || ch.captures || ch.saved) refreshSidebar();
     if (ch.recent) S.recent = ch.recent.newValue || [];
     if (ch.favorites) S.favorites = ch.favorites.newValue || [];
     if (ch.recent || ch.favorites) renderAll();
+    if (ch.annotationsUpdatedAt) {
+      loadAnnotations().then(() => {
+        refreshSidebar();
+        if (S.view === "archive" || S.archiveHits.length) runArchiveSearch();
+        else renderAll();
+      });
+    }
   });
 
   $("#layout").classList.toggle("nofilters", !ui.showFilters);
@@ -3252,22 +3692,43 @@ async function init() {
   initUpdates();
 
   // Barra ricerca principale (NON cerca mai nelle FAQ)
+  const onArchiveInput = debounce(() => {
+    const v = $("#q").value.trim();
+    if (v !== S.filters.text) {
+      S.filters.text = v;
+      resultsTextDirty = true;
+      runArchiveSearch(v);
+      renderAll();
+    }
+  }, 180);
   const onSearchInput = debounce(() => {
     const v = $("#q").value.trim();
     if (v && v.length < 3 && !ticketIdFrom(v) && !kbCodeFrom(v)) return;
     if (v !== S.filters.text) {
       S.filters.text = v;
-      if (S.view !== "archive") S.view = "results";
+      resultsTextDirty = false;
+      S.view = "results";
       if (S.source === "storico") { S.source = "touch"; renderSidebar(ctx); }
       filtersChanged(true);
     }
   }, 650);
-  $("#q").addEventListener("input", onSearchInput);
+  $("#q").addEventListener("input", () => {
+    if (S.view === "archive") { onSearchInput.cancel(); onArchiveInput(); }
+    else { onArchiveInput.cancel(); onSearchInput(); }
+  });
   $("#searchForm").addEventListener("submit", (e) => {
     e.preventDefault();
     onSearchInput.cancel();
+    onArchiveInput.cancel();
     S.filters.text = $("#q").value.trim();
-    if (S.view !== "archive") S.view = "results";
+    if (S.view === "archive") {
+      resultsTextDirty = true;
+      runArchiveSearch(S.filters.text);
+      renderAll();
+      return;
+    }
+    resultsTextDirty = false;
+    S.view = "results";
     if (S.source === "storico") { S.source = "touch"; renderSidebar(ctx); }
     filtersChanged(true);
   });
@@ -3323,7 +3784,7 @@ async function init() {
       refreshSidebar();
     }
     const p = search();
-    const m = /[#&]t=(\d{5,10})/.exec(location.hash);
+    const m = /[#&]t=(\d{5,10}[A-Za-z]?)/.exec(location.hash);
     if (S.solo && openReq) await openTicket(openReq.id, openReq.row, { force: true });
     else if (m) await openTicket(m[1], null);
     await p;
@@ -3332,7 +3793,7 @@ async function init() {
   window.addEventListener("focus", async () => {
     maybeAutoCheckUpdates();
     if (S.connected === false && (await checkConnection())) start();
-    else if (S.arConnected !== true && (await checkArConnection())) {
+    else if ((S.arConnected !== true || S.arS.error || S.storico.error) && (await checkArConnection())) {
       if (S.current && isLegacyTicketNumber(S.current)) openTicket(S.current, null, { force: true });
       else if (arQuery()) runAr({ fresh: true });
       if (S.storico.error) runStorico({ fresh: true });

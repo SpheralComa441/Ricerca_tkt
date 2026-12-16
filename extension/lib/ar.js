@@ -8,13 +8,26 @@ export const AR_ORIGIN = "https://www.zucchetti.it";
 export const AR_BASE = "https://www.zucchetti.it/areariservata";
 export const AR_SEARCH_URL = "https://www.zucchetti.it/areariservata/jsp/sipv_psearch_infi.jsp";
 
-export function resolveArUrl(rawUrl) {
+/** Valida un'origine dell'Area Riservata (solo HTTPS su *.zucchetti.it). */
+export function normalizeArOrigin(raw) {
+  try {
+    const u = new URL(String(raw || ""));
+    if (u.protocol === "https:" && /^(?:[a-z0-9-]+\.)*zucchetti\.it$/i.test(u.hostname)) return u.origin;
+  } catch {
+    /* */
+  }
+  return "";
+}
+
+export function resolveArUrl(rawUrl, origin = AR_ORIGIN) {
   const s = String(rawUrl || "").trim();
   if (!s) return "";
   if (/^https?:\/\//i.test(s)) return s;
-  if (s.startsWith("../")) return `${AR_BASE}/${s.slice(3)}`;
-  if (s.startsWith("/")) return `${AR_ORIGIN}${s}`;
-  return `${AR_BASE}/jsp/${s}`;
+  const safeOrigin = normalizeArOrigin(origin) || AR_ORIGIN;
+  const base = `${safeOrigin}/areariservata`;
+  if (s.startsWith("../")) return `${base}/${s.slice(3)}`;
+  if (s.startsWith("/")) return `${safeOrigin}${s}`;
+  return `${base}/jsp/${s}`;
 }
 
 /**
@@ -128,8 +141,8 @@ export function buildArQuery({
     // un numero ticket si cerca su tutti gli anni
   } else if (dateFrom || dateTo) {
     hasPeriod = true;
-    const df = dateFrom ? new Date(dateFrom) : null;
-    const dt = dateTo ? new Date(dateTo) : null;
+    const df = dateFrom ? (parseArDate(dateFrom) || new Date(dateFrom)) : null;
+    const dt = dateTo ? (parseArDate(dateTo) || new Date(dateTo)) : null;
     // solo «dal»: fino a oggi; solo «al»: dai due anni prima (gli anni che il Vecchio Cruscotto ha ancora)
     const okFrom = df && !isNaN(df);
     const okTo = dt && !isNaN(dt);
@@ -249,7 +262,7 @@ export function extractArJson(raw) {
 /**
  * Converte la risposta di `spsl_fquery_mc` in righe compatibili con l'elenco di Ricerca TKT.
  */
-export function parseArResponse(raw) {
+export function parseArResponse(raw, origin = AR_ORIGIN) {
   const json = extractArJson(raw);
   if (!json || typeof json !== "object") return [];
   const fields = Array.isArray(json.fields) ? json.fields : [];
@@ -309,7 +322,7 @@ export function parseArResponse(raw) {
       id,
       ttCodice: String(obj.id || "").trim(),
       source: "ar",
-      arUrl: resolveArUrl(url),
+      arUrl: resolveArUrl(url, origin),
       subject,
       catalog: product,
       date,
@@ -573,74 +586,288 @@ export function buildArTicket({ id, row = null, detail = null } = {}) {
   };
 }
 
+function decodeHtmlEntities(s) {
+  return String(s || "")
+    .replace(/&#x([0-9a-f]+);/gi, (_, h) => {
+      const cp = parseInt(h, 16);
+      return cp >= 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : "";
+    })
+    .replace(/&#(\d+);/g, (_, d) => {
+      const cp = parseInt(d, 10);
+      return cp >= 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : "";
+    })
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&apos;/gi, "'")
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">")
+    .replace(/&amp;/gi, "&");
+}
+
+/** Vero se la risposta dell'Area Riservata sembra una pagina di accesso / sessione scaduta (non contenuto del portale). */
+export function looksLikeArLogin(html, res = null) {
+  if (res && (res.status === 401 || res.status === 403)) return true;
+  const url = String((res && res.url) || "");
+  if (url && !/\/areariservata\/(?:jsp|servlet)\//i.test(url) && /(?:^https?:\/\/sso\.zucchetti\.it\/|\/(?:login|logon|signin|autentic|idp\/))/i.test(url)) {
+    return true;
+  }
+  const s = String(html || "");
+  if (!s.trim()) return false;
+  const head = s.slice(0, 20000);
+  if (/<input[^>]+type\s*=\s*["']?password\b/i.test(head)) return true;
+  if (/<form[^>]+(?:login|logon|signin|j_security_check|autentic)/i.test(head)) return true;
+  if (/Function return value:\s*\{|splResults\.m_cID|ZtVWeb|gspv_|sipv_|spsl_|gspl_|name=['"]CentroServizi['"]/i.test(head)) return false;
+  if (/<title[^>]*>[^<]*(?:login|accedi|autenticazione|sign\s*in)/i.test(head)) return true;
+  if (/<(?:!doctype\s+html|html|body)\b/i.test(head) && /\b(?:sessione\s+scaduta|session\s+expired|effettuare\s+l['’]accesso|non\s+autorizzato)\b/i.test(head)) return true;
+  if (head.length < 400 && /<(?:!doctype\s+html|html|body)\b/i.test(head) && /\b(?:login|accedi)\b/i.test(head)) return true;
+  return false;
+}
+
 /**
- * Client per il Vecchio Cruscotto: usa in priorità la scheda Area Riservata aperta tramite background.js,
- * con fallback a fetch diretto dall'estensione.
+ * Riconosce solo un modulo di transito SSO automatico (SAML/OIDC) verso un host https://*.zucchetti.it/*,
+ * privo di campi password/credenziali e di verifiche anti-bot. Non invia mai moduli di login interattivi.
+ */
+export function extractZucchettiSsoForm(html, currentUrl = "") {
+  const s = String(html || "");
+  if (!s || !/<form\b/i.test(s)) return null;
+  if (/<input[^>]+type\s*=\s*["']?password\b/i.test(s)) return null;
+  if (/\b(?:g-recaptcha|h-captcha|cf-turnstile|recaptcha|hcaptcha|turnstile)\b/i.test(s)) return null;
+  const fm = /<form\b([^>]*)>([\s\S]*?)<\/form>/i.exec(s);
+  if (!fm) return null;
+  const attrs = fm[1] || "";
+  const inner = fm[2] || "";
+  const actionM = /\baction\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i.exec(attrs);
+  const rawAction = decodeHtmlEntities((actionM && (actionM[1] ?? actionM[2] ?? actionM[3])) || "").trim();
+  if (!rawAction) return null;
+  let actionUrl = "";
+  try {
+    const resolved = currentUrl ? new URL(rawAction, currentUrl) : new URL(rawAction);
+    if (!normalizeArOrigin(resolved.origin)) return null;
+    actionUrl = resolved.href;
+  } catch {
+    return null;
+  }
+  const methodM = /\bmethod\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i.exec(attrs);
+  const method = String((methodM && (methodM[1] || methodM[2] || methodM[3])) || "GET").trim().toUpperCase();
+  if (method !== "POST") return null;
+
+  const params = new URLSearchParams();
+  let hasSsoToken = false;
+  let hasNonHiddenInput = false;
+  for (const m of inner.matchAll(/<input\b([^>]*)>/gi)) {
+    const a = m[1] || "";
+    const typeM = /\btype\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i.exec(a);
+    const type = String((typeM && (typeM[1] || typeM[2] || typeM[3])) || "text").trim().toLowerCase();
+    if (type === "submit" || type === "button" || type === "image" || type === "reset") continue;
+    if (type !== "hidden") {
+      hasNonHiddenInput = true;
+      break;
+    }
+    const nameM = /\bname\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i.exec(a);
+    const name = decodeHtmlEntities((nameM && (nameM[1] ?? nameM[2] ?? nameM[3])) || "");
+    if (!name) continue;
+    const valM = /\bvalue\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]*))/i.exec(a);
+    const val = decodeHtmlEntities((valM && (valM[1] ?? valM[2] ?? valM[3])) || "");
+    params.append(name, val);
+    if (/^(?:SAMLResponse|SAMLRequest|RelayState|wresult|wctx|wa|code|id_token|state|session_state|ticket|token|assertion)$/i.test(name)) {
+      hasSsoToken = true;
+    }
+  }
+  if (hasNonHiddenInput || !hasSsoToken) return null;
+  return { action: actionUrl, method: "POST", body: params.toString() };
+}
+
+/**
+ * Client per il Vecchio Cruscotto e Ricerca avanzata: usa la scheda Area Riservata se aperta,
+ * altrimenti lavora direttamente dall'estensione con la sessione del browser e le regole DNR di background.js.
  */
 export function makeAr(opts = {}) {
-  const { log = () => {}, fetch: fetchImpl = globalThis.fetch } = opts;
+  const {
+    log = () => {},
+    fetch: fetchImpl = globalThis.fetch,
+    origin: initOrigin = AR_ORIGIN,
+    onOriginChange = () => {},
+    sendMessage = null,
+  } = opts;
   const inExt = typeof chrome !== "undefined" && !!(chrome.runtime && chrome.runtime.id);
-  const canDirect = inExt || typeof opts.fetch === "function" || !globalThis.location || globalThis.location.origin === AR_ORIGIN;
-  const state = { connected: null, mcid: null, pArea: "TICKOPEXXX", idCenSer: "" };
+  const hasBridge = inExt || typeof sendMessage === "function";
+  const canDirect = inExt || typeof opts.fetch === "function" || !globalThis.location || Boolean(normalizeArOrigin(globalThis.location.origin));
+  const state = {
+    connected: null,
+    mcid: null,
+    pArea: "TICKOPEXXX",
+    idCenSer: "",
+    origin: normalizeArOrigin(initOrigin) || AR_ORIGIN,
+  };
+  const arBase = () => `${state.origin}/areariservata`;
   // dopo un collegamento diretto fallito non si riprova a ogni ricerca (sono 2-4 richieste in più):
-  // si riprova dopo un minuto, o subito con checkStatus (al ritorno sulla scheda dell'app)
+  // si riprova dopo un minuto, o subito con checkStatus / Riprova
   const DIRECT_RETRY_MS = 60 * 1000;
   let directFailedAt = 0;
 
-  async function sendBridge(payload) {
-    if (!inExt) return { error: "no-ext" };
+  function setOrigin(raw) {
+    const next = normalizeArOrigin(raw);
+    if (!next || next === state.origin) return;
+    state.origin = next;
     try {
-      return (await chrome.runtime.sendMessage({ type: "ar-proxy", ...payload })) || { error: "empty" };
+      onOriginChange(next);
+    } catch {
+      /* */
+    }
+    if (typeof sendMessage === "function") {
+      Promise.resolve(sendMessage({ type: "ar-set-origin", origin: next })).catch(() => {});
+    } else if (inExt && chrome.runtime && typeof chrome.runtime.sendMessage === "function") {
+      chrome.runtime.sendMessage({ type: "ar-set-origin", origin: next }).catch(() => {});
+    }
+  }
+
+  function adoptResponseOrigin(r) {
+    const url = String((r && r.url) || "");
+    if (/^https:\/\/(?:[a-z0-9-]+\.)*zucchetti\.it\/areariservata\//i.test(url)) setOrigin(url);
+  }
+
+  async function readRespText(r) {
+    if (!r) return "";
+    if (typeof r.text === "function") return await r.text();
+    if (typeof r.arrayBuffer === "function") return new TextDecoder("utf-8", { fatal: false }).decode(await r.arrayBuffer());
+    return "";
+  }
+
+  async function sendBridge(payload) {
+    if (!hasBridge) return { error: "no-ext" };
+    try {
+      const res = (typeof sendMessage === "function"
+        ? await sendMessage({ type: "ar-proxy", ...payload })
+        : await chrome.runtime.sendMessage({ type: "ar-proxy", ...payload })) || { error: "empty" };
+      if (res && typeof res === "object") {
+        if (res.origin) setOrigin(res.origin);
+        else if (res.url) setOrigin(res.url);
+      }
+      return res;
     } catch (e) {
       return { error: String((e && e.message) || e) };
     }
+  }
+
+  async function fetchWithSsoFollow(url, init = {}) {
+    let curUrl = url;
+    let r = await fetchImpl(curUrl, { credentials: "include", cache: "no-store", ...init });
+    let text = await readRespText(r);
+    for (let hop = 0; hop < 2; hop++) {
+      if (!r || !r.ok) break;
+      const form = extractZucchettiSsoForm(text, (r && r.url) || curUrl);
+      if (!form) break;
+      try {
+        log(`area riservata: completamento transito SSO (${new URL(form.action).host})`);
+      } catch {
+        /* */
+      }
+      curUrl = form.action;
+      r = await fetchImpl(curUrl, {
+        method: "POST",
+        credentials: "include",
+        cache: "no-store",
+        headers: { "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8" },
+        body: form.body,
+      });
+      text = await readRespText(r);
+    }
+    adoptResponseOrigin(r);
+    return { r, text };
+  }
+
+  const warmInFlight = new Map();
+  async function warmDirectSession(preferPath = "/jsp/sipv_psearch_infi.jsp", { readAll = false } = {}) {
+    if (!fetchImpl || !canDirect) return { ok: false };
+    const key = `${preferPath}:${readAll ? 1 : 0}`;
+    if (warmInFlight.has(key)) return warmInFlight.get(key);
+    const promise = (async () => {
+      const alt = preferPath === "/jsp/gspv_psearch.jsp" ? "/jsp/sipv_psearch_infi.jsp" : "/jsp/gspv_psearch.jsp";
+      const pages = [preferPath, alt];
+      let warmed = false;
+      for (const p of pages) {
+        try {
+          const { r, text } = await fetchWithSsoFollow(`${arBase()}${p}`);
+          if (!r || !r.ok) continue;
+          if (looksLikeArLogin(text, r)) continue;
+          warmed = true;
+          const info = extractMcidFromHtml(text);
+          if (info.idCenSer) state.idCenSer = info.idCenSer;
+          if (info.pArea) state.pArea = info.pArea;
+          if (info.mcid && !state.mcid) state.mcid = info.mcid;
+          if (!readAll || (state.mcid && state.idCenSer)) break;
+        } catch {
+          /* */
+        }
+      }
+      return { ok: warmed };
+    })();
+    warmInFlight.set(key, promise);
+    try {
+      return await promise;
+    } finally {
+      warmInFlight.delete(key);
+    }
+  }
+
+  async function discoverPortlets() {
+    let lastStatus = 0;
+    let sawLogin = false;
+    for (const portlet of ["spsl_wsolrresultsgrid_portlet.jsp", "gspl_wsolrresultsgrid_portlet.jsp"]) {
+      try {
+        const r = await fetchImpl(`${arBase()}/jsp/${portlet}`, {
+          method: "POST",
+          credentials: "include",
+          cache: "no-store",
+          headers: { "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8" },
+          body: "clientsideinclusion=true",
+        });
+        lastStatus = (r && r.status) || 0;
+        if (!r || !r.ok) continue;
+        const text = await readRespText(r);
+        if (looksLikeArLogin(text, r)) {
+          sawLogin = true;
+          continue;
+        }
+        adoptResponseOrigin(r);
+        const info = extractMcidFromHtml(text);
+        if (info.idCenSer) state.idCenSer = info.idCenSer;
+        if (info.pArea) state.pArea = info.pArea;
+        if (info.mcid) {
+          state.mcid = info.mcid;
+          state.connected = true;
+          break;
+        }
+      } catch {
+        /* */
+      }
+    }
+    return { ok: !!state.mcid, lastStatus, sawLogin };
   }
 
   async function discoverDirect() {
     if (!fetchImpl || !canDirect) return false;
     // 1. La chiamata POST a spsl_wsolrresultsgrid_portlet.jsp con clientsideinclusion=true
     //    inizializza la portlet in sessione e restituisce `this.splResults.m_cID='...'`
-    for (const portlet of ["spsl_wsolrresultsgrid_portlet.jsp", "gspl_wsolrresultsgrid_portlet.jsp"]) {
-      try {
-        const r = await fetchImpl(`${AR_BASE}/jsp/${portlet}`, {
-          method: "POST",
-          credentials: "include",
-          headers: { "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8" },
-          body: "clientsideinclusion=true",
-        });
-        if (!r.ok) continue;
-        const info = extractMcidFromHtml(await r.text());
-        if (info.idCenSer) state.idCenSer = info.idCenSer;
-        if (info.pArea) state.pArea = info.pArea;
-        if (info.mcid) {
-          state.mcid = info.mcid;
-          state.connected = true;
-        }
-      } catch {
-        /* */
-      }
-    }
-    // 2. Legge anche la pagina contenitore per eventuale w_IdCenSer / w_pArea
+    const first = await discoverPortlets();
+    // 2. Legge anche la pagina contenitore per eventuale w_IdCenSer / w_pArea e per inizializzare
+    //    la sessione (JSESSIONID / redirect SSO *.zucchetti.it) se la sessione era fredda.
+    let warmed = false;
     if (!state.idCenSer || !state.mcid) {
-      for (const url of [`${AR_BASE}/jsp/sipv_psearch_infi.jsp`, `${AR_BASE}/jsp/gspv_psearch.jsp`]) {
-        try {
-          const r = await fetchImpl(url, { credentials: "include" });
-          if (!r.ok) continue;
-          const info = extractMcidFromHtml(await r.text());
-          if (info.idCenSer) state.idCenSer = info.idCenSer;
-          if (info.pArea) state.pArea = info.pArea;
-          if (info.mcid && !state.mcid) state.mcid = info.mcid;
-        } catch {
-          /* */
-        }
-      }
+      const w = await warmDirectSession("/jsp/sipv_psearch_infi.jsp", { readAll: !state.idCenSer || !state.mcid });
+      warmed = w.ok;
+    }
+    // 3. Se la portlet aveva fallito su sessione fredda ma la pagina contenitore ha risposto, riprova la portlet
+    if (!state.mcid && warmed) {
+      await discoverPortlets();
     }
     if (state.mcid) {
       state.connected = true;
       directFailedAt = 0;
       return true;
     }
+    state.connected = false;
     directFailedAt = Date.now();
+    log(`vecchio cruscotto diretto non riuscito (${first.sawLogin ? "accesso richiesto" : first.lastStatus ? "HTTP " + first.lastStatus : "sessione non attiva"}, ${state.origin})`);
     return false;
   }
 
@@ -652,13 +879,13 @@ export function makeAr(opts = {}) {
       if (res.pArea) state.pArea = res.pArea;
       if (res.idCenSer) state.idCenSer = res.idCenSer;
       state.connected = true;
-      return { connected: true, mode: "tab", idCenSer: state.idCenSer };
+      return { connected: true, mode: "tab", idCenSer: state.idCenSer, origin: state.origin };
     }
     if (await discoverDirect()) {
-      return { connected: true, mode: "direct", idCenSer: state.idCenSer };
+      return { connected: true, mode: "direct", idCenSer: state.idCenSer, origin: state.origin };
     }
     state.connected = false;
-    return { connected: false };
+    return { connected: false, origin: state.origin };
   }
 
   /**
@@ -668,11 +895,12 @@ export function makeAr(opts = {}) {
   async function solrText(query, area = "") {
     const pArea = area || state.pArea || "TICKOPEXXX";
     const viaTab = await sendBridge({ cmd: "search", query, pArea });
-    if (viaTab && viaTab.ok && viaTab.text) {
+    if (viaTab && viaTab.ok && viaTab.text && extractArJson(viaTab.text)) {
       if (viaTab.mcid) state.mcid = viaTab.mcid;
       if (viaTab.pArea && !area) state.pArea = viaTab.pArea;
       if (viaTab.idCenSer) state.idCenSer = viaTab.idCenSer;
       state.connected = true;
+      directFailedAt = 0;
       return { text: viaTab.text, via: "scheda" };
     }
 
@@ -687,21 +915,31 @@ export function makeAr(opts = {}) {
         `pKeyword=${encodeURIComponent(query)}` +
         `&pArea=${encodeURIComponent(area || state.pArea || "TICKOPEXXX")}` +
         `&pCore=&pLangs=ITA&cs_SITE=&m_cID=${encodeURIComponent(state.mcid)}`;
-      const r = await fetchImpl(`${AR_BASE}/servlet/spsl_fquery_mc`, {
+      const r = await fetchImpl(`${arBase()}/servlet/spsl_fquery_mc`, {
         method: "POST",
         credentials: "include",
+        cache: "no-store",
         headers: { "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8" },
         body,
       });
-      return await r.text();
+      adoptResponseOrigin(r);
+      return await readRespText(r);
     };
 
     let text = await doDirectPost();
     if (!extractArJson(text)) {
       state.mcid = null;
+      directFailedAt = 0;
       if (await discoverDirect()) text = await doDirectPost();
     }
+    if (!extractArJson(text)) {
+      state.mcid = null;
+      state.connected = false;
+      directFailedAt = Date.now();
+      throw new Error("Vecchio cruscotto non collegato: apri l'Area Riservata, esegui l'accesso e riprova.");
+    }
     state.connected = true;
+    directFailedAt = 0;
     return { text, via: "direct" };
   }
 
@@ -717,7 +955,7 @@ export function makeAr(opts = {}) {
     const t0 = Date.now();
     const { text, via } = await solrText(query);
     const json = extractArJson(text);
-    const rows = parseArResponse(json || text);
+    const rows = parseArResponse(json || text, state.origin);
     info.max = Number(json && Array.isArray(json.maxResults) ? json.maxResults[0] : 0) || 0;
     info.raw = rows.length;
     log(`vecchio cruscotto: ${rows.length} risultati (${Date.now() - t0} ms, ${via})`);
@@ -728,7 +966,8 @@ export function makeAr(opts = {}) {
    * filters: i filtri della scheda Vecchio Cruscotto (emptyArFilters). Con un numero ticket non contano.
    * info (facoltativo) riceve la ricerca mandata al portale (query) e il suo limite di risultati (max, raw).
    */
-  async function search({ text = "", subject = "", ticketId = "", dateFrom = "", dateTo = "", groups = [], filters = null } = {}, info = {}) {
+  async function search({ text = "", subject = "", ticketId = "", dateFrom = "", dateTo = "", groups = [], filters = null, force = false } = {}, info = {}) {
+    if (force) directFailedAt = 0;
     const F = filters && !ticketId ? filters : {};
     const base = {
       text,
@@ -851,22 +1090,62 @@ export function makeAr(opts = {}) {
 
   /**
    * Richiesta di sola lettura a una pagina dell'Area Riservata (usata dallo Storico): prima dalla scheda
-   * dell'Area Riservata aperta (stessa sessione del portale), altrimenti direttamente dall'estensione.
+   * dell'Area Riservata aperta (stessa sessione del portale), altrimenti direttamente dall'estensione
+   * con riscaldamento automatico della sessione su richiesta fredda.
    * path: "/jsp/…" o "/servlet/…". Ritorna il testo della risposta.
    */
-  async function request(path, { method = "GET", body = null } = {}) {
-    if (!/^\/(jsp|servlet)\//.test(String(path || ""))) throw new Error("Percorso non ammesso");
+  async function request(path, { method = "GET", body = null, warmPath = "/jsp/gspv_psearch.jsp", isValid = null } = {}) {
+    if (!/^\/(jsp|servlet)\//i.test(String(path || ""))) throw new Error("Percorso non ammesso");
     const viaTab = await sendBridge({ cmd: "fetch", path, method, body });
-    if (viaTab && viaTab.ok && typeof viaTab.text === "string" && viaTab.status < 400) return viaTab.text;
-    if (!fetchImpl || !canDirect) throw new Error("Area Riservata non raggiungibile");
-    const r = await fetchImpl(`${AR_BASE}${path}`, {
-      method,
-      credentials: "include",
-      headers: body != null ? { "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8" } : {},
-      body: body != null ? body : undefined,
-    });
-    if (!r.ok) throw new Error(`L'Area Riservata ha risposto ${r.status}`);
-    return await r.text();
+    const tabUsable = viaTab && viaTab.ok && typeof viaTab.text === "string" && viaTab.status < 400;
+    if (tabUsable && !looksLikeArLogin(viaTab.text, viaTab) && (typeof isValid !== "function" || isValid(viaTab.text))) {
+      state.connected = true;
+      directFailedAt = 0;
+      return viaTab.text;
+    }
+    if (!fetchImpl || !canDirect) {
+      if (tabUsable) return viaTab.text;
+      throw new Error("Area Riservata non raggiungibile");
+    }
+
+    const doDirect = async () => {
+      const r = await fetchImpl(`${arBase()}${path}`, {
+        method,
+        credentials: "include",
+        cache: "no-store",
+        headers: body != null ? { "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8" } : {},
+        body: body != null ? body : undefined,
+      });
+      const text = await readRespText(r);
+      return { r, text };
+    };
+
+    let { r, text } = await doDirect();
+    const needsWarm =
+      !r.ok ||
+      looksLikeArLogin(text, r) ||
+      Boolean(extractZucchettiSsoForm(text, (r && r.url) || `${arBase()}${path}`)) ||
+      (typeof isValid === "function" && !isValid(text));
+    if (needsWarm) {
+      const w = await warmDirectSession(warmPath || "/jsp/gspv_psearch.jsp");
+      if (w.ok) {
+        ({ r, text } = await doDirect());
+      }
+    }
+    if (!r.ok) {
+      log(`area riservata ${method} ${path.split("?")[0]} → ${r.status} (direct, ${state.origin})`);
+      throw new Error(`L'Area Riservata ha risposto ${r.status}`);
+    }
+    if (looksLikeArLogin(text, r)) {
+      state.connected = false;
+    } else {
+      adoptResponseOrigin(r);
+      if (typeof isValid !== "function" || isValid(text)) {
+        state.connected = true;
+        directFailedAt = 0;
+      }
+    }
+    return text;
   }
 
   /** Estrae il nome file dall'header Content-Disposition (RFC 5987 o classico). */
@@ -892,17 +1171,23 @@ export function makeAr(opts = {}) {
    * Prova prima dalla scheda Area Riservata aperta, altrimenti direttamente con i cookie di sessione.
    */
   async function requestBinary(path, { fileName = "" } = {}) {
-    if (!/^\/(jsp|servlet)\//.test(String(path || ""))) throw new Error("Percorso non ammesso");
-    const checkNotLoginHtml = (bytes, ct, expectedName) => {
+    if (!/^\/(jsp|servlet)\//i.test(String(path || ""))) throw new Error("Percorso non ammesso");
+    const isLoginHtmlBytes = (bytes, ct, expectedName) => {
       const cleanCt = String(ct || "").split(";")[0].trim().toLowerCase();
       const wantsHtml = /\.html?$/i.test(String(expectedName || ""));
       if (!wantsHtml && cleanCt.includes("text/html") && bytes.length < 200_000) {
         const head = new TextDecoder("utf-8", { fatal: false }).decode(bytes.subarray(0, 1200));
         if (/(login|password|accedi|session|autenticazione|error|non autorizzato)/i.test(head) || /^\s*<!doctype html|^\s*<html/i.test(head)) {
-          throw new Error("Sessione Area Riservata scaduta o allegato non accessibile: apri l'Area Riservata, accedi e riprova.");
+          return true;
         }
       }
-      return cleanCt;
+      return false;
+    };
+    const checkNotLoginHtml = (bytes, ct, expectedName) => {
+      if (isLoginHtmlBytes(bytes, ct, expectedName)) {
+        throw new Error("Sessione Area Riservata scaduta o allegato non accessibile: apri l'Area Riservata, accedi e riprova.");
+      }
+      return String(ct || "").split(";")[0].trim().toLowerCase();
     };
 
     const viaTab = await sendBridge({ cmd: "fetchBinary", path });
@@ -916,12 +1201,21 @@ export function makeAr(opts = {}) {
       };
     }
     if (!fetchImpl || !canDirect) throw new Error("Area Riservata non raggiungibile");
-    const r = await fetchImpl(`${AR_BASE}${path}`, { method: "GET", credentials: "include" });
+    const doDirectBin = async () => {
+      const r = await fetchImpl(`${arBase()}${path}`, { method: "GET", credentials: "include", cache: "no-store" });
+      const ct = r.headers && typeof r.headers.get === "function" ? r.headers.get("content-type") || "" : "";
+      const cd = r.headers && typeof r.headers.get === "function" ? r.headers.get("content-disposition") || "" : "";
+      const bytes = r.ok ? new Uint8Array(await r.arrayBuffer()) : new Uint8Array(0);
+      return { r, bytes, ct, cd };
+    };
+    let { r, bytes, ct, cd } = await doDirectBin();
+    if ((!r.ok && (r.status === 401 || r.status === 403)) || (r.ok && isLoginHtmlBytes(bytes, ct, fileName))) {
+      const w = await warmDirectSession("/jsp/gspv_psearch.jsp");
+      if (w.ok) ({ r, bytes, ct, cd } = await doDirectBin());
+    }
     if (!r.ok) throw new Error(`L'Area Riservata ha risposto ${r.status}`);
-    const bytes = new Uint8Array(await r.arrayBuffer());
-    const ct = r.headers && typeof r.headers.get === "function" ? r.headers.get("content-type") || "" : "";
-    const cd = r.headers && typeof r.headers.get === "function" ? r.headers.get("content-disposition") || "" : "";
     const cleanCt = checkNotLoginHtml(bytes, ct, fileName);
+    adoptResponseOrigin(r);
     return {
       bytes,
       contentType: cleanCt,
@@ -939,7 +1233,7 @@ export function makeAr(opts = {}) {
     // 1. dal modulo di ricerca del portale: è lì che il portale stesso prende il centro
     for (const form of ["/servlet/gspv_winf_search?m_cDecoration=none", "/servlet/gspv_wsearch?m_cDecoration=none"]) {
       try {
-        const c = extractCentreFromForm(await request(form));
+        const c = extractCentreFromForm(await request(form, { warmPath: "/jsp/gspv_psearch.jsp", isValid: (h) => Boolean(extractCentreFromForm(h)) }));
         if (c) {
           state.idCenSer = c;
           log(`vecchio cruscotto: centro servizi ${c} (dal modulo di ricerca del portale)`);
@@ -968,11 +1262,15 @@ export function makeAr(opts = {}) {
 
   function setCentre(c) {
     const v = String(c || "").trim().toUpperCase();
+    if (!v) {
+      state.idCenSer = "";
+      return;
+    }
     if (/^[A-Z0-9_]{2,12}$/.test(v)) state.idCenSer = v;
   }
 
   function openHome(url) {
-    const target = resolveArUrl(url) || AR_SEARCH_URL;
+    const target = resolveArUrl(url, state.origin) || `${arBase()}/jsp/sipv_psearch_infi.jsp`;
     if (inExt && chrome.tabs) chrome.tabs.create({ url: target });
     else window.open(target, "_blank");
   }
@@ -991,6 +1289,7 @@ export function makeAr(opts = {}) {
     requestBinary,
     findCentre,
     setCentre,
+    setOrigin,
     openHome,
   };
 }

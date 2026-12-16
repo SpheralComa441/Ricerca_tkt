@@ -151,12 +151,13 @@ export function parseSqlData(text) {
   return { rows, total };
 }
 
-export function storicoCardUrl(ttCodice) {
-  return ttCodice ? `${AR_BASE}/jsp/gspv_psearch_card.jsp?w_TTCODICE=${encodeURIComponent(ttCodice)}` : "";
+export function storicoCardUrl(ttCodice, base = AR_BASE) {
+  const b = String(base || AR_BASE).replace(/\/+$/, "");
+  return ttCodice ? `${b}/jsp/gspv_psearch_card.jsp?w_TTCODICE=${encodeURIComponent(ttCodice)}` : "";
 }
 
 /** Riga della ricerca avanzata → riga dell'elenco dell'app. */
-export function storicoRow(o) {
+export function storicoRow(o, base = AR_BASE) {
   const id = String(o.TTNUMTIC || "").trim() + String(o.TTALFTIC || "").trim();
   if (!id) return null;
   const closed = String(o.TT_STATO || "").toUpperCase() === "CLOSE";
@@ -165,7 +166,7 @@ export function storicoRow(o) {
     id,
     ttCodice: String(o.TTCODICE || ""),
     source: "storico",
-    arUrl: storicoCardUrl(o.TTCODICE),
+    arUrl: storicoCardUrl(o.TTCODICE, base),
     subject: cleanText(String(o.TTSHOTXT || "")) || `Ticket #${id}`,
     catalog: String(o.TTCODART_DES || o.TTCODART || ""),
     date: parseSqlDate(o.TTDATAPE),
@@ -410,14 +411,24 @@ export class StoricoError extends Error {}
  * opts.request(path, { method, body }) → testo della risposta (dalla scheda dell'Area Riservata o diretta).
  * opts.centro() → centro servizi dell'operatore (es. "PAOW"), letto dal Vecchio Cruscotto.
  */
-export function makeStorico({ log = () => {}, request, centro = () => "" } = {}) {
+export function makeStorico({ log = () => {}, request, centro = () => "", origin = () => "" } = {}) {
   const state = { connected: null, cmdhash: "" };
+  const arBase = () => {
+    const o = typeof origin === "function" ? origin() : origin;
+    return o ? `${String(o).replace(/\/+$/, "")}/areariservata` : AR_BASE;
+  };
 
   async function ensureHash(force = false) {
     if (state.cmdhash && !force) return state.cmdhash;
-    const html = await request("/jsp/gspv_psearch_res.jsp", { method: "POST", body: "clientsideinclusion=true" });
+    const html = await request("/jsp/gspv_psearch_res.jsp", {
+      method: "POST",
+      body: "clientsideinclusion=true",
+      warmPath: "/jsp/gspv_psearch.jsp",
+      isValid: (h) => Boolean(extractCmdHash(h)),
+    });
     const h = extractCmdHash(html);
     if (!h) {
+      state.cmdhash = "";
       state.connected = false;
       throw new StoricoError("Storico non collegato: apri l'Area Riservata (Vecchio Cruscotto), esegui l'accesso e riprova.");
     }
@@ -425,17 +436,18 @@ export function makeStorico({ log = () => {}, request, centro = () => "" } = {})
     return h;
   }
 
-  async function query(f, { start = 0, rows = ST_PAGE_SIZE, count = start === 0 } = {}) {
+  async function query(f, { start = 0, rows = ST_PAGE_SIZE, count = start === 0, force = false } = {}) {
     const c = centro();
     if (!c) throw new StoricoError("Storico: non conosco il tuo centro servizi. Scrivilo in Diagnostica → Impostazioni → «Centro servizi dell'Area Riservata» (es. PAOW) e riprova.");
-    const run = async (force) => {
-      const cmdhash = await ensureHash(force);
+    const run = async (refreshHash) => {
+      const cmdhash = await ensureHash(refreshHash);
       const body = encodeParams(buildStoricoParams(f, { centro: c, start, rows, cmdhash, count }));
-      return parseSqlData(await request("/servlet/SQLDataProviderServer", { method: "POST", body }));
+      return parseSqlData(await request("/servlet/SQLDataProviderServer", { method: "POST", body, warmPath: "/jsp/gspv_psearch.jsp" }));
     };
-    let data = await run(false);
+    let data = await run(force);
     if (!data) data = await run(true); // firma scaduta o sessione nuova: si rilegge dalla pagina
     if (!data) {
+      state.cmdhash = "";
       state.connected = false;
       throw new StoricoError("Lo Storico non ha risposto: apri l'Area Riservata, esegui l'accesso e riprova.");
     }
@@ -444,10 +456,11 @@ export function makeStorico({ log = () => {}, request, centro = () => "" } = {})
   }
 
   /** → { rows, total } (total = -1 se il portale non lo dice, cioè dalla seconda pagina in poi) */
-  async function search(f, { start = 0, rows = ST_PAGE_SIZE } = {}) {
+  async function search(f, { start = 0, rows = ST_PAGE_SIZE, force = false } = {}) {
     const t0 = Date.now();
-    const data = await query(f, { start, rows });
-    const out = data.rows.map(storicoRow).filter(Boolean);
+    const data = await query(f, { start, rows, force });
+    const base = arBase();
+    const out = data.rows.map((r) => storicoRow(r, base)).filter(Boolean);
     log(`storico: ${out.length} righe${data.total >= 0 ? " su " + data.total : ""} (${Date.now() - t0} ms)`);
     return { rows: out, total: data.total };
   }
@@ -462,7 +475,7 @@ export function makeStorico({ log = () => {}, request, centro = () => "" } = {})
           ["rows", 20], ["startrow", 0], ["count", "false"], ["cmdhash", m.attachHash], ["sqlcmd", "gspv_qviewallegati_ope"],
           ["w_TTCODICE", m.DTCODTIC || row.ttCodice], ["w_TASERIALE", m.DTSERIAL],
         ]);
-        const data = parseSqlData(await request("/servlet/SQLDataProviderServer", { method: "POST", body }));
+        const data = parseSqlData(await request("/servlet/SQLDataProviderServer", { method: "POST", body, warmPath: "/jsp/gspv_psearch.jsp" }));
         for (const a of (data && data.rows) || []) {
           const vfId = String(a.VFCODICEID || a.TACODFILE || "").trim();
           const vfAuth = String(a.VFAUTHCODE || "").trim();
@@ -494,7 +507,10 @@ export function makeStorico({ log = () => {}, request, centro = () => "" } = {})
 
   /** I movimenti di un ticket dalla sua scheda (vale per ogni ticket del portale, anche quelli recenti del Vecchio Cruscotto). */
   async function loadMoves(ttCodice) {
-    const html = await request(`/jsp/gspv_preview_ticket_frame_portlet.jsp?w_TTCODICE=${encodeURIComponent(ttCodice)}&OrderBy=${encodeURIComponent("DT__DATA ASC")}`, { method: "GET" });
+    const html = await request(
+      `/jsp/gspv_preview_ticket_frame_portlet.jsp?w_TTCODICE=${encodeURIComponent(ttCodice)}&OrderBy=${encodeURIComponent("DT__DATA ASC")}`,
+      { method: "GET", warmPath: "/jsp/gspv_psearch.jsp", isValid: (h) => /gspv_preview_ticket/.test(String(h || "")) },
+    );
     const moves = parsePreview(html);
     if (!moves.length && !/gspv_preview_ticket/.test(html)) {
       throw new StoricoError("Non riesco a leggere il ticket dallo Storico: apri l'Area Riservata, esegui l'accesso e riprova.");
@@ -510,7 +526,8 @@ export function makeStorico({ log = () => {}, request, centro = () => "" } = {})
     const num = ticketNumber(number);
     if (!num) return null;
     const data = await query(ticketLookupFilters({ number: num, date, clientCode }), { rows: 5, count: false });
-    return data.rows.map(storicoRow).filter(Boolean).find((r) => r.id === num) || null;
+    const base = arBase();
+    return data.rows.map((r) => storicoRow(r, base)).filter(Boolean).find((r) => r.id === num) || null;
   }
 
   async function loadTicket(id, { row = null } = {}) {

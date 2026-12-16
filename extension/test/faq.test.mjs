@@ -45,6 +45,12 @@ test("faq touch: ID, etichette e stati", () => {
   assert.equal(faqStatusInfo(2, "Pubblicato").tone, "pub");
   assert.equal(faqStatusInfo(1, "Pubblicato internamente").tone, "int");
   assert.equal(faqStatusInfo(0, "Non Pubblicato").tone, "draft");
+  assert.equal(faqStatusInfo("1", "", { byId: true }).tone, "pub");
+  assert.equal(faqStatusInfo("2", "", { byId: true }).tone, "int");
+  assert.equal(faqStatusInfo("3", "", { byId: true }).tone, "draft");
+  assert.equal(faqStatusInfo("1", "Published", { byId: true }).tone, "pub");
+  assert.equal(faqStatusInfo("2", "Published internally", { byId: true }).tone, "int");
+  assert.equal(faqStatusInfo("3", "Not Published", { byId: true }).tone, "draft");
 });
 
 test("faq touch: buildFaqConditions rispetta esattamente gli HAR di HD Touch (senza Categoria/Tags)", () => {
