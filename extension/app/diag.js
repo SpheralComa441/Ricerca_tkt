@@ -243,9 +243,33 @@ function probeSection(ctx, onDone) {
       await kvSet("caps", ctx.S.caps);
       // la configurazione appena letta aggiorna subito colonne e filtri
       if (res.config && Object.keys(res.config.mapping || {}).length) await ctx.reloadCalibration(true, res.config);
+      let arDiag = null;
+      if (ctx.ar && typeof ctx.ar.checkStatus === "function") {
+        const arStep = { name: "Area Riservata / Vecchio Cruscotto", ok: false, detail: "", ms: null };
+        res.steps.push(arStep);
+        draw(res.steps);
+        const tAr = Date.now();
+        try {
+          const st = await ctx.ar.checkStatus();
+          arStep.ms = Date.now() - tAr;
+          arStep.ok = st.connected === true;
+          arStep.detail = st.connected
+            ? `collegata (${st.mode || "direct"}${st.idCenSer ? ", centro " + st.idCenSer : ""}, area ${ctx.ar.state.pArea || "TICKOPEXXX"})`
+            : "non collegata o sessione scaduta (clicca «Collega Area Riservata»)";
+          arDiag = { connected: st.connected === true, mode: st.mode || null, origin: st.origin || ctx.ar.state.origin, idCenSer: st.idCenSer || ctx.ar.state.idCenSer || "", pArea: ctx.ar.state.pArea || "TICKOPEXXX" };
+        } catch (e) {
+          arStep.ms = Date.now() - tAr;
+          arStep.ok = false;
+          arStep.detail = e.message;
+          arDiag = { connected: false, error: e.message };
+        }
+        draw(res.steps);
+      }
       report = {
         ...res.report,
+        steps: res.steps,
         transport: ctx.hda && ctx.S.connected ? "ok" : "non connesso",
+        ar: arDiag,
         caps: ctx.S.caps,
         rules: Object.fromEntries(FILTER_DEFS.map((d) => { const r = ruleFor(d, ctx.S.calib); return [d.key, `${r.property} ${r.op}${r.wildcard ? " %…%" : ""}${r.extKey ? " [" + r.extKey + "]" : ""} (${r.source})`]; })),
         lookups: ctx.lookups ? ctx.lookups.sizes() : null,

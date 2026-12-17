@@ -550,4 +550,147 @@ test("ar: sicurezza SSO (extractZucchettiSsoForm, looksLikeArLogin) e completame
   assert.deepEqual([...bin.bytes], [0x25, 0x50, 0x44, 0x46, 0x2d]);
 });
 
+test("ar: con centro già salvato (PAOW) non accetta m_cID ospite su sessione scaduta e rileva redirect JS SSO con ReturnUrl", async () => {
+  const { looksLikeArLogin, makeAr } = await import("../lib/ar.js");
+
+  // Un redirect JS/meta verso sso.zucchetti.it che contiene sipv_psearch_infi.jsp nel ReturnUrl è comunque un login
+  assert.equal(
+    looksLikeArLogin(`<html><script>top.location.href='https://sso.zucchetti.it/login?ReturnUrl=/areariservata/jsp/sipv_psearch_infi.jsp';</script></html>`),
+    true,
+  );
+  assert.equal(
+    looksLikeArLogin(`<html><head><meta http-equiv="refresh" content="0;url=https://sso.zucchetti.it/idp/login?next=sipv_psearch_infi.jsp"></head></html>`),
+    true,
+  );
+
+  // Portlet rilascia un m_cID anche su sessione ospite/scaduta, ma sipv_psearch_infi.jsp e gspv_winf_search richiedono accesso
+  let portletCalls = 0;
+  const ar = makeAr({
+    fetch: async (url) => {
+      if (/portlet\.jsp$/.test(url)) {
+        portletCalls++;
+        return { ok: true, status: 200, url, text: async () => "this.splResults.m_cID='11111111111111111111111111111111';" };
+      }
+      if (url.includes("/jsp/sipv_psearch_infi.jsp") || url.includes("/jsp/gspv_psearch.jsp") || url.includes("/servlet/gspv_winf_search")) {
+        return {
+          ok: true,
+          status: 200,
+          url: "https://sso.zucchetti.it/idp/login",
+          text: async () => `<html><title>Accedi</title><form action="/login"><input type="password"></form></html>`,
+        };
+      }
+      return { ok: false, status: 404, url, text: async () => "" };
+    },
+  });
+  ar.setCentre("PAOW");
+
+  const st = await ar.checkStatus();
+  assert.equal(st.connected, false, "non deve dichiararsi collegato con un m_cID ospite");
+  assert.equal(ar.state.connected, false);
+  assert.equal(portletCalls, 0, "fermato prima della portlet quando la pagina protetta richiede login");
+});
+
+test("ar: con centro PAOW già in cache riscalda SSO all'avvio e su 0 risultati con sessione scaduta recupera o avvisa", async () => {
+  const { makeAr } = await import("../lib/ar.js");
+  const realJson = `<!-- Function return value:{"fields":["id","numtic","oggetto","testi","idcenser"],"data":[["000000008900099","8900099","Detassazione premi","Testo completo","PAOW"]],"maxResults":[210]}-->`;
+  const samlHtml = `<html><form method="POST" action="https://www.zucchetti.it/areariservata/sso"><input type="hidden" name="SAMLResponse" value="ok"></form></html>`;
+  const authFormHtml = `<select name='CentroServizi'><option value=''></option><option value='PAOW'>[HR] Paghe Infinity</option></select>`;
+
+  // Caso 1: all'avvio il centro PAOW è già salvato ma la sessione Area Riservata è fredda con SSO attivo →
+  //         discoverDirect deve comunque scaldare sipv_psearch_infi.jsp PRIMA della portlet, così m_cID è autenticato.
+  let ssoDone = false;
+  const arCold = makeAr({
+    fetch: async (url, init = {}) => {
+      if (url === "https://www.zucchetti.it/areariservata/sso" && init.method === "POST") {
+        ssoDone = true;
+        return { ok: true, status: 200, url: "https://www.zucchetti.it/areariservata/jsp/sipv_psearch_infi.jsp", text: async () => "<html><body>ZtVWeb</body></html>" };
+      }
+      if (url.includes("/jsp/sipv_psearch_infi.jsp")) {
+        return { ok: true, status: 200, url: ssoDone ? url : "https://sso.zucchetti.it/idp/saml", text: async () => (ssoDone ? "<html><body>ZtVWeb</body></html>" : samlHtml) };
+      }
+      if (url.includes("/servlet/gspv_winf_search")) {
+        return { ok: true, status: 200, url, text: async () => (ssoDone ? authFormHtml : "<html><input type='password'></html>") };
+      }
+      if (/portlet\.jsp$/.test(url)) {
+        const id = (ssoDone ? "b" : "a").repeat(32);
+        return { ok: true, status: 200, url, text: async () => `this.splResults.m_cID='${id}';` };
+      }
+      if (/spsl_fquery_mc$/.test(url)) {
+        const hasAuthMcid = String(init.body || "").includes("b".repeat(32));
+        return { ok: true, status: 200, url, text: async () => (hasAuthMcid ? realJson : `<!-- Function return value:{"fields":[],"data":[]}-->`) };
+      }
+      return { ok: false, status: 404, url, text: async () => "" };
+    },
+  });
+  arCold.setCentre("PAOW");
+  const coldRows = await arCold.search({ text: "detassazione" });
+  assert.equal(ssoDone, true, "deve completare lo SSO anche se PAOW è già noto");
+  assert.equal(coldRows.length, 1);
+  assert.equal(coldRows[0].id, "8900099");
+
+  // Caso 2: sessione scaduta a metà giornata ma SSO ancora valido → 0 righe attiva controllo, rinnovo SSO e nuovo tentativo
+  let authed = false;
+  const arMid = makeAr({
+    fetch: async (url, init = {}) => {
+      if (url === "https://www.zucchetti.it/areariservata/sso" && init.method === "POST") {
+        authed = true;
+        return { ok: true, status: 200, url: "https://www.zucchetti.it/areariservata/servlet/gspv_winf_search", text: async () => authFormHtml };
+      }
+      if (url.includes("/jsp/sipv_psearch_infi.jsp") || url.includes("/jsp/gspv_psearch.jsp")) {
+        return { ok: true, status: 200, url, text: async () => "<html><body>ZtVWeb</body></html>" };
+      }
+      if (url.includes("/servlet/gspv_winf_search")) {
+        if (!authed) return { ok: true, status: 200, url: "https://sso.zucchetti.it/idp/saml", text: async () => samlHtml };
+        return { ok: true, status: 200, url, text: async () => authFormHtml };
+      }
+      if (/portlet\.jsp$/.test(url)) {
+        const id = (authed ? "d" : "c").repeat(32);
+        return { ok: true, status: 200, url, text: async () => `this.splResults.m_cID='${id}';` };
+      }
+      if (/spsl_fquery_mc$/.test(url)) {
+        const hasAuthMcid = String(init.body || "").includes("d".repeat(32));
+        return { ok: true, status: 200, url, text: async () => (authed && hasAuthMcid ? realJson : `<!-- Function return value:{"fields":[],"data":[]}-->`) };
+      }
+      return { ok: false, status: 404, url, text: async () => "" };
+    },
+  });
+  arMid.setCentre("PAOW");
+  authed = true;
+  await arMid.checkStatus();
+  authed = false;
+  const recovered = await arMid.search({ text: "detassazione" });
+  assert.equal(recovered.length, 1, "dopo rinnovo SSO automatico deve ritentare e trovare il ticket");
+  assert.equal(recovered[0].id, "8900099");
+  assert.equal(arMid.state.connected, true);
+
+  // Caso B: sessione e SSO entrambi scaduti → segnala errore di sessione scaduta invece di 0 risultati silenziosi
+  let expired = false;
+  const arExpired = makeAr({
+    fetch: async (url) => {
+      if (url.includes("/jsp/sipv_psearch_infi.jsp") || url.includes("/jsp/gspv_psearch.jsp")) {
+        if (expired) return { ok: true, status: 200, url: "https://sso.zucchetti.it/login", text: async () => "<html><input type='password'></html>" };
+        return { ok: true, status: 200, url, text: async () => "<html><body>ZtVWeb</body></html>" };
+      }
+      if (url.includes("/servlet/gspv_winf_search")) {
+        if (expired) return { ok: true, status: 200, url: "https://sso.zucchetti.it/login", text: async () => "<html><input type='password'></html>" };
+        return { ok: true, status: 200, url, text: async () => authFormHtml };
+      }
+      if (/portlet\.jsp$/.test(url)) {
+        return { ok: true, status: 200, url, text: async () => `this.splResults.m_cID='${"e".repeat(32)}';` };
+      }
+      if (/spsl_fquery_mc$/.test(url)) {
+        return { ok: true, status: 200, url, text: async () => `<!-- Function return value:{"fields":[],"data":[]}-->` };
+      }
+      return { ok: false, status: 404, url, text: async () => "" };
+    },
+  });
+  arExpired.setCentre("PAOW");
+  await arExpired.checkStatus();
+  assert.equal(arExpired.state.connected, true);
+  expired = true;
+  await assert.rejects(() => arExpired.search({ text: "detassazione" }), /Sessione Area Riservata scaduta/);
+  assert.equal(arExpired.state.connected, false);
+});
+
+
 

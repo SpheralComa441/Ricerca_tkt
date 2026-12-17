@@ -615,9 +615,12 @@ export function looksLikeArLogin(html, res = null) {
   const head = s.slice(0, 20000);
   if (/<input[^>]+type\s*=\s*["']?password\b/i.test(head)) return true;
   if (/<form[^>]+(?:login|logon|signin|j_security_check|autentic)/i.test(head)) return true;
-  if (/Function return value:\s*\{|splResults\.m_cID|ZtVWeb|gspv_|sipv_|spsl_|gspl_|name=['"]CentroServizi['"]/i.test(head)) return false;
+  if (/(?:top|parent|window)\.location(?:\.href)?\s*=\s*['"][^'"]*(?:sso\.zucchetti\.it|\/(?:login|logon|signin|autentic|cplogin))/i.test(head)) return true;
+  if (/<meta[^>]+http-equiv\s*=\s*['"]?refresh['"]?[^>]+url\s*=\s*[^'">]*(?:sso\.zucchetti\.it|\/(?:login|logon|signin|autentic|cplogin))/i.test(head)) return true;
+  if (/Function return value:\s*\{|name=['"]CentroServizi['"]/i.test(head)) return false;
+  if (/<(?:!doctype\s+html|html|body)\b/i.test(head) && /\b(?:sessione\s+scaduta|session\s+expired|effettuare\s+l['’]accesso|effettuare\s+il\s+login|accesso\s+negato|non\s+autorizzato|utente\s+non\s+autenticato)\b/i.test(head)) return true;
+  if (/splResults\.m_cID|ZtVWeb|gspv_|sipv_|spsl_|gspl_/i.test(head)) return false;
   if (/<title[^>]*>[^<]*(?:login|accedi|autenticazione|sign\s*in)/i.test(head)) return true;
-  if (/<(?:!doctype\s+html|html|body)\b/i.test(head) && /\b(?:sessione\s+scaduta|session\s+expired|effettuare\s+l['’]accesso|non\s+autorizzato)\b/i.test(head)) return true;
   if (head.length < 400 && /<(?:!doctype\s+html|html|body)\b/i.test(head) && /\b(?:login|accedi)\b/i.test(head)) return true;
   return false;
 }
@@ -748,14 +751,19 @@ export function makeAr(opts = {}) {
     }
   }
 
+  const AUTH_VERIFY_TTL_MS = 3 * 60 * 1000;
+  let lastAuthVerifiedAt = 0;
+
   async function fetchWithSsoFollow(url, init = {}) {
     let curUrl = url;
+    let ssoFollowed = false;
     let r = await fetchImpl(curUrl, { credentials: "include", cache: "no-store", ...init });
     let text = await readRespText(r);
     for (let hop = 0; hop < 2; hop++) {
       if (!r || !r.ok) break;
       const form = extractZucchettiSsoForm(text, (r && r.url) || curUrl);
       if (!form) break;
+      ssoFollowed = true;
       try {
         log(`area riservata: completamento transito SSO (${new URL(form.action).host})`);
       } catch {
@@ -772,23 +780,29 @@ export function makeAr(opts = {}) {
       text = await readRespText(r);
     }
     adoptResponseOrigin(r);
-    return { r, text };
+    return { r, text, ssoFollowed };
   }
 
   const warmInFlight = new Map();
   async function warmDirectSession(preferPath = "/jsp/sipv_psearch_infi.jsp", { readAll = false } = {}) {
-    if (!fetchImpl || !canDirect) return { ok: false };
+    if (!fetchImpl || !canDirect) return { ok: false, sawLogin: false, ssoFollowed: false };
     const key = `${preferPath}:${readAll ? 1 : 0}`;
     if (warmInFlight.has(key)) return warmInFlight.get(key);
     const promise = (async () => {
       const alt = preferPath === "/jsp/gspv_psearch.jsp" ? "/jsp/sipv_psearch_infi.jsp" : "/jsp/gspv_psearch.jsp";
       const pages = [preferPath, alt];
       let warmed = false;
+      let sawLogin = false;
+      let anySso = false;
       for (const p of pages) {
         try {
-          const { r, text } = await fetchWithSsoFollow(`${arBase()}${p}`);
+          const { r, text, ssoFollowed } = await fetchWithSsoFollow(`${arBase()}${p}`);
+          if (ssoFollowed) anySso = true;
           if (!r || !r.ok) continue;
-          if (looksLikeArLogin(text, r)) continue;
+          if (looksLikeArLogin(text, r)) {
+            sawLogin = true;
+            continue;
+          }
           warmed = true;
           const info = extractMcidFromHtml(text);
           if (info.idCenSer) state.idCenSer = info.idCenSer;
@@ -799,13 +813,43 @@ export function makeAr(opts = {}) {
           /* */
         }
       }
-      return { ok: warmed };
+      return { ok: warmed, sawLogin, ssoFollowed: anySso };
     })();
     warmInFlight.set(key, promise);
     try {
       return await promise;
     } finally {
       warmInFlight.delete(key);
+    }
+  }
+
+  /**
+   * Verifica che la sessione diretta sull'Area Riservata sia effettivamente autenticata come operatore
+   * (non una sessione anonima/ospite che su spsl_wsolrresultsgrid_portlet.jsp ottiene comunque un m_cID
+   * ma su spsl_fquery_mc restituisce silenziosamente 0 risultati).
+   * Ritorna `{ status: "auth" | "unauth" | "unknown", refreshed: boolean, centre: string }`.
+   */
+  async function checkDirectOperatorSession() {
+    if (!fetchImpl || !canDirect) return { status: "unknown", refreshed: false, centre: "" };
+    try {
+      const { r, text, ssoFollowed } = await fetchWithSsoFollow(`${arBase()}/servlet/gspv_winf_search?m_cDecoration=none`);
+      if (!r || r.status === 404 || r.status >= 500) return { status: "unknown", refreshed: ssoFollowed, centre: "" };
+      if (r.status === 401 || r.status === 403 || looksLikeArLogin(text, r)) {
+        return { status: "unauth", refreshed: ssoFollowed, centre: "" };
+      }
+      const centre = extractCentreFromForm(text);
+      if (centre || (/gspv_winf_search|DeclareWVs/i.test(text) && !looksLikeArLogin(text, r))) {
+        if (centre && !state.idCenSer) state.idCenSer = centre;
+        lastAuthVerifiedAt = Date.now();
+        return { status: "auth", refreshed: ssoFollowed, centre };
+      }
+      // Risposta HTML non vuota (>200 caratteri) senza il modulo operatori gspv_winf_search: sessione ospite/scaduta
+      if (r.ok && text.trim().length > 200) {
+        return { status: "unauth", refreshed: ssoFollowed, centre: "" };
+      }
+      return { status: "unknown", refreshed: ssoFollowed, centre: "" };
+    } catch {
+      return { status: "unknown", refreshed: false, centre: "" };
     }
   }
 
@@ -846,20 +890,30 @@ export function makeAr(opts = {}) {
 
   async function discoverDirect() {
     if (!fetchImpl || !canDirect) return false;
-    // 1. La chiamata POST a spsl_wsolrresultsgrid_portlet.jsp con clientsideinclusion=true
-    //    inizializza la portlet in sessione e restituisce `this.splResults.m_cID='...'`
-    const first = await discoverPortlets();
-    // 2. Legge anche la pagina contenitore per eventuale w_IdCenSer / w_pArea e per inizializzare
-    //    la sessione (JSESSIONID / redirect SSO *.zucchetti.it) se la sessione era fredda.
-    let warmed = false;
-    if (!state.idCenSer || !state.mcid) {
-      const w = await warmDirectSession("/jsp/sipv_psearch_infi.jsp", { readAll: !state.idCenSer || !state.mcid });
-      warmed = w.ok;
+    // 1. Scalda e verifica SEMPRE la sessione sulla pagina protetta prima della portlet:
+    //    la portlet spsl_wsolrresultsgrid_portlet.jsp rilascia un m_cID anche su sessione ospite/scaduta
+    //    (che poi restituisce 0 ticket su spsl_fquery_mc). Passando prima da sipv_psearch_infi.jsp
+    //    completiamo eventuale transito SSO *.zucchetti.it o rileviamo subito il login scaduto.
+    const w = await warmDirectSession("/jsp/sipv_psearch_infi.jsp", { readAll: !state.idCenSer });
+    if (!w.ok && w.sawLogin) {
+      state.mcid = null;
+      state.connected = false;
+      directFailedAt = Date.now();
+      log(`vecchio cruscotto diretto non riuscito (sessione scaduta / accesso richiesto, ${state.origin})`);
+      return false;
     }
-    // 3. Se la portlet aveva fallito su sessione fredda ma la pagina contenitore ha risposto, riprova la portlet
-    if (!state.mcid && warmed) {
-      await discoverPortlets();
+    // 2. Verifica che la sessione diretta sia davvero autenticata come operatore (non ospite)
+    const auth = await checkDirectOperatorSession();
+    if (auth.status === "unauth") {
+      state.mcid = null;
+      state.connected = false;
+      directFailedAt = Date.now();
+      log(`vecchio cruscotto diretto non riuscito (sessione Area Riservata non autenticata, ${state.origin})`);
+      return false;
     }
+    // 3. Ottiene m_cID dalla portlet sulla sessione appena autenticata/verificata
+    if (auth.refreshed || w.ssoFollowed) state.mcid = null;
+    const first = state.mcid ? { ok: true, lastStatus: 200, sawLogin: false } : await discoverPortlets();
     if (state.mcid) {
       state.connected = true;
       directFailedAt = 0;
@@ -879,8 +933,10 @@ export function makeAr(opts = {}) {
       if (res.pArea) state.pArea = res.pArea;
       if (res.idCenSer) state.idCenSer = res.idCenSer;
       state.connected = true;
+      lastAuthVerifiedAt = Date.now();
       return { connected: true, mode: "tab", idCenSer: state.idCenSer, origin: state.origin };
     }
+    state.mcid = null;
     if (await discoverDirect()) {
       return { connected: true, mode: "direct", idCenSer: state.idCenSer, origin: state.origin };
     }
@@ -901,6 +957,7 @@ export function makeAr(opts = {}) {
       if (viaTab.idCenSer) state.idCenSer = viaTab.idCenSer;
       state.connected = true;
       directFailedAt = 0;
+      lastAuthVerifiedAt = Date.now();
       return { text: viaTab.text, via: "scheda" };
     }
 
@@ -953,12 +1010,53 @@ export function makeAr(opts = {}) {
   async function rawQuery(query, info = {}) {
     if (!query) return [];
     const t0 = Date.now();
-    const { text, via } = await solrText(query);
-    const json = extractArJson(text);
-    const rows = parseArResponse(json || text, state.origin);
+    let { text, via } = await solrText(query);
+    let json = extractArJson(text);
+    let rows = parseArResponse(json || text, state.origin);
+
+    // Su sessione diretta scaduta a metà giornata, spsl_fquery_mc può rispondere 200 con JSON valido ma 0 righe.
+    // Se non abbiamo verificato l'autenticazione di recente (o il payload è privo di fields / contiene errori),
+    // controlliamo subito la sessione operatore: se SSO la rinnova ritentiamo la ricerca, altrimenti segnaliamo lo scadere.
+    const emptySchema = !json || !Array.isArray(json.fields) || !json.fields.length || Boolean(json.error || json.errMsg);
+    if (!rows.length && via === "direct" && (emptySchema || !lastAuthVerifiedAt || Date.now() - lastAuthVerifiedAt > AUTH_VERIFY_TTL_MS)) {
+      let auth = await checkDirectOperatorSession();
+      let refreshed = auth.refreshed;
+      if (auth.status === "unauth") {
+        // Prova un ultimo riscaldamento SSO tramite sipv_psearch_infi.jsp
+        const w = await warmDirectSession("/jsp/sipv_psearch_infi.jsp", { readAll: false });
+        if (w.ok) {
+          auth = await checkDirectOperatorSession();
+          if (auth.status === "auth") refreshed = true;
+        }
+      }
+      if (auth.status === "unauth") {
+        state.mcid = null;
+        state.connected = false;
+        directFailedAt = Date.now();
+        log(`vecchio cruscotto: sessione Area Riservata scaduta (0 risultati ignorati, ${Date.now() - t0} ms, direct)`);
+        throw new Error("Sessione Area Riservata scaduta: clicca «Collega Area Riservata», esegui l'accesso e riprova.");
+      }
+      if (refreshed || (emptySchema && auth.status === "auth")) {
+        state.mcid = null;
+        await discoverPortlets();
+        if (state.mcid) {
+          ({ text, via } = await solrText(query));
+          json = extractArJson(text);
+          rows = parseArResponse(json || text, state.origin);
+        }
+      }
+    }
+
+    if (rows.length > 0) lastAuthVerifiedAt = Date.now();
     info.max = Number(json && Array.isArray(json.maxResults) ? json.maxResults[0] : 0) || 0;
     info.raw = rows.length;
-    log(`vecchio cruscotto: ${rows.length} risultati (${Date.now() - t0} ms, ${via})`);
+    if (!rows.length && json && typeof json === "object") {
+      const nFields = Array.isArray(json.fields) ? json.fields.length : 0;
+      const nData = Array.isArray(json.data) ? json.data.length : 0;
+      log(`vecchio cruscotto: 0 risultati (${Date.now() - t0} ms, ${via}, area=${state.pArea || "TICKOPEXXX"}, campi=${nFields}, data=${nData}, max=${info.max})`);
+    } else {
+      log(`vecchio cruscotto: ${rows.length} risultati (${Date.now() - t0} ms, ${via})`);
+    }
     return rows;
   }
 
