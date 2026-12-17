@@ -5,6 +5,7 @@
 // risposte reali dell'elenco "All tickets" (vista Default) del 07/11/2026.
 
 import { parseMsDate } from "./util.js";
+import { statusInfo, PRIORITIES, TICKET_TYPES } from "./statuses.js";
 
 const FIELDS = {
   id: { re: /^ID$/, fb: "c23" },
@@ -87,3 +88,52 @@ export function makeRowReader(mapping) {
   }
   return { read, alias, sortAlias: (field) => alias[field] || null };
 }
+
+/**
+ * Converte un record dell'entità Incident (da WSC/Projection o WSC/Get) in una riga normalizzata
+ * compatibile con ListData/Incidents, usata come fallback diretto quando la ricerca/apertura per ID
+ * non riceve righe dall'elenco (es. ticket fuori dominio o vista filtrata).
+ */
+export function rowFromIncident(rec, resolved = {}) {
+  if (!rec || typeof rec !== "object") return null;
+  const id = String(rec.ID || "").trim();
+  if (!id) return null;
+  const statusId = rec.TicketStatusID || null;
+  const typeId = rec.TicketTypeID || null;
+  const priorityId = rec.TicketPriorityID || null;
+  const assignedId = rec.AssignedUserOrGroupID || rec.AssignedUserID || rec.AssignedUserGroupID || null;
+  return {
+    id,
+    subject: rec.Subject || null,
+    problem: rec.Problem || null,
+    solution: rec.Solution || null,
+    statusId,
+    statusText: statusId ? statusInfo(statusId).label : null,
+    typeId,
+    typeText: (typeId && TICKET_TYPES[typeId]) || typeId || null,
+    priorityText: (priorityId && PRIORITIES[priorityId]) || priorityId || null,
+    date: parseMsDate(rec.Date),
+    lastChange: parseMsDate(rec.LastChange),
+    closureDate: parseMsDate(rec.ClosureDate),
+    nextExpiration: parseMsDate(rec.NextExpirationDate),
+    accountId: rec.AccountID || null,
+    account: resolved.account || rec["Account.CompanyName"] || null,
+    customerCode: resolved.customerCode || rec["Account.AccountCode"] || null,
+    contact: resolved.contact || [rec["Contact.FirstName"], rec["Contact.LastName"]].filter(Boolean).join(" ") || "",
+    ownerGroupId: rec.OwnerUserGroupID || null,
+    ownerGroup: resolved.ownerGroup || rec["OwnerUserGroup.Description"] || null,
+    ownerUserId: rec.OwnerUserID || null,
+    ownerUser: resolved.ownerUser || rec["OwnerUser.FullName"] || null,
+    assignedGroupId: rec.AssignedUserGroupID || null,
+    assignedGroup: resolved.assignedGroup || rec["AssignedUserGroup.Description"] || null,
+    assignedId,
+    assigned: resolved.assigned || rec["AssignedUser.FullName"] || resolved.assignedGroup || null,
+    catalog: rec.CTITMDESC || null,
+    service: resolved.service || null,
+    supplier: null,
+    classCli: rec.CLASSCLI || null,
+    sla: null,
+    raw: rec,
+  };
+}
+

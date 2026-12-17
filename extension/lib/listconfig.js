@@ -164,3 +164,38 @@ export function parseListConfig(src) {
     viewId: (/"ViewID":"([^"]+)"/.exec(src) || [])[1] || null,
   };
 }
+
+/**
+ * Vero se i parametri URL di /WSCView/List?Entity=Incidents appartengono all'elenco principale (vista Default)
+ * e non a una sotto-vista contestuale (es. ChildTickets, ticket collegati o anteprime nel dettaglio).
+ */
+export function isMainIncidentsListParams(params) {
+  if (!params || typeof params !== "object") return false;
+  const entries = Object.entries(params);
+  const get = (name) => {
+    const hit = entries.find(([k]) => k.toLowerCase() === name.toLowerCase());
+    return hit ? String(hit[1] ?? "").trim() : "";
+  };
+  const entity = get("Entity");
+  if (entity && entity.toLowerCase() !== "incidents") return false;
+  const viewId = get("ViewID");
+  if (viewId && viewId.toLowerCase() !== "default") return false;
+  for (const bad of ["_Context", "Filter", "ObjectID", "ParentObjectID", "SourceObjectTypes", "TargetObjectTypes", "ObjectRelationTypes", "ShowPreview"]) {
+    if (get(bad)) return false;
+  }
+  return true;
+}
+
+/**
+ * Verifica che la configurazione letta da WSCView/List?Entity=Incidents corrisponda davvero
+ * all'elenco principale completo (vista Default) e non a una sotto-vista ridotta (es. 7 colonne),
+ * i cui alias c0..cN non combacerebbero con ListData/Incidents (ViewID=Default) rompendo ordinamento e lettura.
+ */
+export function isValidIncidentsListConfig(cfg) {
+  if (!cfg || !cfg.mapping || typeof cfg.mapping !== "object") return false;
+  if (cfg.viewId && String(cfg.viewId).toLowerCase() !== "default") return false;
+  const exprs = Object.values(cfg.mapping);
+  if (exprs.length < 15) return false;
+  return exprs.includes("ID") && exprs.includes("Date") && exprs.includes("Subject") && exprs.includes("LastChange");
+}
+

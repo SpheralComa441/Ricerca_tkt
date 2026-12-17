@@ -3,7 +3,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
-import { normalizeItem, buildTimeline, timelineText, formatTicketTxt, ticketTxtFilename, loadTicket, CONV_ALIAS, CONV_COLUMNS, CONV_COLUMNS_CORE } from "../lib/ticket.js";
+import { normalizeItem, buildTimeline, timelineText, formatTicketTxt, ticketTxtFilename, loadTicket, fetchIncidentRow, CONV_ALIAS, CONV_COLUMNS, CONV_COLUMNS_CORE } from "../lib/ticket.js";
 
 const D = (iso) => `/Date(${new Date(iso).getTime()})/`;
 
@@ -361,6 +361,85 @@ test("normalizeItem: BrainBusiness (#BB#) con ContactID/AccountID è cliente ver
   assert.equal(op.role, "operator");
   assert.equal(op.author, "VARRIALE MARIANGELA");
 });
+
+test("fetchIncidentRow: legge il ticket direttamente via Projection/Get risolvendo etichette da lookups e getObject", async () => {
+  const hda = {
+    async projection(entity, conds) {
+      assert.equal(entity, "Incident");
+      assert.equal(conds[0].value, "12027823Z");
+      return [{
+        ID: "12027823Z",
+        Subject: "copia integrale rapporto di lavoro",
+        Problem: "Richiesta test",
+        TicketStatusID: "Z5C",
+        TicketTypeID: "T10Z",
+        TicketPriorityID: "P4",
+        Date: D("2026-12-03T12:31:00"),
+        LastChange: D("2026-12-14T16:00:00"),
+        AccountID: "C245317X",
+        ContactID: "C8461X",
+        OwnerUserGroupID: "G10663HR",
+        OwnerUserID: "P2430X",
+        AssignedUserID: "P2430X",
+        CTITMDESC: "HR > Paghe > Paghe Infinity",
+        CLASSCLI: "Infinity Business Partner",
+      }];
+    },
+    async getObject(coll, id) {
+      if (coll === "Accounts" && id === "C245317X") return { CompanyName: "HRZ S.P.A.", AccountCode: "122143" };
+      if (coll === "Contacts" && id === "C8461X") return { FirstName: "ALBERTO", LastName: "ZAMBELLI" };
+      return null;
+    },
+  };
+  const lookups = {
+    label(kind, id) {
+      if (kind === "groups" && id === "G10663HR") return "Paghe Infinity - Paghe Web P";
+      if (kind === "users" && id === "P2430X") return "OPERATORE TEST";
+      return null;
+    },
+  };
+  const row = await fetchIncidentRow(hda, "12027823Z", { lookups });
+  assert.equal(row.id, "12027823Z");
+  assert.equal(row.account, "HRZ S.P.A.");
+  assert.equal(row.customerCode, "122143");
+  assert.equal(row.contact, "ALBERTO ZAMBELLI");
+  assert.equal(row.ownerGroup, "Paghe Infinity - Paghe Web P");
+  assert.equal(row.assigned, "OPERATORE TEST");
+  assert.equal(row.statusText, "Assegnato");
+});
+
+test("loadTicket: se ListData con Domain torna 0 righe, riprova senza Domain e sintetizza la riga da Incident", async () => {
+  const listCalls = [];
+  const hda = {
+    async listData(coll, opts) {
+      if (coll === "Incidents") {
+        listCalls.push(opts.conditions);
+        return { rows: [], total: 0 };
+      }
+      return { rows: [], total: 0 };
+    },
+    async projection(entity) {
+      if (entity === "Incident") {
+        return [{ ID: "12027823Z", Subject: "Ticket fuori dominio", Problem: "Dettaglio", TicketStatusID: "Z5C", Date: D("2026-12-03T12:31:00") }];
+      }
+      return [];
+    },
+  };
+  const condWithDomain = (id) => [
+    { property: "id", value: "1", op: "eq", extKey: "TICKETDOMAIN", id: "Domain" },
+    { property: "ID", value: id, op: "eq", id: "ID" },
+  ];
+  const full = await loadTicket(hda, "12027823Z", { rowReader, conditionsFor: condWithDomain, caps: {} });
+  assert.equal(listCalls.length, 2, "prima con Domain, poi retry senza Domain");
+  assert.equal(listCalls[0].length, 2);
+  assert.equal(listCalls[1].length, 1);
+  assert.equal(listCalls[1][0].property, "ID");
+  assert.equal(full.id, "12027823Z");
+  assert.equal(full.row.id, "12027823Z");
+  assert.equal(full.row.subject, "Ticket fuori dominio");
+  assert.equal(full.row.statusText, "Assegnato");
+});
+
 
 
 

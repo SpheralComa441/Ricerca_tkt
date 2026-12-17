@@ -123,7 +123,9 @@ export function ruleFor(def, calib = {}) {
   if (learned) {
     rule.property = learned.property;
     if (!isWildcardText) rule.op = learned.op;
-    rule.extKey = learned.extKey ?? rule.extKey;
+    // I filtri verificati dell'elenco "All tickets" senza extKey (es. OwnerUserID, AccountID, AssignedUserOrGroupID)
+    // non devono ereditare extKey speciali catturati da viste secondarie di Touch (es. FORWARDEDTICKET, ZUCCHETTI_SEARCH).
+    if (learned.extKey && (!def.verified || def.extKey)) rule.extKey = learned.extKey;
     rule.sample = learned.value;
     rule.source = "appreso da Touch";
   }

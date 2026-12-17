@@ -4,8 +4,8 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 
 import { parseMsDate, ticketIdFrom, ticketIdVariants, ticketNumber, displayTicketNumber, isLegacyTicketNumber, isTouchNativeId, ticketMergeKey, tokens, queryTerms, matchesAllTokens, norm, csvCell, fmtDate } from "../lib/util.js";
-import { parseListConfig } from "../lib/listconfig.js";
-import { makeRowReader } from "../lib/rows.js";
+import { parseListConfig, isMainIncidentsListParams, isValidIncidentsListConfig } from "../lib/listconfig.js";
+import { makeRowReader, rowFromIncident } from "../lib/rows.js";
 import { buildConditions, emptyFilters, formatDateValue, learnFromConditions, ruleFor, DEF, describeFilters, filterPayload, pickCalibrationSample, isUnconstrained, hasNarrowingFilter, primaryTerm } from "../lib/filters.js";
 import { htmlToText, splitQuoted, linkifyParts, decodeEntities, unescapeIfEscapedHtml, cleanText } from "../lib/richtext.js";
 import { makeTransport, AuthError, HdaError, formBody, abortable } from "../lib/transport.js";
@@ -1219,4 +1219,80 @@ test("immagini incollate: classificazione sicura, escape HTML con img, sniffing 
     assert.deepEqual(got.bytes, pngBytes);
   }
 });
+
+test("isMainIncidentsListParams e isValidIncidentsListConfig: scartano sotto-viste ridotte (es. ChildTickets a 7 colonne)", () => {
+  assert.equal(isMainIncidentsListParams({ Entity: "Incidents" }), true);
+  assert.equal(isMainIncidentsListParams({ Entity: "Incidents", ViewID: "Default" }), true);
+  assert.equal(isMainIncidentsListParams({ Entity: "Incidents", ViewID: "ChildTickets" }), false);
+  assert.equal(isMainIncidentsListParams({ Entity: "Incidents", _Context: '{"ContextObject":"Incidents"}' }), false);
+  assert.equal(isMainIncidentsListParams({ Entity: "Incidents", Filter: '[{"property":"ParentTicketID"}]' }), false);
+  assert.equal(isMainIncidentsListParams({ Entity: "KBArticles" }), false);
+
+  // Sotto-vista a 7 colonne come quella catturata nel bug di produzione
+  const smallMapping = { c0: "ID", c1: "Subject", c2: "Date", c3: "LastChange", c4: "TicketStatusID", c5: "Account.CompanyName", c6: "OwnerUserGroup" };
+  assert.equal(isValidIncidentsListConfig({ viewId: "Default", mapping: smallMapping }), false);
+  // Vista completa Default (almeno 15 colonne con ID, Date, Subject, LastChange)
+  const fullMapping = {
+    ...smallMapping,
+    c7: "Problem", c8: "Solution", c9: "TicketPriority", c10: "TicketTypeID", c11: "OwnerUserID",
+    c12: "AssignedUserID", c13: "Contact.FirstName", c14: "Contact.LastName", c15: "CTITMDESC",
+  };
+  assert.equal(isValidIncidentsListConfig({ viewId: "Default", mapping: fullMapping }), true);
+  assert.equal(isValidIncidentsListConfig({ viewId: "ChildTickets", mapping: fullMapping }), false);
+  const noDateMapping = { ...fullMapping };
+  delete noDateMapping.c2;
+  assert.equal(isValidIncidentsListConfig({ viewId: "Default", mapping: noDateMapping }), false);
+});
+
+test("rowFromIncident: normalizza un record Incident diretto (anche con stato Z5C Assegnato e OPTK true)", () => {
+  const row = rowFromIncident(
+    {
+      ID: "12027823Z",
+      Subject: "copia integrale rapporto di lavoro",
+      Problem: "ciao abbiamo rilevato un problema",
+      TicketStatusID: "Z5C",
+      TicketTypeID: "T10Z",
+      TicketPriorityID: "P4",
+      Date: "/Date(1796297491597)/",
+      LastChange: "/Date(1797262073730)/",
+      AccountID: "C245317X",
+      OwnerUserGroupID: "G10663HR",
+      OwnerUserID: "P2430X",
+      AssignedUserID: "P2430X",
+      CTITMDESC: "HR > Paghe > Paghe Infinity",
+      CLASSCLI: "Infinity Business Partner",
+      OPTK: true,
+    },
+    { account: "HRZ S.P.A.", customerCode: "122143", contact: "ALBERTO ZAMBELLI", ownerGroup: "Paghe Infinity", ownerUser: "OPERATORE TEST", assigned: "OPERATORE TEST" },
+  );
+  assert.equal(row.id, "12027823Z");
+  assert.equal(row.statusId, "Z5C");
+  assert.equal(row.statusText, "Assegnato");
+  assert.equal(row.typeText, "Informazione");
+  assert.equal(row.priorityText, "P4 - Bassa");
+  assert.equal(row.account, "HRZ S.P.A.");
+  assert.equal(row.customerCode, "122143");
+  assert.equal(row.contact, "ALBERTO ZAMBELLI");
+  assert.equal(row.ownerGroup, "Paghe Infinity");
+  assert.equal(row.assigned, "OPERATORE TEST");
+  assert.equal(row.catalog, "HR > Paghe > Paghe Infinity");
+  assert.equal(row.classCli, "Infinity Business Partner");
+  assert.ok(row.date instanceof Date);
+  assert.ok(row.lastChange instanceof Date);
+});
+
+test("ruleFor: filtri verificati senza extKey non ereditano extKey speciali di viste secondarie (es. FORWARDEDTICKET)", () => {
+  const learned = {
+    OwnerUserID: { property: "OwnerUserID", op: "eq", extKey: "FORWARDEDTICKET", value: "P2430X" },
+    AssignedUserOrGroupFilter: { property: "AssignedUserOrGroupID", op: "eq", extKey: "ASSIGNEDUSER_NORMAL_VISIBILITY", value: "P2430X" },
+    FullText: { property: "FullText", op: "eq", extKey: "INCLUDECONVERSATIONITEM", value: "prova" },
+  };
+  const ownerRule = ruleFor(DEF.ownerUsers, { learned });
+  assert.equal(ownerRule.extKey, undefined);
+  const assignedRule = ruleFor(DEF.assigned, { learned });
+  assert.equal(assignedRule.extKey, undefined);
+  const textRule = ruleFor(DEF.text, { learned });
+  assert.equal(textRule.extKey, "INCLUDECONVERSATIONITEM");
+});
+
 

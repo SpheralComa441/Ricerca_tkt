@@ -242,7 +242,7 @@ function probeSection(ctx, onDone) {
       }
       await kvSet("caps", ctx.S.caps);
       // la configurazione appena letta aggiorna subito colonne e filtri
-      if (res.config && Object.keys(res.config.mapping || {}).length) await ctx.reloadCalibration(true);
+      if (res.config && Object.keys(res.config.mapping || {}).length) await ctx.reloadCalibration(true, res.config);
       report = {
         ...res.report,
         transport: ctx.hda && ctx.S.connected ? "ok" : "non connesso",

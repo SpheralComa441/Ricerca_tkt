@@ -391,4 +391,37 @@ test("lookups.resolveUserGroups: risolve reparto via Projection e fallback GetOb
   assert.deepEqual(res2, res);
 });
 
+test("searchParticipatingGroups: se il portale rifiuta la colonna di ordinamento, riprova senza sort e restituisce i risultati", async () => {
+  const rowReader = makeRowReader(null);
+  const kv = memKv();
+  const sortsTried = [];
+  const hda = {
+    async projection() { return []; },
+    async listData(_col, { conditions = [], sort = [] }) {
+      sortsTried.push(sort);
+      if (sort && sort.length && sort[0].property === "c2") {
+        throw new Error("Il portale ha rifiutato la richiesta: L'ordinamento richiesto non è disponibile, cambiare la colonna di ordinamento oppure resettare la griglia.");
+      }
+      const ownerC = conditions.find((c) => c.property === "OwnerUserGroupID");
+      if (!ownerC) return { rows: [], total: 0 };
+      return { rows: [{ c23: "901Z", c45: "Ticket recuperato", c37: "G100" }], total: 1 };
+    },
+  };
+  const lookups = makeLookups(hda, kv);
+  const res = await searchParticipatingGroups(hda, {
+    filters: { ...emptyFilters(), participatingGroups: [{ id: "G100", label: "Paghe" }] },
+    size: 50,
+    fetchLimit: 50,
+    sort: [{ property: "c2", direction: "DESC" }],
+    readRawRows: (rows) => rows.map((r) => rowReader.read(r)),
+    verifyRows: async (rows) => rows,
+    lookups,
+    caps: {},
+  });
+  assert.deepEqual(res.rows.map((r) => r.id), ["901Z"]);
+  assert.ok(sortsTried.some((s) => s.length === 1 && s[0].property === "c2"));
+  assert.ok(sortsTried.some((s) => s.length === 0));
+});
+
+
 

@@ -6,6 +6,7 @@
 //    impara proprietà, operatori e formato dei valori di ogni filtro senza doverli indovinare.
 
 import { learnFromConditions } from "./lib/filters.js";
+import { isMainIncidentsListParams } from "./lib/listconfig.js";
 import { NATIVE_HOST_NAME, checkRemoteUpdate, downloadRemoteZipBase64 } from "./lib/updater.js";
 
 const APP_URL = chrome.runtime.getURL("app/index.html");
@@ -420,7 +421,9 @@ chrome.webRequest.onBeforeRequest.addListener(
     }
     if (/\/HDAPortal\/WSCView\/List$/.test(u.pathname) && u.searchParams.get("Entity") === "Incidents") {
       const params = Object.fromEntries([...u.searchParams].filter(([k]) => !/^(_dc|_pl)$/.test(k)));
-      chrome.storage.local.set({ touchIncidentsListParams: params });
+      if (isMainIncidentsListParams(params)) {
+        chrome.storage.local.set({ touchIncidentsListParams: params });
+      }
     }
   },
   { urls: ["https://zucchetti.support/HDAPortal/WSCView/ListData/*", "https://zucchetti.support/HDAPortal/WSCView/List*"] },

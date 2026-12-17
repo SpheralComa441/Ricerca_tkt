@@ -16,9 +16,10 @@ import { makeStorico, emptyStoricoFilters, hasStoricoFilter, enrichArTicket, mov
 import { makeKb, emptyKbFilters, hasKbFilter, kbCodeFrom, kbLabel, isKbId, kbStatusInfo } from "../lib/kb.js";
 import { makeFaq, emptyFaqFilters, hasFaqFilter, faqLabel, isFaqId, faqStatusInfo } from "../lib/faq.js";
 import { makeRowReader } from "../lib/rows.js";
+import { isMainIncidentsListParams, isValidIncidentsListConfig } from "../lib/listconfig.js";
 import { emptyFilters, buildConditions, describeFilters, DOMAIN_CONDITION, OPEN_STATUS_IDS, isUnconstrained, hasNarrowingFilter, primaryTerm, wildcardText } from "../lib/filters.js";
 import { statusInfo, mergePortalStatuses } from "../lib/statuses.js";
-import { loadTicket } from "../lib/ticket.js";
+import { loadTicket, fetchIncidentRow } from "../lib/ticket.js";
 import { searchParticipatingGroups } from "../lib/participating.js";
 import {
   saveTicket, getTicket, searchArchive, archivedMap, archiveInfo, kvGet, kvSet, onKvChange, reviveRow,
@@ -267,6 +268,52 @@ function sortSpec() {
   return [{ property: rowReader.sortAlias(s.field) || s.fb, direction: S.sort.key === "relevance" ? "DESC" : S.sort.dir }];
 }
 
+function fallbackSortSpec() {
+  const s = SORTS[S.sort.key] || SORTS.date;
+  return [{ property: s.fb, direction: S.sort.key === "relevance" ? "DESC" : S.sort.dir }];
+}
+
+function isSortError(e) {
+  return /ordinamento.*non.*disponibile|cambiare la colonna di ordinamento|sort.*not.*available|invalid.*sort/i.test(String((e && e.message) || ""));
+}
+
+let healingSortCfg = false;
+/**
+ * Interrogazione ListData/Incidents con autoriparazione dell'ordinamento: se il portale rifiuta
+ * la colonna di sort (es. per cache colonne corrotta o cambiata), ripristina la mappa Default
+ * verificata, ripulisce la cache errata e riprova subito con la colonna corretta (o senza sort).
+ */
+async function listIncidents(opts = {}) {
+  const desiredSort = opts.sort !== undefined ? opts.sort : sortSpec();
+  try {
+    return await hda.listData("Incidents", { ...opts, sort: desiredSort });
+  } catch (e) {
+    if (!isSortError(e)) throw e;
+    log(`ordinamento non accettato dal portale (${JSON.stringify(desiredSort)}): ripristino mappa colonne Default e riprovo`);
+    rowReader = makeRowReader(null);
+    if (!healingSortCfg) {
+      healingSortCfg = true;
+      Promise.all([kvSet("listCfg_v3", null), kvSet("touchIncidentsListParams", null)])
+        .catch(() => {})
+        .finally(() => {
+          reloadCalibration(true)
+            .catch(() => {})
+            .finally(() => { healingSortCfg = false; });
+        });
+    }
+    const fbSort = fallbackSortSpec();
+    const sameSort = JSON.stringify(fbSort) === JSON.stringify(desiredSort);
+    if (!sameSort) {
+      try {
+        return await hda.listData("Incidents", { ...opts, sort: fbSort });
+      } catch (e2) {
+        if (!isSortError(e2)) throw e2;
+      }
+    }
+    return await hda.listData("Incidents", { ...opts, sort: [] });
+  }
+}
+
 const conditionsForId = (id) => [{ ...DOMAIN_CONDITION }, { property: "ID", value: id, op: "eq", id: "ID" }];
 
 function openTouchHome() {
@@ -371,23 +418,49 @@ async function checkConnection() {
 
 // ---------------------------------------------------------------- calibrazione (colonne e filtri di Touch)
 
-async function reloadCalibration(force = false) {
+async function reloadCalibration(force = false, preloadedCfg = null) {
   const cached = await kvGet("listCfg_v3", null);
-  if (!force && cached && Date.now() - cached.at < DAY && cached.mapping && Object.keys(cached.mapping).length) {
+  const cachedValid = !!(cached && isValidIncidentsListConfig(cached));
+  if (cached && !cachedValid) {
+    log(`configurazione elenco in cache non valida (${Object.keys(cached.mapping || {}).length} colonne, vista ${cached.viewId || "?"}): la scarto`);
+    await kvSet("listCfg_v3", null).catch(() => {});
+  }
+  if (preloadedCfg && isValidIncidentsListConfig(preloadedCfg)) {
+    const keep = { at: Date.now(), mapping: preloadedCfg.mapping, filters: preloadedCfg.filters, viewId: preloadedCfg.viewId || "Default" };
+    await kvSet("listCfg_v3", keep);
+    applyListConfig(keep);
+    log(`configurazione elenco: ${Object.keys(keep.mapping).length} colonne, ${keep.filters.length} filtri`);
+  } else if (!force && cachedValid && Date.now() - cached.at < DAY) {
     applyListConfig(cached);
   } else {
     try {
-      const params = (await kvGet("touchIncidentsListParams", null)) || {};
-      const cfg = await hda.listConfig("Incidents", params);
-      if (Object.keys(cfg.mapping || {}).length) {
-        const keep = { at: Date.now(), mapping: cfg.mapping, filters: cfg.filters, viewId: cfg.viewId || null };
+      const rawParams = await kvGet("touchIncidentsListParams", null);
+      let safeParams = {};
+      if (rawParams && typeof rawParams === "object") {
+        if (isMainIncidentsListParams(rawParams)) {
+          safeParams = rawParams;
+        } else {
+          log("parametri elenco salvati appartengono a una sotto-vista di Touch: li ignoro e li ripulisco");
+          await kvSet("touchIncidentsListParams", null).catch(() => {});
+        }
+      }
+      let cfg = await hda.listConfig("Incidents", safeParams);
+      if (!isValidIncidentsListConfig(cfg) && Object.keys(safeParams).length) {
+        log(`configurazione elenco con parametri salvati non completa (${Object.keys(cfg.mapping || {}).length} colonne): riprovo vista Default pulita`);
+        await kvSet("touchIncidentsListParams", null).catch(() => {});
+        cfg = await hda.listConfig("Incidents");
+      }
+      if (isValidIncidentsListConfig(cfg)) {
+        const keep = { at: Date.now(), mapping: cfg.mapping, filters: cfg.filters, viewId: cfg.viewId || "Default" };
         await kvSet("listCfg_v3", keep);
         applyListConfig(keep);
         log(`configurazione elenco: ${Object.keys(cfg.mapping).length} colonne, ${cfg.filters.length} filtri`);
       } else {
-        log(`configurazione elenco senza mappa colonne (${cfg.size} caratteri): uso la mappa di riserva`);
+        rowReader = makeRowReader(null);
+        log(`configurazione elenco non valida (${Object.keys(cfg.mapping || {}).length} colonne, vista ${cfg.viewId || "?"}): uso la mappa di riserva Default`);
       }
     } catch (e) {
+      rowReader = makeRowReader(null);
       log("configurazione elenco: " + e.message + " (uso la mappa di riserva)");
     }
   }
@@ -417,8 +490,8 @@ async function reloadCalibration(force = false) {
 }
 
 function applyListConfig(cfg) {
-  rowReader = makeRowReader(cfg.mapping);
-  S.calib.config = cfg.filters || [];
+  rowReader = isValidIncidentsListConfig(cfg) ? makeRowReader(cfg.mapping) : makeRowReader(null);
+  S.calib.config = (cfg && Array.isArray(cfg.filters) && isValidIncidentsListConfig(cfg)) ? cfg.filters : [];
 }
 
 function checkReader(rawRows) {
@@ -928,12 +1001,11 @@ async function search({ more = false, fresh = false } = {}) {
   const checkF = (x) => (nativeText ? { ...x, text: "" } : x);
 
   const run = (filters, customLimit = fetchLimit, signal = ac.signal, calib = calibForSearch) =>
-    hda.listData("Incidents", {
+    listIncidents({
       conditions: buildConditions(filters, calib),
       page: S.page,
       start: (S.page - 1) * size,
       limit: customLimit,
-      sort: sortSpec(),
       signal,
     });
 
@@ -1032,12 +1104,16 @@ async function search({ more = false, fresh = false } = {}) {
       const subF = fallbackToSubject(f);
       const subAc = new AbortController();
       ac.signal.addEventListener("abort", () => subAc.abort(), { once: true });
+      let subErr = null;
       const subPromise = track(
         "oggetti di Touch",
         run(subF, fetchLimit, subAc.signal)
           .then((r) => verifyTouchRowsAllWords(readRawRows(r.rows), subF))
           .catch((e) => {
-            if (e.name !== "AbortError") log(`ricerca sull'oggetto: ${e.message}`);
+            if (e.name !== "AbortError") {
+              subErr = e;
+              log(`ricerca sull'oggetto: ${e.message}`);
+            }
             return [];
           }),
       );
@@ -1065,8 +1141,9 @@ async function search({ more = false, fresh = false } = {}) {
               return { rows: await verifyTouchRowsAllWords(readRawRows(r2.rows), checkF(f)), total: r2.total, read: r2.rows.length };
             } catch (e2) {
               if (e2 instanceof AuthError || e2.name === "AbortError") throw e2;
+              log(`FullText ridotto fallito: ${e2.message}`);
               S.activeEffectiveFilters = subF;
-              return { rows: [], total: 0 };
+              return { rows: [], total: 0, error: e2 };
             }
           }
         })(),
@@ -1077,6 +1154,9 @@ async function search({ more = false, fresh = false } = {}) {
       if (ftRes.complete) subAc.abort();
       const subRows = await subPromise;
       if (ac.signal.aborted) return;
+      if (ftRes.error && subErr && !subRows.length) {
+        S.notices.push(`HDA Touch ha restituito un errore nella ricerca: ${ftRes.error.message}`);
+      }
       rows = sortUnifiedRows(mergeRowLists(ftRes.rows, subRows), "", "touch");
       const portalTotal = nativeText && subjWords.length <= 1;
       total = multiWord && !portalTotal ? rows.length : Math.max(ftRes.total || 0, rows.length);
@@ -1091,20 +1171,31 @@ async function search({ more = false, fresh = false } = {}) {
       parts.set("id", []);
       parts.set("ref", []);
       const variants = ticketIdVariants(f.text);
+      const findOneVariant = async (v) => {
+        try {
+          const r = await listIncidents({ conditions: conditionsForId(v), page: 1, start: 0, limit: 5, signal: ac.signal });
+          const parsed = readRawRows(r.rows);
+          if (parsed.length) return parsed;
+        } catch (e) {
+          if (e instanceof AuthError || e.name === "AbortError") throw e;
+          log(`ticket ${v} su Touch: ${e.message}`);
+        }
+        // Fallback 1: riprova ListData/Incidents senza DOMAIN_CONDITION (es. ticket fuori dominio 1 / OPTK)
+        try {
+          const r2 = await listIncidents({ conditions: [{ property: "ID", value: v, op: "eq", id: "ID" }], page: 1, start: 0, limit: 5, signal: ac.signal });
+          const parsed2 = readRawRows(r2.rows);
+          if (parsed2.length) return parsed2;
+        } catch (e2) {
+          if (e2 instanceof AuthError || e2.name === "AbortError") throw e2;
+          log(`ticket ${v} su Touch (senza dominio): ${e2.message}`);
+        }
+        // Fallback 2: lettura diretta dell'entità Incident (WSC/Projection → WSC/Get) senza filtri della vista elenco
+        const directRow = await fetchIncidentRow(hda, v, { lookups, signal: ac.signal, log });
+        return directRow ? [directRow] : [];
+      };
       const idPromise = track(
         "HDA TOUCH",
-        Promise.all(
-          variants.map((v) =>
-            hda
-              .listData("Incidents", { conditions: conditionsForId(v), page: 1, start: 0, limit: 5, sort: sortSpec(), signal: ac.signal })
-              .then((r) => readRawRows(r.rows))
-              .catch((e) => {
-                if (e instanceof AuthError || e.name === "AbortError") throw e;
-                log(`ticket ${v} su Touch: ${e.message}`);
-                return [];
-              }),
-          ),
-        ).then((lists) => lists.flat()),
+        Promise.all(variants.map(findOneVariant)).then((lists) => lists.flat()),
       );
       idPromise.then((r) => show("id", r), () => {});
       const refPromise = isLegacyNum
@@ -1242,12 +1333,11 @@ async function scanTouchRest() {
   try {
     while (scan.total == null || scan.examined < scan.total) {
       if (scan.examined - startAt >= TOUCH_SCAN_MAX) { scan.stopped = true; break; }
-      const res = await hda.listData("Incidents", {
+      const res = await listIncidents({
         conditions: buildConditions(scan.filters, { ...S.calib, primaryTermOnly: true }),
         page: Math.floor(scan.examined / scan.step) + 1,
         start: scan.examined,
         limit: scan.step,
-        sort: sortSpec(),
         signal: ac.signal,
       });
       if (!live()) return;
@@ -3421,7 +3511,7 @@ async function fetchAllRows(max, job) {
   const conditions = buildConditions(f, { ...S.calib, singleFullText: true, autoWildcard: S.settings.autoWildcard !== false });
   for (let page = 1; out.length < max; page++) {
     if (job && job.cancelled) break;
-    const { rows, total } = await hda.listData("Incidents", { conditions, page, start: (page - 1) * size, limit: size, sort: sortSpec() });
+    const { rows, total } = await listIncidents({ conditions, page, start: (page - 1) * size, limit: size });
     checkReader(rows);
     out.push(...rows.map((r) => rowReader.read(r)));
     if (job) { job.total = Math.min(total, max); job.done = Math.min(out.length, max); updateJob(); }

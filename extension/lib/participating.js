@@ -10,6 +10,7 @@ import { formatTouchMsDate } from "./kb.js";
 import { pool } from "./util.js";
 
 const isTimeout = (e) => /timeout|scaduto|tempo limite|caricamento dei dati|loading (?:the )?data/i.test(String((e && e.message) || ""));
+const isSortError = (e) => /ordinamento.*non.*disponibile|cambiare la colonna di ordinamento|sort.*not.*available|invalid.*sort/i.test(String((e && e.message) || ""));
 const isFatal = (e) => e && (e.name === "AuthError" || e.name === "AbortError");
 
 function twoYearsAgoIso() {
@@ -54,6 +55,18 @@ export async function searchParticipatingGroups(hda, opts = {}) {
   const legLimit = more ? size : fetchLimit;
   const start = (page - 1) * size;
   let timeoutNotified = false;
+  let activeSort = sort;
+
+  async function listWithSortFallback(listOpts) {
+    try {
+      return await hda.listData("Incidents", { ...listOpts, sort: activeSort });
+    } catch (e) {
+      if (!isSortError(e) || !activeSort || !activeSort.length) throw e;
+      log(`gruppo partecipante: ordinamento non accettato (${e.message}), riprovo senza ordinamento`);
+      activeSort = [];
+      return await hda.listData("Incidents", { ...listOpts, sort: [] });
+    }
+  }
 
   async function queryIncidents(extraConds = [], customF = baseF, calib = textCalib, { pg = page, st = start, lim = legLimit } = {}) {
     const extraIds = new Set((extraConds || []).map((c) => c && c.id).filter(Boolean));
@@ -61,24 +74,22 @@ export async function searchParticipatingGroups(hda, opts = {}) {
     let usedF = customF;
     let res;
     try {
-      res = await hda.listData("Incidents", {
+      res = await listWithSortFallback({
         conditions: [...baseConds, ...(extraConds || [])],
         page: pg,
         start: st,
         limit: lim,
-        sort,
         signal,
       });
     } catch (e) {
       if (isFatal(e) || !isTimeout(e) || (customF.statuses && customF.statuses.length) || customF.dateFrom) throw e;
       usedF = customF.text ? { ...customF, dateFrom: twoYearsAgoIso() } : { ...customF, statuses: OPEN_STATUS_IDS };
       const retryConds = buildConditions(usedF, calib).filter((c) => !(c.id && extraIds.has(c.id)));
-      res = await hda.listData("Incidents", {
+      res = await listWithSortFallback({
         conditions: [...retryConds, ...(extraConds || [])],
         page: pg,
         start: st,
         limit: lim,
-        sort,
         signal,
       });
       if (!timeoutNotified) {

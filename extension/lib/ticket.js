@@ -4,6 +4,7 @@ import { parseMsDate, fmtDateTime, norm, ticketNumber, displayTicketNumber, tick
 import { htmlToText, cleanText, isProbablyHtml, unescapeIfEscapedHtml, hasHtmlImages } from "./richtext.js";
 import { guessMimeFromName } from "./hda.js";
 import { statusInfo } from "./statuses.js";
+import { rowFromIncident } from "./rows.js";
 import { buildArTicket } from "./ar.js";
 
 // Colonne base della conversazione (verificate via Projection su Touch)
@@ -471,6 +472,92 @@ export function formatTicketTxt(full, { exportedAt = new Date() } = {}) {
 }
 
 /**
+ * Legge un singolo ticket direttamente dall'entità Incident (WSC/Projection → WSC/Get) senza passare
+ * per ListData/Incidents né per il filtro TICKETDOMAIN, e lo converte in una riga compatibile con l'elenco.
+ */
+export async function fetchIncidentRow(hda, id, { lookups = null, signal = undefined, log = () => {} } = {}) {
+  const cleanId = String(id || "").trim();
+  if (!cleanId || !hda) return null;
+  let rec = null;
+  if (typeof hda.projection === "function") {
+    try {
+      const rows = await hda.projection("Incident", [{ property: "ID", op: "eq", value: cleanId }], TICKET_COLUMNS, 1, signal);
+      if (rows && rows[0]) rec = rows[0];
+    } catch (e) {
+      if (e && (e.name === "AuthError" || e.name === "AbortError")) throw e;
+      log(`ticket diretto ${cleanId} via projection: ${e.message}`);
+    }
+  }
+  if (!rec && typeof hda.wscGet === "function") {
+    try {
+      const d = await hda.wscGet("Incident", cleanId);
+      if (d && (d.ID || d.Subject)) rec = d;
+    } catch (e) {
+      if (e && (e.name === "AuthError" || e.name === "AbortError")) throw e;
+      log(`ticket diretto ${cleanId} via get: ${e.message}`);
+    }
+  }
+  if (!rec) return null;
+  const resolved = {};
+  const labelOf = (kind, objId) => (lookups && typeof lookups.label === "function" && objId ? lookups.label(kind, objId) : null);
+  if (rec.AccountID) resolved.account = labelOf("accounts", rec.AccountID);
+  if (rec.OwnerUserGroupID) resolved.ownerGroup = labelOf("groups", rec.OwnerUserGroupID);
+  if (rec.OwnerUserID) resolved.ownerUser = labelOf("users", rec.OwnerUserID);
+  if (rec.AssignedUserGroupID) resolved.assignedGroup = labelOf("groups", rec.AssignedUserGroupID);
+  if (rec.AssignedUserID) resolved.assigned = labelOf("users", rec.AssignedUserID);
+  if (!resolved.assigned && rec.AssignedUserOrGroupID) {
+    resolved.assigned = labelOf("users", rec.AssignedUserOrGroupID) || labelOf("groups", rec.AssignedUserOrGroupID);
+  }
+  if (typeof hda.getObject === "function") {
+    const tasks = [];
+    const safeGet = (coll, objId, apply) => {
+      if (!objId) return;
+      tasks.push(
+        hda
+          .getObject(coll, objId, signal)
+          .then((o) => { if (o) apply(o); })
+          .catch(() => {}),
+      );
+    };
+    if (rec.AccountID && !resolved.account) {
+      safeGet("Accounts", rec.AccountID, (o) => {
+        resolved.account = o.CompanyName || o.ObjectDescription || null;
+        if (o.AccountCode || o.C41C) resolved.customerCode = o.AccountCode || o.C41C;
+      });
+    }
+    if (rec.ContactID) {
+      safeGet("Contacts", rec.ContactID, (o) => {
+        resolved.contact = [o.FirstName, o.LastName].filter(Boolean).join(" ") || o.ObjectDescription || "";
+      });
+    }
+    if (rec.OwnerUserGroupID && !resolved.ownerGroup) {
+      safeGet("UserGroups", rec.OwnerUserGroupID, (o) => {
+        resolved.ownerGroup = o.Description || o.ObjectDescription || null;
+      });
+    }
+    if (rec.OwnerUserID && !resolved.ownerUser) {
+      safeGet("Users", rec.OwnerUserID, (o) => {
+        resolved.ownerUser = o.FullName || o.ObjectDescription || null;
+      });
+    }
+    if (rec.AssignedUserID && !resolved.assigned) {
+      if (rec.AssignedUserID === rec.OwnerUserID && resolved.ownerUser) {
+        resolved.assigned = resolved.ownerUser;
+      } else {
+        safeGet("Users", rec.AssignedUserID, (o) => {
+          resolved.assigned = o.FullName || o.ObjectDescription || null;
+        });
+      }
+    }
+    if (tasks.length) await Promise.all(tasks);
+    if (rec.AssignedUserID && !resolved.assigned && rec.AssignedUserID === rec.OwnerUserID && resolved.ownerUser) {
+      resolved.assigned = resolved.ownerUser;
+    }
+  }
+  return rowFromIncident(rec, resolved);
+}
+
+/**
  * Carica tutto ciò che serve per leggere un ticket.
  *  - riga del Vecchio Cruscotto (source "ar") → si legge dal Vecchio Cruscotto: lo stesso numero con la "Z"
  *    su HDA TOUCH è un ALTRO ticket, quindi non si cercano varianti su Touch;
@@ -493,17 +580,25 @@ export async function loadTicket(hda, id, { row = null, rowReader, conditionsFor
 
   // 1. solo il numero: quale variante esiste su Touch? (richieste in parallelo, vince l'ordine di preferenza)
   if (!row && rowReader && conditionsFor && hda) {
-    const found = await Promise.all(
-      candidates.map((c) =>
+    const queryOne = async (c) => {
+      const conds = conditionsFor(c);
+      const tryList = (cs) =>
         hda
-          .listData("Incidents", { conditions: conditionsFor(c), limit: 1 })
+          .listData("Incidents", { conditions: cs, limit: 1 })
           .then((r) => (r.rows && r.rows[0] ? rowReader.read(r.rows[0]) : null))
           .catch((e) => {
             if (e && e.name === "AuthError") throw e;
             return null;
-          }),
-      ),
-    );
+          });
+      const hit = await tryList(conds);
+      if (hit) return hit;
+      const noDomain = (conds || []).filter((x) => !(x && (x.id === "Domain" || x.extKey === "TICKETDOMAIN")));
+      if (noDomain.length && noDomain.length < (conds || []).length) {
+        return await tryList(noDomain);
+      }
+      return null;
+    };
+    const found = await Promise.all(candidates.map(queryOne));
     const k = found.findIndex(Boolean);
     // numero a 5-7 cifre senza "Z" che su Touch esiste solo con la "Z": prima si guarda se è un ticket del
     // Vecchio Cruscotto con lo stesso numero (la forma scritta), poi si apre quello di Touch con la "Z"
@@ -637,6 +732,7 @@ export async function loadTicket(hda, id, { row = null, rowReader, conditionsFor
     throw new Error("ticket non trovato o non visibile con il tuo utente");
   }
 
+  if (!row && ticket) row = rowFromIncident({ ...ticket, ID: ticket.ID || resolvedId });
   if (row && resolvedId) row = { ...row, id: resolvedId };
   if (!ticket) notes.push("Testo completo della richiesta non disponibile: mostro l'anteprima dell'elenco.");
 
