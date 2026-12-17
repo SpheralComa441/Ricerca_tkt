@@ -26,6 +26,8 @@ import {
   emptyArchiveFilters, hasArchiveFilter, getAllAnnotations, saveAnnotation as dbSaveAnnotation, collectAnnotationTags, filterAnnotatedList, rowSourceOf,
 } from "../lib/store.js";
 import { buildSavedRecord, upsertSavedSearch, savedSourceOf } from "../lib/saved.js";
+import { HISTORY_LIMIT, buildHistoryEntry, recordHistoryEntry, removeHistoryEntry, historySourceOf } from "../lib/history.js";
+import { MAX_SEARCH_TABS, tabIsLoading, tabResultCount, tabTitle, nextActiveTabIndex } from "../lib/tabs.js";
 import { makeLookups } from "../lib/lookups.js";
 import { htmlToText, cleanText, isProbablyHtml, unescapeIfEscapedHtml } from "../lib/richtext.js";
 import { ticketIdFrom, ticketIdVariants, ticketNumber, displayTicketNumber, isLegacyTicketNumber, isTouchNativeId, ticketMergeKey, fmtRelative, fmtDate, fmtDateTime, tokens, queryTerms, pool, sleep, csvCell, debounce } from "../lib/util.js";
@@ -77,36 +79,80 @@ function log(msg) {
   if (LOG.length > 400) LOG.shift();
 }
 
-// ---------------------------------------------------------------- stato
+// ---------------------------------------------------------------- stato multi-scheda
+let tabSeq = 1;
+let defaultSortPref = { key: "relevance", dir: "DESC" };
+
+function createTabState(id, sortPref = defaultSortPref, initialSource = "touch") {
+  return {
+    id,
+    source: initialSource, // touch | ar | storico | kb | faq (barra sinistra)
+    view: "results", // results | archive | favorites | recent (schede sottolineate)
+    filters: emptyFilters(),
+    activeEffectiveFilters: null,
+    sort: { ...(sortPref && SORTS[sortPref.key] ? sortPref : { key: "relevance", dir: "DESC" }) },
+    results: [],
+    total: 0,
+    page: 1,
+    loading: false,
+    pending: new Set(),
+    error: null,
+    notices: [],
+    touchTotal: 0,
+    touchScan: null,
+    arS: { filters: emptyArFilters(), results: [], loading: false, error: null, key: "", at: 0, notices: [] },
+    storico: { filters: emptyStoricoFilters(), results: [], total: 0, loading: false, error: null, key: "" },
+    kbS: { filters: emptyKbFilters(), results: [], total: 0, page: 1, browseAll: false, loading: false, error: null, key: "", at: 0, notices: [], sort: { key: "relevance", dir: "DESC" } },
+    faqS: { filters: emptyFaqFilters(), results: [], total: 0, loadedOnce: false, loading: false, error: null, key: "", at: 0, notices: [], sort: { key: "relevance", dir: "DESC" } },
+    archiveHits: [],
+    archiveFilters: emptyArchiveFilters(),
+    archiveSort: { key: "relevance", dir: "DESC" },
+    favFilters: { query: "", tag: "", onlyNotes: false, source: "", includeAllAnnotated: false },
+    listFilters: { touch: "", ar: "", storico: "", kb: "", faq: "" },
+    current: null,
+    currentDoc: null,
+    currentMeta: null,
+    currentError: null,
+    cursor: -1,
+    scrollTop: 0,
+    draftQ: null,
+    draftFaqQ: null,
+    searchAbort: null,
+    kbAbort: null,
+    faqAbort: null,
+    arSeq: 0,
+    arInflight: null,
+    kbSeq: 0,
+    faqSeq: 0,
+    storicoSeq: 0,
+    archiveSeq: 0,
+    openSeq: 0,
+    pickPending: false,
+    lastBoxText: null,
+    resultsTextDirty: false,
+  };
+}
+
+const TABS = [createTabState("tab-1", defaultSortPref)];
+let activeTab = TABS[0];
+
+const PER_TAB_KEYS = [
+  "source", "view", "filters", "activeEffectiveFilters", "sort",
+  "results", "total", "page", "loading", "pending", "error", "notices",
+  "touchTotal", "touchScan", "arS", "storico", "kbS", "faqS",
+  "archiveHits", "archiveFilters", "archiveSort", "favFilters",
+  "current", "cursor",
+];
+
+// Stato condiviso tra tutte le schede + proprietà per-scheda delegate a activeTab
 const S = {
-  source: "touch", // touch | ar | storico | kb | faq (barra sinistra)
-  view: "results", // results | archive | favorites | recent (schede sottolineate)
-  filters: emptyFilters(),
-  activeEffectiveFilters: null,
-  sort: { key: "relevance", dir: "DESC" },
-  results: [],
-  total: 0,
-  page: 1,
-  loading: false,
-  pending: new Set(),
-  error: null,
-  notices: [],
   solo: false,
-  touchTotal: 0,
-  touchScan: null,
-  arS: { filters: emptyArFilters(), results: [], loading: false, error: null, key: "", at: 0, notices: [] },
-  storico: { filters: emptyStoricoFilters(), results: [], total: 0, loading: false, error: null, key: "" },
-  kbS: { filters: emptyKbFilters(), results: [], total: 0, page: 1, browseAll: false, loading: false, error: null, key: "", at: 0, notices: [], sort: { key: "relevance", dir: "DESC" } },
-  faqS: { filters: emptyFaqFilters(), results: [], total: 0, loadedOnce: false, loading: false, error: null, key: "", at: 0, notices: [], sort: { key: "relevance", dir: "DESC" } },
   stLookups: { groups: {}, operators: {}, clients: {} },
-  archiveHits: [],
   archiveCount: 0,
-  archiveFilters: emptyArchiveFilters(),
-  archiveSort: { key: "relevance", dir: "DESC" },
   archived: new Map(),
   annotations: new Map(),
-  favFilters: { query: "", tag: "", onlyNotes: false, source: "", includeAllAnnotated: false },
   saved: [],
+  history: [],
   captures: [],
   calib: { learned: {}, config: [], overrides: {}, containsText: null },
   caps: {},
@@ -114,8 +160,6 @@ const S = {
   favorites: [],
   recent: [],
   typesSeen: {},
-  current: null,
-  cursor: -1,
   connected: null,
   arConnected: null,
   job: null,
@@ -123,16 +167,34 @@ const S = {
   updateBarDismissed: false,
   settings: { ...DEFAULT_SETTINGS },
 };
+for (const k of PER_TAB_KEYS) {
+  Object.defineProperty(S, k, {
+    get() { return activeTab[k]; },
+    set(v) { activeTab[k] = v; },
+    enumerable: true,
+    configurable: true,
+  });
+}
+
 const ui = { openSections: {}, statusDetail: false, showInternal: true, newestFirst: false, readerSearch: "", showFilters: true, touchDateMode: "open" };
-const listFilters = { touch: "", ar: "", storico: "", kb: "", faq: "" };
+const listFilters = {};
+for (const k of ["touch", "ar", "storico", "kb", "faq"]) {
+  Object.defineProperty(listFilters, k, {
+    get() { return activeTab.listFilters[k]; },
+    set(v) { activeTab.listFilters[k] = v; },
+    enumerable: true,
+    configurable: true,
+  });
+}
+
+const isLiveTab = (tab) => Boolean(tab && TABS.includes(tab));
+function renderIfActive(tab) {
+  renderSearchTabs();
+  if (tab === activeTab) renderAll();
+}
 
 let transport, hda, ar, storico, kb, faq, lookups;
 let rowReader = makeRowReader(null);
-let searchAbort = null;
-let kbAbort = null;
-let faqAbort = null;
-let openSeq = 0;
-let resultsTextDirty = false;
 
 const ctx = {
   S,
@@ -202,10 +264,10 @@ const SOURCES = {
   faq: { label: "FAQ", short: "FQ", ico: "help", subtitle: "FAQ di HDA Touch (ricerca dedicata)", title: "FAQ di HDA Touch — ricerca dedicata su Domanda e Risposta" },
 };
 
-const isResultsView = () => S.view === "results";
+const isResultsView = (tab = activeTab) => tab.view === "results";
 const sourceOf = (r) => (r && (r.source === "ar" || r.source === "storico" || r.source === "kb" || r.source === "faq") ? r.source : "touch");
-const touchRows = () => S.results.filter((r) => r.source !== "ar");
-const arRows = () => S.arS.results;
+const touchRows = (tab = activeTab) => tab.results.filter((r) => r.source !== "ar");
+const arRows = (tab = activeTab) => tab.arS.results;
 
 const numberOf = (r) => {
   if (!r) return "";
@@ -226,21 +288,21 @@ function slim(row) {
   return o;
 }
 
-function rankQueryFor(source = S.source) {
+function rankQueryFor(source = activeTab.source, tab = activeTab) {
   if (source === "faq") {
-    const f = S.faqS.filters;
+    const f = tab.faqS.filters;
     return [f.query, f.question, f.answer].filter(Boolean).join(" ").trim();
   }
-  const text = String(S.filters.text || "").trim();
+  const text = String(tab.filters.text || "").trim();
   if (source === "kb") {
-    return [kbCodeFrom(text) ? "" : text, S.kbS.filters.title || ""].join(" ").trim();
+    return [kbCodeFrom(text) ? "" : text, tab.kbS.filters.title || ""].join(" ").trim();
   }
-  return [ticketIdFrom(text) ? "" : text, source === "touch" ? S.filters.subject || "" : ""].join(" ").trim();
+  return [ticketIdFrom(text) ? "" : text, source === "touch" ? tab.filters.subject || "" : ""].join(" ").trim();
 }
 
-const byRelevance = (source = S.source) => {
-  const sortObj = source === "kb" ? S.kbS.sort : source === "faq" ? S.faqS.sort : S.sort;
-  return sortObj.key === "relevance" && searchTerms(rankQueryFor(source)).length > 0;
+const byRelevance = (source = activeTab.source, tab = activeTab) => {
+  const sortObj = source === "kb" ? tab.kbS.sort : source === "faq" ? tab.faqS.sort : tab.sort;
+  return sortObj.key === "relevance" && searchTerms(rankQueryFor(source, tab)).length > 0;
 };
 
 const SNIPPETS = new WeakMap();
@@ -263,14 +325,14 @@ function snippetOf(row, source = sourceOf(row)) {
   return t;
 }
 
-function sortSpec() {
-  const s = SORTS[S.sort.key] || SORTS.date;
-  return [{ property: rowReader.sortAlias(s.field) || s.fb, direction: S.sort.key === "relevance" ? "DESC" : S.sort.dir }];
+function sortSpec(tab = activeTab) {
+  const s = SORTS[tab.sort.key] || SORTS.date;
+  return [{ property: rowReader.sortAlias(s.field) || s.fb, direction: tab.sort.key === "relevance" ? "DESC" : tab.sort.dir }];
 }
 
-function fallbackSortSpec() {
-  const s = SORTS[S.sort.key] || SORTS.date;
-  return [{ property: s.fb, direction: S.sort.key === "relevance" ? "DESC" : S.sort.dir }];
+function fallbackSortSpec(tab = activeTab) {
+  const s = SORTS[tab.sort.key] || SORTS.date;
+  return [{ property: s.fb, direction: tab.sort.key === "relevance" ? "DESC" : tab.sort.dir }];
 }
 
 function isSortError(e) {
@@ -283,8 +345,8 @@ let healingSortCfg = false;
  * la colonna di sort (es. per cache colonne corrotta o cambiata), ripristina la mappa Default
  * verificata, ripulisce la cache errata e riprova subito con la colonna corretta (o senza sort).
  */
-async function listIncidents(opts = {}) {
-  const desiredSort = opts.sort !== undefined ? opts.sort : sortSpec();
+async function listIncidents(opts = {}, tab = activeTab) {
+  const desiredSort = opts.sort !== undefined ? opts.sort : sortSpec(tab);
   try {
     return await hda.listData("Incidents", { ...opts, sort: desiredSort });
   } catch (e) {
@@ -301,7 +363,7 @@ async function listIncidents(opts = {}) {
             .finally(() => { healingSortCfg = false; });
         });
     }
-    const fbSort = fallbackSortSpec();
+    const fbSort = fallbackSortSpec(tab);
     const sameSort = JSON.stringify(fbSort) === JSON.stringify(desiredSort);
     if (!sameSort) {
       try {
@@ -332,6 +394,8 @@ function searchLegacyRefInTouch(num) {
   closeReader();
   S.source = "touch";
   S.view = "results";
+  activeTab.draftQ = null;
+  activeTab.resultsTextDirty = false;
   S.filters.text = "";
   S.filters.subject = clean;
   filtersChanged(true);
@@ -528,22 +592,25 @@ function refreshSidebar() {
   sb.scrollTop = top;
 }
 
-const searchSoon = debounce(() => search(), 350);
+const searchSoon = debounce((tab) => { if (isLiveTab(tab)) search({ tab }); }, 350);
+let cancelInputDebounces = () => {};
 
-function filtersChanged(immediate) {
-  refreshSidebar();
-  syncSearchBoxes();
+function filtersChanged(immediate, tab = activeTab) {
+  if (tab === activeTab) {
+    refreshSidebar();
+    syncSearchBoxes();
+  }
   if (immediate) {
     searchSoon.cancel();
-    search();
+    search({ tab });
   } else {
-    if (searchAbort) {
-      searchAbort.abort();
-      searchAbort = null;
+    if (tab.searchAbort) {
+      tab.searchAbort.abort();
+      tab.searchAbort = null;
     }
-    S.loading = true;
-    renderAll();
-    searchSoon();
+    tab.loading = true;
+    renderIfActive(tab);
+    searchSoon(tab);
   }
 }
 
@@ -551,6 +618,7 @@ function dropTicketNumberFor(keys) {
   const tid = ticketIdFrom(S.filters.text);
   if (!tid || !keys.some((k) => k !== "text" && !(S.filters[k] == null || S.filters[k] === "" || (Array.isArray(S.filters[k]) && !S.filters[k].length)))) return;
   S.filters.text = "";
+  activeTab.draftQ = null;
   const q = $("#q");
   if (q) q.value = "";
   toast(`Tolto il numero ${ticketNumber(tid)} dalla barra di ricerca: ora vedi i ticket dei filtri scelti.`, "info", 4000);
@@ -570,57 +638,139 @@ function setFilters(obj) {
 
 function resetFilters() {
   S.filters = emptyFilters();
+  activeTab.draftQ = null;
+  if (!S.solo && activeTab.current) closeReader(activeTab);
   filtersChanged(true);
 }
 
-function syncSearchBoxes() {
+function syncSearchBoxes(force = false) {
   const q = $("#q");
-  if (q && document.activeElement !== q) q.value = S.filters.text || "";
+  if (q && (force || document.activeElement !== q)) q.value = activeTab.draftQ ?? S.filters.text ?? "";
   const fq = $("#faqQ");
-  if (fq && document.activeElement !== fq) fq.value = S.faqS.filters.query || "";
+  if (fq && (force || document.activeElement !== fq)) fq.value = activeTab.draftFaqQ ?? S.faqS.filters.query ?? "";
+}
+
+/**
+ * Svuota la casella di ricerca principale o FAQ (es. clic sulla «x» nel campo) e chiude
+ * anche l'eventuale ticket/articolo aperto nel lettore laterale.
+ */
+function clearSearchBox(kind = "main") {
+  const tab = activeTab;
+  cancelInputDebounces();
+  if (kind === "faq") {
+    tab.draftFaqQ = null;
+    const fq = $("#faqQ");
+    if (fq && fq.value) fq.value = "";
+    if (!S.solo && tab.current) closeReader(tab);
+    if (tab.faqS.filters.query) {
+      tab.view = "results";
+      faqSetFilter("query", "");
+    } else {
+      renderAll();
+    }
+    return;
+  }
+  tab.draftQ = null;
+  const q = $("#q");
+  if (q && q.value) q.value = "";
+  const hadText = Boolean(String(tab.filters.text || "").trim());
+  tab.filters.text = "";
+  if (!S.solo && tab.current) closeReader(tab);
+  if (tab.view === "archive") {
+    tab.resultsTextDirty = true;
+    runArchiveSearch("", tab);
+    renderAll();
+    return;
+  }
+  tab.resultsTextDirty = false;
+  if (hadText) {
+    filtersChanged(true, tab);
+  } else {
+    renderAll();
+  }
+}
+
+function applySearchSnapshot(rec, { recordHistory = true } = {}) {
+  if (!rec) return;
+  const tab = activeTab;
+  const src = savedSourceOf(rec);
+  abortTabRequests(tab);
+  tab.pickPending = false;
+  tab.source = src;
+  tab.view = "results";
+  tab.cursor = -1;
+  tab.resultsTextDirty = false;
+  tab.draftQ = null;
+  tab.draftFaqQ = null;
+  if (!S.solo && tab.current) closeReader(tab);
+  if (src === "touch") {
+    tab.filters = { ...emptyFilters(), ...(rec.filters ? JSON.parse(JSON.stringify(rec.filters)) : {}) };
+    if (rec.text != null && !tab.filters.text) tab.filters.text = String(rec.text || "");
+    if (rec.sort && SORTS[rec.sort.key]) tab.sort = { ...rec.sort };
+    syncSearchBoxes(true);
+    refreshSidebar();
+    search({ tab, recordHistory });
+  } else if (src === "ar") {
+    tab.filters = { ...emptyFilters(), text: String(rec.text || "") };
+    tab.results = [];
+    tab.total = 0;
+    tab.touchTotal = 0;
+    tab.notices = [];
+    tab.error = null;
+    tab.resultsTextDirty = !!tab.filters.text.trim();
+    tab.arS.filters = { ...emptyArFilters(), ...(rec.filters ? JSON.parse(JSON.stringify(rec.filters)) : {}) };
+    if (rec.sort && SORTS[rec.sort.key]) tab.sort = { ...rec.sort };
+    syncSearchBoxes(true);
+    refreshSidebar();
+    runAr({ tab, recordHistory });
+    runArchiveSearch(tab.filters.text, tab);
+    renderAll();
+  } else if (src === "storico") {
+    tab.filters = { ...emptyFilters(), text: String(rec.text || "") };
+    tab.results = [];
+    tab.total = 0;
+    tab.touchTotal = 0;
+    tab.notices = [];
+    tab.error = null;
+    tab.resultsTextDirty = !!tab.filters.text.trim();
+    tab.storico.filters = { ...emptyStoricoFilters(), ...(rec.filters ? JSON.parse(JSON.stringify(rec.filters)) : {}) };
+    syncSearchBoxes(true);
+    refreshSidebar();
+    runStorico({ tab, recordHistory });
+    runArchiveSearch(tab.filters.text, tab);
+    renderAll();
+  } else if (src === "kb") {
+    tab.filters = { ...emptyFilters(), text: String(rec.text || "") };
+    tab.results = [];
+    tab.total = 0;
+    tab.touchTotal = 0;
+    tab.notices = [];
+    tab.error = null;
+    tab.resultsTextDirty = !!tab.filters.text.trim();
+    tab.kbS.filters = { ...emptyKbFilters(), ...(rec.filters ? JSON.parse(JSON.stringify(rec.filters)) : {}) };
+    tab.kbS.browseAll = !!rec.browseAll;
+    if (rec.sort && KB_SORTS[rec.sort.key]) tab.kbS.sort = { ...rec.sort };
+    syncSearchBoxes(true);
+    refreshSidebar();
+    runKb({ fresh: false, tab, recordHistory });
+    runArchiveSearch(tab.filters.text, tab);
+    renderAll();
+  } else if (src === "faq") {
+    tab.faqS.filters = { ...emptyFaqFilters(), ...(rec.filters ? JSON.parse(JSON.stringify(rec.filters)) : {}) };
+    if (rec.text != null && !tab.faqS.filters.query) tab.faqS.filters.query = String(rec.text || "");
+    if (rec.sort && FAQ_SORTS[rec.sort.key]) tab.faqS.sort = { ...rec.sort };
+    syncSearchBoxes(true);
+    refreshSidebar();
+    runFaq({ tab, recordHistory });
+    renderAll();
+  }
 }
 
 function applySaved(i) {
   const s = S.saved[i];
   if (!s) return;
   const src = savedSourceOf(s);
-  pickPending = false;
-  S.source = src;
-  S.view = "results";
-  S.cursor = -1;
-  resultsTextDirty = false;
-  if (src === "touch") {
-    S.filters = { ...emptyFilters(), ...(s.filters || {}) };
-    if (s.sort && SORTS[s.sort.key]) S.sort = { ...s.sort };
-    filtersChanged(true);
-  } else if (src === "ar") {
-    S.filters.text = String(s.text || "");
-    S.arS.filters = { ...emptyArFilters(), ...(s.filters || {}) };
-    if (s.sort && SORTS[s.sort.key]) S.sort = { ...s.sort };
-    syncSearchBoxes();
-    arChanged();
-    runArchiveSearch(S.filters.text);
-  } else if (src === "storico") {
-    S.filters.text = String(s.text || "");
-    S.storico.filters = { ...emptyStoricoFilters(), ...(s.filters || {}) };
-    syncSearchBoxes();
-    storicoChanged();
-    runArchiveSearch(S.filters.text);
-  } else if (src === "kb") {
-    S.filters.text = String(s.text || "");
-    S.kbS.filters = { ...emptyKbFilters(), ...(s.filters || {}) };
-    S.kbS.browseAll = !!s.browseAll;
-    if (s.sort && KB_SORTS[s.sort.key]) S.kbS.sort = { ...s.sort };
-    syncSearchBoxes();
-    refreshSidebar();
-    runKb({ fresh: false });
-    runArchiveSearch(S.filters.text);
-    renderAll();
-  } else if (src === "faq") {
-    S.faqS.filters = { ...emptyFaqFilters(), ...(s.filters || {}) };
-    if (s.sort && FAQ_SORTS[s.sort.key]) S.faqS.sort = { ...s.sort };
-    faqChanged();
-  }
+  applySearchSnapshot(s, { recordHistory: true });
   toast(`Ricerca «${s.name}» applicata (${(SOURCES[src] || SOURCES.touch).label})`, "ok", 1800);
 }
 
@@ -692,6 +842,409 @@ function saveSearchDialog() {
   name.focus();
 }
 
+// ---------------------------------------------------------------- Schede di ricerca (multi-ricerca)
+
+function abortTabRequests(tab) {
+  if (!tab) return;
+  if (tab.searchAbort) { try { tab.searchAbort.abort(); } catch { /* */ } tab.searchAbort = null; }
+  if (tab.kbAbort) { try { tab.kbAbort.abort(); } catch { /* */ } tab.kbAbort = null; }
+  if (tab.faqAbort) { try { tab.faqAbort.abort(); } catch { /* */ } tab.faqAbort = null; }
+  tab.arSeq++;
+  tab.arInflight = null;
+  tab.kbSeq++;
+  tab.faqSeq++;
+  tab.storicoSeq++;
+  tab.archiveSeq++;
+  tab.openSeq++;
+}
+
+function syncReaderForActiveTab() {
+  if (S.solo) return;
+  const r = $("#reader");
+  const layout = $("#layout");
+  if (!r || !layout) return;
+  const tab = activeTab;
+  if (tab.current && tab.currentDoc) {
+    layout.classList.add("reading");
+    renderReader(ctx, tab.currentDoc, tab.currentMeta || {});
+  } else if (tab.current && tab.currentError) {
+    layout.classList.add("reading");
+    renderReaderError(ctx, tab.currentError.id, tab.currentError.row, tab.currentError.error);
+  } else if (tab.current) {
+    layout.classList.add("reading");
+    renderReaderLoading(ctx, tab.current, null);
+  } else {
+    r.hidden = true;
+    r.dataset.id = "";
+    clear(r);
+    layout.classList.remove("reading");
+  }
+}
+
+function renderSearchTabs() {
+  const bar = $("#searchTabsBar");
+  if (!bar) return;
+  clear(bar);
+  const canClose = TABS.length > 1;
+  const fmtN = (n) => Number(n || 0).toLocaleString("it-IT");
+
+  for (const tab of TABS) {
+    const isOn = tab === activeTab;
+    const src = tab.source || "touch";
+    const meta = SOURCES[src] || SOURCES.touch;
+    const label = tabTitle(tab);
+    const busy = tabIsLoading(tab);
+    const count = tabResultCount(tab);
+
+    const closeBtn = canClose
+      ? h("button", {
+          type: "button",
+          class: "stab-close",
+          title: "Chiudi scheda",
+          "aria-label": `Chiudi scheda ${label}`,
+          onclick: (e) => { e.stopPropagation(); closeSearchTab(tab.id); },
+        }, icon("close"))
+      : null;
+
+    const el = h("div", {
+      class: "stab" + (isOn ? " on" : ""),
+      role: "tab",
+      tabindex: isOn ? "0" : "-1",
+      "aria-selected": isOn ? "true" : "false",
+      title: `${meta.label} — ${label}`,
+      dataset: { tabId: tab.id },
+      onclick: () => switchTab(tab.id),
+      onauxclick: (e) => {
+        if (e.button === 1 && canClose) {
+          e.preventDefault();
+          closeSearchTab(tab.id);
+        }
+      },
+      onkeydown: (e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          switchTab(tab.id);
+        }
+      },
+    },
+      h("span", { class: `stab-src src-${src}` }, meta.short),
+      h("span", { class: "stab-lbl" }, label),
+      busy ? h("span", { class: "stab-spin", title: "Ricerca in corso…" }) : count > 0 ? h("span", { class: "stab-badge" }, fmtN(count)) : null,
+      closeBtn);
+
+    bar.appendChild(el);
+  }
+
+  bar.appendChild(
+    h("button", {
+      type: "button",
+      class: "stab-add",
+      title: `Nuova scheda di ricerca (${TABS.length}/${MAX_SEARCH_TABS})`,
+      "aria-label": "Nuova scheda di ricerca",
+      onclick: () => createSearchTab({ source: activeTab ? activeTab.source : "touch", activate: true, focusSearch: true }),
+    }, icon("plus")),
+  );
+}
+
+function switchTab(tabId) {
+  const next = TABS.find((t) => t.id === tabId);
+  if (!next) return;
+  if (next === activeTab) {
+    renderSearchTabs();
+    return;
+  }
+  closeItemContextMenu();
+  closeHistoryPop();
+  searchSoon.cancel();
+  openSoon.cancel();
+  cancelInputDebounces();
+
+  const resEl = $("#results");
+  if (resEl) activeTab.scrollTop = resEl.scrollTop;
+  const qEl = $("#q");
+  if (qEl) activeTab.draftQ = qEl.value !== (activeTab.filters.text || "") ? qEl.value : null;
+  const fqEl = $("#faqQ");
+  if (fqEl) activeTab.draftFaqQ = fqEl.value !== (activeTab.faqS.filters.query || "") ? fqEl.value : null;
+
+  activeTab = next;
+  syncSearchBoxes(true);
+  renderSidebar(ctx);
+  renderAll();
+  syncReaderForActiveTab();
+  if (resEl) resEl.scrollTop = activeTab.scrollTop || 0;
+  const activeChip = $(`#searchTabsBar .stab[data-tab-id="${activeTab.id}"]`);
+  if (activeChip && activeChip.scrollIntoView) activeChip.scrollIntoView({ block: "nearest", inline: "nearest" });
+}
+
+function createSearchTab({ source = "touch", activate = true, focusSearch = true } = {}) {
+  if (TABS.length >= MAX_SEARCH_TABS) {
+    toast(`Puoi tenere aperte al massimo ${MAX_SEARCH_TABS} schede contemporaneamente.`, "info", 3000);
+    return null;
+  }
+  const id = `tab-${++tabSeq}`;
+  const tab = createTabState(id, defaultSortPref, SOURCES[source] ? source : "touch");
+  TABS.push(tab);
+  if (activate) {
+    switchTab(tab.id);
+    if (focusSearch) {
+      const box = tab.source === "faq" ? $("#faqQ") : $("#q");
+      if (box) box.focus();
+    }
+  } else {
+    renderSearchTabs();
+  }
+  return tab;
+}
+
+function closeSearchTab(tabId) {
+  if (TABS.length <= 1) return;
+  const idx = TABS.findIndex((t) => t.id === tabId);
+  if (idx < 0) return;
+  const curIdx = TABS.indexOf(activeTab);
+  const closing = TABS[idx];
+  const wasActive = closing === activeTab;
+  const nextIdx = nextActiveTabIndex(TABS.length, idx, curIdx);
+  abortTabRequests(closing);
+  TABS.splice(idx, 1);
+  if (wasActive) {
+    closeItemContextMenu();
+    closeHistoryPop();
+    searchSoon.cancel();
+    openSoon.cancel();
+    cancelInputDebounces();
+    activeTab = TABS[nextIdx] || TABS[0];
+    syncSearchBoxes(true);
+    renderSidebar(ctx);
+    renderAll();
+    syncReaderForActiveTab();
+    const resEl = $("#results");
+    if (resEl) resEl.scrollTop = activeTab.scrollTop || 0;
+  } else {
+    renderSearchTabs();
+  }
+}
+
+// ---------------------------------------------------------------- Cronologia ricerche (ultime 15)
+
+let historyOpen = false;
+let historyOutsideCleanup = null;
+
+function describeSourceForTab(src, tab = activeTab) {
+  const prev = activeTab;
+  activeTab = tab;
+  try {
+    if (src === "touch") return describeFilters(tab.filters);
+    if (src === "ar") return describeAr();
+    if (src === "storico") return describeStorico();
+    if (src === "kb") return describeKb();
+    if (src === "faq") return describeFaq();
+    return [];
+  } finally {
+    activeTab = prev;
+  }
+}
+
+function recordSearchHistoryFor(source, tab = activeTab) {
+  if (!tab) return;
+  const src = historySourceOf({ source });
+  const chips = describeSourceForTab(src, tab);
+  const text = src === "faq" ? String(tab.faqS.filters.query || "").trim() : String(tab.filters.text || "").trim();
+  const nonTextChips = chips.filter((c) => !["text", "query", "box"].includes(c.key));
+  const summary = nonTextChips.map((c) => c.label).join(" · ");
+  let label = text;
+  if (label && src !== "faq") {
+    const tid = ticketIdFrom(label);
+    if (tid) label = `#${displayTicketNumber(tid)}`;
+  }
+  if (!label) label = summary || (src === "kb" && tab.kbS.browseAll ? "Tutti gli articoli KB" : "");
+
+  const entry = buildHistoryEntry({
+    source: src,
+    text,
+    filters: src === "touch"
+      ? tab.filters
+      : src === "ar"
+        ? tab.arS.filters
+        : src === "storico"
+          ? tab.storico.filters
+          : src === "kb"
+            ? tab.kbS.filters
+            : tab.faqS.filters,
+    sort: src === "kb" ? tab.kbS.sort : src === "faq" ? tab.faqS.sort : src === "storico" ? null : tab.sort,
+    browseAll: src === "kb" ? tab.kbS.browseAll : false,
+    label,
+    summary,
+    at: Date.now(),
+  });
+  if (!entry) return;
+  S.history = recordHistoryEntry(S.history, entry, { limit: HISTORY_LIMIT });
+  kvSet("searchHistory", S.history);
+  renderHistoryBtn();
+  if (historyOpen) renderHistoryPop();
+}
+
+function renderHistoryBtn() {
+  const btn = $("#historyBtn");
+  const badge = $("#historyBadge");
+  if (!btn) return;
+  const n = (S.history || []).length;
+  btn.classList.toggle("on", historyOpen);
+  btn.setAttribute("aria-expanded", historyOpen ? "true" : "false");
+  btn.title = n ? `Cronologia ricerche (${n} di ${HISTORY_LIMIT})` : `Cronologia ricerche (fino a ${HISTORY_LIMIT} ricerche)`;
+  if (badge) {
+    badge.hidden = !n;
+    badge.textContent = n ? String(n) : "";
+  }
+}
+
+function closeHistoryPop() {
+  if (!historyOpen) return;
+  historyOpen = false;
+  const pop = $("#historyPop");
+  if (pop) {
+    pop.hidden = true;
+    pop.classList.remove("align-right");
+  }
+  if (historyOutsideCleanup) {
+    historyOutsideCleanup();
+    historyOutsideCleanup = null;
+  }
+  renderHistoryBtn();
+}
+
+function applyHistoryEntry(entry, { newTab = false } = {}) {
+  if (!entry) return;
+  closeHistoryPop();
+  const src = historySourceOf(entry);
+  if (newTab) {
+    const created = createSearchTab({ source: src, activate: true, focusSearch: false });
+    if (!created) return;
+  }
+  applySearchSnapshot(entry, { recordHistory: true });
+}
+
+function renderHistoryPop() {
+  const pop = $("#historyPop");
+  if (!pop) return;
+  clear(pop);
+  const items = S.history || [];
+
+  const head = h("div", { class: "hist-head" },
+    h("span", { class: "hist-title" },
+      icon("history"),
+      "Cronologia ricerche",
+      h("small", null, `${items.length}/${HISTORY_LIMIT}`)),
+    items.length
+      ? h("button", {
+          type: "button",
+          class: "linkbtn",
+          onclick: (e) => {
+            e.stopPropagation();
+            S.history = [];
+            kvSet("searchHistory", []);
+            renderHistoryBtn();
+            renderHistoryPop();
+            toast("Cronologia ricerche svuotata", "ok", 1600);
+          },
+        }, "Svuota")
+      : null,
+  );
+  pop.appendChild(head);
+
+  if (!items.length) {
+    pop.appendChild(h("div", { class: "hist-empty" }, "Le tue ricerche compariranno qui (fino alle ultime 15) per rieseguirle con un clic."));
+    return;
+  }
+
+  const list = h("div", { class: "hist-list" });
+  for (const entry of items) {
+    const src = historySourceOf(entry);
+    const meta = SOURCES[src] || SOURCES.touch;
+    const when = entry.at ? fmtRelative(new Date(entry.at)) : "";
+
+    const mainBtn = h("button", {
+      type: "button",
+      class: "hist-main",
+      role: "menuitem",
+      title: `Riesegui in questa scheda (${meta.label}) — Ctrl+clic per nuova scheda`,
+      onclick: (e) => applyHistoryEntry(entry, { newTab: e.ctrlKey || e.metaKey }),
+      onauxclick: (e) => {
+        if (e.button === 1) {
+          e.preventDefault();
+          applyHistoryEntry(entry, { newTab: true });
+        }
+      },
+    },
+      h("div", { class: "hist-row1" },
+        h("span", { class: `saved-src src-${src}`, title: meta.label }, meta.short),
+        h("span", { class: "hist-lbl" }, entry.label || entry.text || "Ricerca")),
+      entry.summary || when
+        ? h("div", { class: "hist-meta" },
+            entry.summary ? h("span", { class: "hist-sum", title: entry.summary }, entry.summary) : null,
+            when ? h("span", { class: "hist-at" }, when) : null)
+        : null,
+    );
+
+    const newTabBtn = h("button", {
+      type: "button",
+      class: "hist-act",
+      title: "Riesegui in una nuova scheda",
+      "aria-label": "Riesegui in una nuova scheda",
+      onclick: (e) => {
+        e.stopPropagation();
+        applyHistoryEntry(entry, { newTab: true });
+      },
+    }, icon("plus"));
+
+    const delBtn = h("button", {
+      type: "button",
+      class: "hist-act",
+      title: "Rimuovi dalla cronologia",
+      "aria-label": "Rimuovi dalla cronologia",
+      onclick: (e) => {
+        e.stopPropagation();
+        S.history = removeHistoryEntry(S.history, entry.id || entry.fingerprint);
+        kvSet("searchHistory", S.history);
+        renderHistoryBtn();
+        renderHistoryPop();
+      },
+    }, icon("close"));
+
+    list.appendChild(h("div", { class: "hist-item" }, mainBtn, h("div", { class: "hist-acts" }, newTabBtn, delBtn)));
+  }
+  pop.appendChild(list);
+}
+
+function openHistoryPop() {
+  const pop = $("#historyPop");
+  const wrap = $("#historyWrap");
+  if (!pop || !wrap) return;
+  closeItemContextMenu();
+  historyOpen = true;
+  renderHistoryPop();
+  pop.classList.remove("align-right");
+  pop.hidden = false;
+  const r = pop.getBoundingClientRect();
+  if (r.right > window.innerWidth - 12) pop.classList.add("align-right");
+  renderHistoryBtn();
+
+  const onDown = (e) => {
+    if (!wrap.contains(e.target)) closeHistoryPop();
+  };
+  const onResize = () => closeHistoryPop();
+  document.addEventListener("pointerdown", onDown, true);
+  window.addEventListener("resize", onResize);
+  historyOutsideCleanup = () => {
+    document.removeEventListener("pointerdown", onDown, true);
+    window.removeEventListener("resize", onResize);
+  };
+}
+
+function toggleHistoryPop() {
+  if (historyOpen) closeHistoryPop();
+  else openHistoryPop();
+}
+
 // ---------------------------------------------------------------- ricerca HDA Touch (+ Vecchio Cruscotto + Storico + KB Touch)
 
 function fallbackToSubject(f) {
@@ -755,10 +1308,10 @@ function mergeRowLists(...lists) {
   return out;
 }
 
-function sortUnifiedRows(rows, exactNum = "", source = S.source) {
+function sortUnifiedRows(rows, exactNum = "", source = activeTab.source, tab = activeTab) {
   if (!rows || rows.length <= 1) return rows || [];
-  if (byRelevance(source) && !exactNum) return sortByRelevance(rows, rankQueryFor(source));
-  const sortObj = source === "kb" ? S.kbS.sort : S.sort;
+  if (byRelevance(source, tab) && !exactNum) return sortByRelevance(rows, rankQueryFor(source, tab));
+  const sortObj = source === "kb" ? tab.kbS.sort : tab.sort;
   const key = sortObj && sortObj.key && sortObj.key !== "relevance" ? sortObj.key : "date";
   const desc = !sortObj || sortObj.dir !== "ASC" || sortObj.key === "relevance";
   const dir = desc ? -1 : 1;
@@ -842,8 +1395,8 @@ const CONV_CHECK_LIMIT = 1500;
 const RESULT_CACHE = new Map();
 const RESULT_CACHE_TTL = 2 * 60 * 1000;
 
-function resultCacheKey(f, size) {
-  return JSON.stringify([f, S.sort, size, S.arConnected === true, S.settings.autoWildcard !== false]);
+function resultCacheKey(f, size, sortObj = activeTab.sort) {
+  return JSON.stringify([f, sortObj, size, S.arConnected === true, S.settings.autoWildcard !== false]);
 }
 function cacheGet(key) {
   const hit = RESULT_CACHE.get(key);
@@ -886,24 +1439,25 @@ function textNarrowsNotice(f) {
   };
 }
 
-async function search({ more = false, fresh = false } = {}) {
-  if (!hda) return;
-  searchSoon.cancel();
-  if (searchAbort) searchAbort.abort();
+async function search({ more = false, fresh = false, tab = activeTab, recordHistory = !more } = {}) {
+  if (!hda || !isLiveTab(tab)) return;
+  if (tab === activeTab) searchSoon.cancel();
+  if (tab.searchAbort) tab.searchAbort.abort();
   const ac = new AbortController();
-  searchAbort = ac;
+  tab.searchAbort = ac;
 
-  const qEl = $("#q");
-  if (qEl && !more && qEl.value.trim() !== S.filters.text) {
-    S.filters.text = qEl.value.trim();
+  const qEl = tab === activeTab ? $("#q") : null;
+  if (qEl && !more && qEl.value.trim() !== tab.filters.text) {
+    tab.filters.text = qEl.value.trim();
+    tab.draftQ = null;
     refreshSidebar();
   }
 
-  const f = S.filters;
-  if (!more && f.text !== lastBoxText) {
-    lastBoxText = f.text;
-    pickPending = !!String(f.text || "").trim();
-    listFilters.touch = listFilters.ar = listFilters.storico = listFilters.kb = "";
+  const f = tab.filters;
+  if (!more && f.text !== tab.lastBoxText) {
+    tab.lastBoxText = f.text;
+    tab.pickPending = !!String(f.text || "").trim();
+    tab.listFilters.touch = tab.listFilters.ar = tab.listFilters.storico = tab.listFilters.kb = "";
   }
   const size = Number(S.settings.pageSize) || 50;
   const tid = ticketIdFrom(f.text);
@@ -913,34 +1467,43 @@ async function search({ more = false, fresh = false } = {}) {
   const textWords = tid || kbRef ? [] : queryTerms(f.text || "");
   const subjWords = queryTerms(f.subject || "");
   const multiWord = textWords.length > 1 || subjWords.length > 1;
-  const wide = !more && (multiWord || (S.sort.key === "relevance" && textWords.length > 0));
+  const wide = !more && (multiWord || (tab.sort.key === "relevance" && textWords.length > 0));
   const fetchLimit = wide ? size * Math.ceil(150 / size) : size;
 
-  const cacheKey = more ? null : resultCacheKey(f, size);
+  if (recordHistory && !more && (!isUnconstrained(f) || kbRef)) {
+    const histSrc = kbRef && tab.source === "touch"
+      ? "kb"
+      : tab.source === "ar" || tab.source === "kb" || tab.source === "storico"
+        ? tab.source
+        : "touch";
+    recordSearchHistoryFor(histSrc, tab);
+  }
+
+  const cacheKey = more ? null : resultCacheKey(f, size, tab.sort);
   if (cacheKey && !fresh) {
     const hit = cacheGet(cacheKey);
     if (hit) {
-      Object.assign(S, { page: hit.page || 1, cursor: -1, error: null, loading: false, pending: new Set() });
-      S.results = hit.results;
-      S.total = hit.total;
-      S.touchTotal = hit.touchTotal || 0;
-      const stCached = runStorico();
-      const arCached = runAr();
-      runKb();
-      stCached.then(() => { autoPickSource(); renderAll(); });
-      S.notices = [...hit.notices];
-      S.activeEffectiveFilters = hit.eff;
-      runArchiveSearch(f.text);
-      autoPickSource();
-      renderAll();
+      Object.assign(tab, { page: hit.page || 1, cursor: -1, error: null, loading: false, pending: new Set() });
+      tab.results = hit.results;
+      tab.total = hit.total;
+      tab.touchTotal = hit.touchTotal || 0;
+      const stCached = runStorico({ tab, recordHistory: false });
+      const arCached = runAr({ tab, recordHistory: false });
+      runKb({ tab, recordHistory: false });
+      stCached.then(() => { if (!isLiveTab(tab)) return; autoPickSource(tab); renderIfActive(tab); });
+      tab.notices = [...hit.notices];
+      tab.activeEffectiveFilters = hit.eff;
+      runArchiveSearch(f.text, tab);
+      autoPickSource(tab);
+      renderIfActive(tab);
       if (tid) {
         arCached.then((arFound) => {
-          if (S.filters.text !== f.text || searchAbort !== ac) return;
+          if (!isLiveTab(tab) || tab.filters.text !== f.text || tab.searchAbort !== ac) return;
           const exact = pickExactTicket(mergeRowLists(hit.results, arFound || []), f.text);
-          if (exact) return openFound(exact);
+          if (exact) return openFound(exact, tab);
           stCached.then((rows) => {
             const st = (rows || []).find((r) => r.id === ticketNumber(tid));
-            if (st && S.filters.text === f.text && searchAbort === ac) openFound(st);
+            if (st && isLiveTab(tab) && tab.filters.text === f.text && tab.searchAbort === ac) openFound(st, tab);
           });
         });
       }
@@ -950,34 +1513,34 @@ async function search({ more = false, fresh = false } = {}) {
 
   // Nota: la barra principale cerca in HDA Touch, Vecchio Cruscotto, Storico e Knowledge Base Touch.
   // NON cerca mai nelle FAQ (che hanno la propria ricerca dedicata nella scheda FAQ).
-  const storicoPromise = more ? Promise.resolve(S.storico.results) : runStorico({ fresh });
-  const arPromise = more ? Promise.resolve(S.arS.results) : runAr({ fresh });
-  const kbPromise = more ? Promise.resolve(S.kbS.results) : runKb({ fresh });
+  const storicoPromise = more ? Promise.resolve(tab.storico.results) : runStorico({ fresh, tab, recordHistory: false });
+  const arPromise = more ? Promise.resolve(tab.arS.results) : runAr({ fresh, tab, recordHistory: false });
+  const kbPromise = more ? Promise.resolve(tab.kbS.results) : runKb({ fresh, tab, recordHistory: false });
 
   if (!more) {
-    S.page = 1;
-    S.results = [];
-    S.total = 0;
-    S.touchTotal = 0;
-    S.touchScan = null;
-    S.cursor = -1;
-    S.notices = [];
-    runArchiveSearch(f.text);
+    tab.page = 1;
+    tab.results = [];
+    tab.total = 0;
+    tab.touchTotal = 0;
+    tab.touchScan = null;
+    tab.cursor = -1;
+    tab.notices = [];
+    runArchiveSearch(f.text, tab);
   } else {
-    S.page += 1;
+    tab.page += 1;
   }
   const pend = new Set();
-  S.pending = pend;
-  S.loading = true;
-  S.error = null;
-  renderAll();
+  tab.pending = pend;
+  tab.loading = true;
+  tab.error = null;
+  renderIfActive(tab);
   const t0 = Date.now();
 
   const track = (label, p) => {
     pend.add(label);
     const done = () => {
       pend.delete(label);
-      if (!ac.signal.aborted && S.loading) renderAll();
+      if (!ac.signal.aborted && isLiveTab(tab) && tab.loading) renderIfActive(tab);
     };
     return p.then((v) => (done(), v), (e) => { done(); throw e; });
   };
@@ -986,10 +1549,10 @@ async function search({ more = false, fresh = false } = {}) {
   const exactNum = tid ? ticketNumber(tid) : "";
   const show = (name, rows) => {
     parts.set(name, rows || []);
-    if (ac.signal.aborted || more) return;
-    S.results = sortUnifiedRows(mergeRowLists(...parts.values()), exactNum, "touch");
-    S.total = S.results.length;
-    renderAll();
+    if (ac.signal.aborted || more || !isLiveTab(tab)) return;
+    tab.results = sortUnifiedRows(mergeRowLists(...parts.values()), exactNum, "touch", tab);
+    tab.total = tab.results.length;
+    renderIfActive(tab);
   };
 
   const calibForSearch = { ...S.calib, primaryTermOnly: true };
@@ -1003,11 +1566,11 @@ async function search({ more = false, fresh = false } = {}) {
   const run = (filters, customLimit = fetchLimit, signal = ac.signal, calib = calibForSearch) =>
     listIncidents({
       conditions: buildConditions(filters, calib),
-      page: S.page,
-      start: (S.page - 1) * size,
+      page: tab.page,
+      start: (tab.page - 1) * size,
       limit: customLimit,
       signal,
-    });
+    }, tab);
 
   const readRawRows = (rawRows) => {
     checkReader(rawRows);
@@ -1023,16 +1586,16 @@ async function search({ more = false, fresh = false } = {}) {
     let total = 0;
     let touchTotal = 0;
 
-    if (more && S.activeEffectiveFilters && Array.isArray(S.activeEffectiveFilters.participatingGroups) && S.activeEffectiveFilters.participatingGroups.length > 0) {
+    if (more && tab.activeEffectiveFilters && Array.isArray(tab.activeEffectiveFilters.participatingGroups) && tab.activeEffectiveFilters.participatingGroups.length > 0) {
       const pgRes = await track(
         "gruppi partecipanti in Touch",
         searchParticipatingGroups(hda, {
-          filters: S.activeEffectiveFilters,
+          filters: tab.activeEffectiveFilters,
           size,
           fetchLimit: size,
-          page: S.page,
+          page: tab.page,
           more: true,
-          sort: sortSpec(),
+          sort: sortSpec(tab),
           signal: ac.signal,
           calibForSearch,
           textCalib,
@@ -1042,29 +1605,29 @@ async function search({ more = false, fresh = false } = {}) {
           lookups,
           caps: S.caps,
           onPart: (k, r) => show(k, r),
-          onNotice: (msg) => S.notices.push(msg),
+          onNotice: (msg) => tab.notices.push(msg),
           log,
         }),
       );
-      if (ac.signal.aborted) return;
+      if (ac.signal.aborted || !isLiveTab(tab)) return;
       pgMode = true;
       pgHasMore = !!pgRes.hasMore;
-      rows = sortUnifiedRows(pgRes.rows, "", "touch");
+      rows = sortUnifiedRows(pgRes.rows, "", "touch", tab);
       total = pgRes.total;
       touchTotal = pgRes.total;
       kvSet("caps", S.caps);
-    } else if (more && S.activeEffectiveFilters) {
-      const res = await run(S.activeEffectiveFilters, size, ac.signal, textCalib);
-      if (ac.signal.aborted) return;
+    } else if (more && tab.activeEffectiveFilters) {
+      const res = await run(tab.activeEffectiveFilters, size, ac.signal, textCalib);
+      if (ac.signal.aborted || !isLiveTab(tab)) return;
       rows = await verifyTouchRowsAllWords(readRawRows(res.rows), checkF(f));
       total = res.total;
       touchTotal = res.total || 0;
     } else if (isUnconstrained(f) || (kbRef && !hasNarrowingFilter(f))) {
       touchIdle = true;
-      S.activeEffectiveFilters = null;
+      tab.activeEffectiveFilters = null;
       if (kbRef) {
         const kbRows = await kbPromise.catch(() => []);
-        if (!ac.signal.aborted && kbRows && kbRows.length === 1) openFound(kbRows[0]);
+        if (!ac.signal.aborted && isLiveTab(tab) && kbRows && kbRows.length === 1) openFound(kbRows[0], tab);
       }
     } else if (hasPartGroups) {
       const pgRes = await track(
@@ -1073,9 +1636,9 @@ async function search({ more = false, fresh = false } = {}) {
           filters: f,
           size,
           fetchLimit,
-          page: S.page,
+          page: tab.page,
           more: false,
-          sort: sortSpec(),
+          sort: sortSpec(tab),
           signal: ac.signal,
           calibForSearch,
           textCalib,
@@ -1085,19 +1648,19 @@ async function search({ more = false, fresh = false } = {}) {
           lookups,
           caps: S.caps,
           onPart: (k, r) => show(k, r),
-          onNotice: (msg) => S.notices.push(msg),
+          onNotice: (msg) => tab.notices.push(msg),
           log,
         }),
       );
-      if (ac.signal.aborted) return;
+      if (ac.signal.aborted || !isLiveTab(tab)) return;
       pgMode = true;
       pgHasMore = !!pgRes.hasMore;
-      S.activeEffectiveFilters = f;
-      rows = sortUnifiedRows(pgRes.rows, "", "touch");
+      tab.activeEffectiveFilters = f;
+      rows = sortUnifiedRows(pgRes.rows, "", "touch", tab);
       total = pgRes.total;
       touchTotal = pgRes.total;
       kvSet("caps", S.caps);
-      if (f.text && hasNarrowingFilter(f) && rows.length < size) S.notices.push(textNarrowsNotice(f));
+      if (f.text && hasNarrowingFilter(f) && rows.length < size) tab.notices.push(textNarrowsNotice(f));
     } else if (f.text && !tid) {
       parts.set("ft", []);
       parts.set("sub", []);
@@ -1124,7 +1687,7 @@ async function search({ more = false, fresh = false } = {}) {
         (async () => {
           try {
             const r = await run(f, fetchLimit, ac.signal, textCalib);
-            S.activeEffectiveFilters = f;
+            tab.activeEffectiveFilters = f;
             return { rows: await verifyTouchRowsAllWords(readRawRows(r.rows), checkF(f)), total: r.total, read: r.rows.length, complete: true };
           } catch (e) {
             if (e instanceof AuthError || e.name === "AbortError") throw e;
@@ -1132,8 +1695,8 @@ async function search({ more = false, fresh = false } = {}) {
             const recentF = !f.dateFrom ? { ...f, dateFrom: twoYearsAgoDate() } : { ...f, statuses: OPEN_STATUS_IDS };
             try {
               const r2 = await run(recentF, fetchLimit, ac.signal, textCalib);
-              S.activeEffectiveFilters = recentF;
-              S.notices.push(
+              tab.activeEffectiveFilters = recentF;
+              tab.notices.push(
                 !f.dateFrom
                   ? "La ricerca nei messaggi su tutto lo storico ha superato i 25 secondi: i messaggi sono cercati negli ultimi 24 mesi."
                   : "La ricerca nei messaggi ha superato i 25 secondi: i messaggi sono cercati nei ticket aperti.",
@@ -1142,7 +1705,7 @@ async function search({ more = false, fresh = false } = {}) {
             } catch (e2) {
               if (e2 instanceof AuthError || e2.name === "AbortError") throw e2;
               log(`FullText ridotto fallito: ${e2.message}`);
-              S.activeEffectiveFilters = subF;
+              tab.activeEffectiveFilters = subF;
               return { rows: [], total: 0, error: e2 };
             }
           }
@@ -1153,27 +1716,27 @@ async function search({ more = false, fresh = false } = {}) {
       const ftRes = await ftPromise;
       if (ftRes.complete) subAc.abort();
       const subRows = await subPromise;
-      if (ac.signal.aborted) return;
+      if (ac.signal.aborted || !isLiveTab(tab)) return;
       if (ftRes.error && subErr && !subRows.length) {
-        S.notices.push(`HDA Touch ha restituito un errore nella ricerca: ${ftRes.error.message}`);
+        tab.notices.push(`HDA Touch ha restituito un errore nella ricerca: ${ftRes.error.message}`);
       }
-      rows = sortUnifiedRows(mergeRowLists(ftRes.rows, subRows), "", "touch");
+      rows = sortUnifiedRows(mergeRowLists(ftRes.rows, subRows), "", "touch", tab);
       const portalTotal = nativeText && subjWords.length <= 1;
       total = multiWord && !portalTotal ? rows.length : Math.max(ftRes.total || 0, rows.length);
       touchTotal = multiWord && !portalTotal ? 0 : ftRes.total || 0;
       if (nativeText && !more) {
-        S.touchScan = !wildSent && (ftRes.complete || ftRes.total)
-          ? { native: true, filters: JSON.parse(JSON.stringify(S.activeEffectiveFilters || f)), word: primaryTerm(textWords), step: fetchLimit, examined: 0, total: null, running: false, stopped: false, error: "" }
+        tab.touchScan = !wildSent && (ftRes.complete || ftRes.total)
+          ? { native: true, filters: JSON.parse(JSON.stringify(tab.activeEffectiveFilters || f)), word: primaryTerm(textWords), step: fetchLimit, examined: 0, total: null, running: false, stopped: false, error: "" }
           : null;
-      } else if (multiWord && !more) noteTouchScan(ftRes.read || 0, ftRes.total || 0, fetchLimit, primaryTerm(textWords), ftRes.rows.length);
-      if (hasNarrowingFilter(f) && rows.length < size) S.notices.push(textNarrowsNotice(f));
+      } else if (multiWord && !more) noteTouchScan(ftRes.read || 0, ftRes.total || 0, fetchLimit, primaryTerm(textWords), ftRes.rows.length, tab);
+      if (hasNarrowingFilter(f) && rows.length < size) tab.notices.push(textNarrowsNotice(f));
     } else if (tid) {
       parts.set("id", []);
       parts.set("ref", []);
       const variants = ticketIdVariants(f.text);
       const findOneVariant = async (v) => {
         try {
-          const r = await listIncidents({ conditions: conditionsForId(v), page: 1, start: 0, limit: 5, signal: ac.signal });
+          const r = await listIncidents({ conditions: conditionsForId(v), page: 1, start: 0, limit: 5, signal: ac.signal }, tab);
           const parsed = readRawRows(r.rows);
           if (parsed.length) return parsed;
         } catch (e) {
@@ -1182,7 +1745,7 @@ async function search({ more = false, fresh = false } = {}) {
         }
         // Fallback 1: riprova ListData/Incidents senza DOMAIN_CONDITION (es. ticket fuori dominio 1 / OPTK)
         try {
-          const r2 = await listIncidents({ conditions: [{ property: "ID", value: v, op: "eq", id: "ID" }], page: 1, start: 0, limit: 5, signal: ac.signal });
+          const r2 = await listIncidents({ conditions: [{ property: "ID", value: v, op: "eq", id: "ID" }], page: 1, start: 0, limit: 5, signal: ac.signal }, tab);
           const parsed2 = readRawRows(r2.rows);
           if (parsed2.length) return parsed2;
         } catch (e2) {
@@ -1205,26 +1768,26 @@ async function search({ more = false, fresh = false } = {}) {
 
       const idRows = await idPromise;
       const arEarly = await Promise.race([arPromise, sleep(3000).then(() => null)]);
-      if (ac.signal.aborted) return;
+      if (ac.signal.aborted || !isLiveTab(tab)) return;
       const early = pickExactTicket(mergeRowLists(idRows, arEarly || []), f.text);
       let openedId = null;
       if (early && ticketNumber(early.id) === exactNum) {
         openedId = early.id;
-        openFound(early);
+        openFound(early, tab);
       }
 
       const [arFound, refRows] = await Promise.all([arPromise, refPromise]);
-      if (ac.signal.aborted) return;
-      S.activeEffectiveFilters = f;
+      if (ac.signal.aborted || !isLiveTab(tab)) return;
+      tab.activeEffectiveFilters = f;
       const exactAr = arFound.filter((r) => ticketNumber(r.id) === exactNum);
       const otherAr = arFound.filter((r) => ticketNumber(r.id) !== exactNum);
-      rows = sortUnifiedRows(mergeRowLists(idRows, refRows), exactNum, "touch");
+      rows = sortUnifiedRows(mergeRowLists(idRows, refRows), exactNum, "touch", tab);
       total = rows.length;
-      const all = sortUnifiedRows(mergeRowLists(idRows, exactAr, refRows, otherAr), exactNum, "touch");
+      const all = sortUnifiedRows(mergeRowLists(idRows, exactAr, refRows, otherAr), exactNum, "touch", tab);
       const note = sameNumberNotice(all, tid);
-      if (note) S.notices.push(note);
+      if (note) tab.notices.push(note);
       if (hasNarrowingFilter(f)) {
-        S.notices.push({
+        tab.notices.push({
           text: `Con un numero ticket nella barra di ricerca i filtri non contano: cerco solo il ticket ${exactNum}.`,
           action: () => clearFilterKey("text"),
           actionLabel: "Togli il numero",
@@ -1233,21 +1796,21 @@ async function search({ more = false, fresh = false } = {}) {
       let opened = !!openedId;
       if (!opened) {
         const exact = pickExactTicket(all, f.text);
-        if (exact) { opened = true; openFound(exact); }
+        if (exact) { opened = true; openFound(exact, tab); }
       }
       const stRows = isLegacyNum ? await Promise.race([storicoPromise, sleep(8000).then(() => [])]) : [];
-      if (ac.signal.aborted) return;
+      if (ac.signal.aborted || !isLiveTab(tab)) return;
       const stExact = (stRows || []).find((r) => r.id === exactNum);
-      if (stExact && !opened) openFound(stExact);
+      if (stExact && !opened) openFound(stExact, tab);
       if (!all.length && stExact) {
-        S.notices.push(`Il ticket ${exactNum} è stato trovato in Ricerca avanzata.`);
+        tab.notices.push(`Il ticket ${exactNum} è stato trovato in Ricerca avanzata.`);
       } else if (!all.length) {
-        S.notices.push(
+        tab.notices.push(
           isLegacyNum && S.arConnected !== true
             ? `Il ticket ${exactNum} non è su HDA TOUCH. Clicca «Collega Area Riservata» nella barra sinistra per cercarlo nel Vecchio Cruscotto e in Ricerca avanzata.`
             : typedZ
               ? `Il ticket ${tid} non risulta su HDA TOUCH.`
-              : `Il ticket ${exactNum} non risulta né in HDA TOUCH né nel Vecchio Cruscotto${isLegacyNum && !S.storico.error ? " né in Ricerca avanzata" : ""}.`,
+              : `Il ticket ${exactNum} non risulta né in HDA TOUCH né nel Vecchio Cruscotto${isLegacyNum && !tab.storico.error ? " né in Ricerca avanzata" : ""}.`,
         );
       }
     } else {
@@ -1255,81 +1818,84 @@ async function search({ more = false, fresh = false } = {}) {
       let res;
       try {
         res = await track("HDA TOUCH", run(f, fetchLimit));
-        S.activeEffectiveFilters = f;
+        tab.activeEffectiveFilters = f;
       } catch (e) {
         if (!isTimeoutError(e) || f.statuses.length) throw e;
         const openF = { ...f, statuses: OPEN_STATUS_IDS };
         res = await track("HDA TOUCH (aperti)", run(openF, fetchLimit));
-        S.activeEffectiveFilters = openF;
-        S.notices.push("La ricerca su tutto lo storico ha superato i 25 secondi: mostro i ticket aperti. Aggiungi un filtro più specifico per includere i chiusi.");
+        tab.activeEffectiveFilters = openF;
+        tab.notices.push("La ricerca su tutto lo storico ha superato i 25 secondi: mostro i ticket aperti. Aggiungi un filtro più specifico per includere i chiusi.");
       }
-      if (ac.signal.aborted) return;
+      if (ac.signal.aborted || !isLiveTab(tab)) return;
       const found = await verifyTouchRowsAllWords(readRawRows(res.rows), f);
       show("touch", found);
-      if (ac.signal.aborted) return;
-      rows = sortUnifiedRows(found, "", "touch");
+      if (ac.signal.aborted || !isLiveTab(tab)) return;
+      rows = sortUnifiedRows(found, "", "touch", tab);
       total = multiWord ? rows.length : Math.max(res.total || 0, rows.length);
       touchTotal = multiWord ? 0 : res.total || 0;
-      if (multiWord && !more) noteTouchScan(res.rows.length, res.total || 0, fetchLimit, primaryTerm(subjWords.length > 1 ? subjWords : textWords), found.length);
+      if (multiWord && !more) noteTouchScan(res.rows.length, res.total || 0, fetchLimit, primaryTerm(subjWords.length > 1 ? subjWords : textWords), found.length, tab);
     }
 
-    if (ac.signal.aborted) return;
-    if (!more && fetchLimit > size) S.page = fetchLimit / size;
-    S.results = more ? sortUnifiedRows(mergeRowLists(S.results, rows), exactNum, "touch") : rows;
+    if (ac.signal.aborted || !isLiveTab(tab)) return;
+    if (!more && fetchLimit > size) tab.page = fetchLimit / size;
+    tab.results = more ? sortUnifiedRows(mergeRowLists(tab.results, rows), exactNum, "touch", tab) : rows;
     if (pgMode) {
-      const nTouch = touchRows().length;
-      S.total = pgHasMore ? Math.max(total, S.results.length + 1) : S.results.length;
-      S.touchTotal = pgHasMore ? Math.max(touchTotal, nTouch + 1) : nTouch;
+      const nTouch = touchRows(tab).length;
+      tab.total = pgHasMore ? Math.max(total, tab.results.length + 1) : tab.results.length;
+      tab.touchTotal = pgHasMore ? Math.max(touchTotal, nTouch + 1) : nTouch;
     } else {
-      S.total = Math.max(total, S.results.length);
-      S.touchTotal = Math.max(touchTotal, touchRows().length);
+      tab.total = Math.max(total, tab.results.length);
+      tab.touchTotal = Math.max(touchTotal, touchRows(tab).length);
     }
-    log(touchIdle ? "HDA Touch: nessuna parola e nessun filtro" : `ricerca Touch completata: ${S.results.length} ticket in ${Date.now() - t0} ms`);
+    log(touchIdle ? "HDA Touch: nessuna parola e nessun filtro" : `ricerca Touch completata: ${tab.results.length} ticket in ${Date.now() - t0} ms`);
     const firstTouch = rows.find((r) => r.source !== "ar" && r.id && r.subject);
     if (!S.sampleTicket && firstTouch) S.sampleTicket = { id: firstTouch.id, subject: firstTouch.subject };
     lookups.harvest(rows.filter((r) => r.source !== "ar"));
     harvestTypes(rows.filter((r) => r.source !== "ar"));
     if (S.connected !== true && !touchIdle) setConn(true);
-    if (cacheKey && !S.touchScan) cachePut(cacheKey, { results: S.results, total: S.total, touchTotal: S.touchTotal, page: S.page, notices: S.notices, eff: S.activeEffectiveFilters && JSON.parse(JSON.stringify(S.activeEffectiveFilters)) });
+    if (cacheKey && !tab.touchScan) cachePut(cacheKey, { results: tab.results, total: tab.total, touchTotal: tab.touchTotal, page: tab.page, notices: tab.notices, eff: tab.activeEffectiveFilters && JSON.parse(JSON.stringify(tab.activeEffectiveFilters)) });
     archivedMap(rows.map((r) => r.id))
-      .then((m) => { for (const [k, v] of m) S.archived.set(k, v); renderAll(); })
+      .then((m) => { for (const [k, v] of m) S.archived.set(k, v); renderIfActive(tab); })
       .catch(() => {});
   } catch (e) {
-    if (e.name === "AbortError" || ac.signal.aborted) return;
+    if (e.name === "AbortError" || ac.signal.aborted || !isLiveTab(tab)) return;
     log("ricerca: " + e.message);
-    if (more) S.page -= 1;
-    S.error = e;
+    if (more) tab.page -= 1;
+    tab.error = e;
     if (e instanceof AuthError) setConn(false);
     const arFallback = await arPromise.catch(() => []);
-    if (ac.signal.aborted) return;
+    if (ac.signal.aborted || !isLiveTab(tab)) return;
     if (tid && arFallback && arFallback.length) {
       const exact = pickExactTicket(arFallback, f.text);
-      if (exact) openFound(exact);
+      if (exact) openFound(exact, tab);
     }
   } finally {
-    if (searchAbort === ac) {
-      S.loading = false;
-      autoPickSource();
-      renderAll();
+    if (tab.searchAbort === ac) {
+      tab.loading = false;
+      if (isLiveTab(tab)) {
+        autoPickSource(tab);
+        renderIfActive(tab);
+      }
     }
   }
 }
 
-function noteTouchScan(read, total, step, word, ok) {
-  S.touchScan = total > read && read > 0
-    ? { filters: JSON.parse(JSON.stringify(S.activeEffectiveFilters || S.filters)), word, step, examined: read, total, running: false, stopped: false, error: "" }
+function noteTouchScan(read, total, step, word, ok, tab = activeTab) {
+  tab.touchScan = total > read && read > 0
+    ? { filters: JSON.parse(JSON.stringify(tab.activeEffectiveFilters || tab.filters)), word, step, examined: read, total, running: false, stopped: false, error: "" }
     : null;
 }
 
 const TOUCH_SCAN_MAX = 1500;
 async function scanTouchRest() {
-  const scan = S.touchScan;
-  const ac = searchAbort;
+  const tab = activeTab;
+  const scan = tab.touchScan;
+  const ac = tab.searchAbort;
   if (!scan || scan.running || !hda || !ac) return;
   Object.assign(scan, { running: true, stopped: false, error: "" });
-  renderAll();
+  renderIfActive(tab);
   const startAt = scan.examined;
-  const live = () => S.touchScan === scan && searchAbort === ac && !ac.signal.aborted;
+  const live = () => isLiveTab(tab) && tab.touchScan === scan && tab.searchAbort === ac && !ac.signal.aborted;
   try {
     while (scan.total == null || scan.examined < scan.total) {
       if (scan.examined - startAt >= TOUCH_SCAN_MAX) { scan.stopped = true; break; }
@@ -1339,7 +1905,7 @@ async function scanTouchRest() {
         start: scan.examined,
         limit: scan.step,
         signal: ac.signal,
-      });
+      }, tab);
       if (!live()) return;
       if (!res.rows.length) { scan.total = scan.examined; break; }
       checkReader(res.rows);
@@ -1347,17 +1913,17 @@ async function scanTouchRest() {
       if (!live()) return;
       scan.examined += res.rows.length;
       scan.total = Math.max(res.total || 0, scan.examined);
-      S.results = sortUnifiedRows(mergeRowLists(S.results, ok), "", "touch");
-      S.total = S.results.length;
+      tab.results = sortUnifiedRows(mergeRowLists(tab.results, ok), "", "touch", tab);
+      tab.total = tab.results.length;
       lookups.harvest(ok);
-      renderAll();
+      renderIfActive(tab);
     }
   } catch (e) {
     if (e.name === "AbortError" || !live()) return;
     scan.error = e.message;
   } finally {
     scan.running = false;
-    if (live()) renderAll();
+    if (live()) renderIfActive(tab);
   }
 }
 
@@ -1391,14 +1957,14 @@ function harvestTypes(rows) {
   if (changed) kvSet("typesSeen", S.typesSeen);
 }
 
-let archiveSeq = 0;
-async function runArchiveSearch(text = S.filters.text) {
-  const my = ++archiveSeq;
-  const q = String(text ?? S.filters.text ?? "").trim();
-  const f = S.archiveFilters;
-  const inArchiveView = S.view === "archive";
+async function runArchiveSearch(text, tab = activeTab) {
+  if (!isLiveTab(tab)) return;
+  const my = ++tab.archiveSeq;
+  const q = String(text ?? tab.filters.text ?? "").trim();
+  const f = tab.archiveFilters;
+  const inArchiveView = tab.view === "archive";
   if (!q && !hasArchiveFilter(f) && !inArchiveView) {
-    S.archiveHits = [];
+    tab.archiveHits = [];
     return;
   }
   try {
@@ -1409,14 +1975,14 @@ async function runArchiveSearch(text = S.filters.text) {
       dateTo: f.dateTo,
       tag: f.tag,
       onlyNotes: f.onlyNotes,
-      sort: S.archiveSort.key,
-      dir: S.archiveSort.dir,
+      sort: tab.archiveSort.key,
+      dir: tab.archiveSort.dir,
       allowEmpty: inArchiveView,
       annotations: S.annotations,
     });
-    if (my !== archiveSeq) return;
-    S.archiveHits = hits;
-    renderAll();
+    if (my !== tab.archiveSeq || !isLiveTab(tab)) return;
+    tab.archiveHits = hits;
+    renderIfActive(tab);
   } catch (e) {
     log("archivio: " + e.message);
   }
@@ -1500,30 +2066,29 @@ function pickOnlyNotes(on) {
 
 // ---------------------------------------------------------------- conteggi e auto-switch fonti
 
-function sourceCounts() {
-  const nTouch = touchRows().length;
+function sourceCounts(tab = activeTab) {
+  const nTouch = touchRows(tab).length;
   return {
-    touch: S.loading ? nTouch : Math.max(nTouch, S.touchTotal || 0),
-    ar: arRows().length,
-    storico: Math.max(S.storico.total || 0, S.storico.results.length),
-    kb: Math.max(S.kbS.total || 0, S.kbS.results.length),
-    faq: Math.max(S.faqS.total || 0, S.faqS.results.length),
+    touch: tab.loading ? nTouch : Math.max(nTouch, tab.touchTotal || 0),
+    ar: arRows(tab).length,
+    storico: Math.max(tab.storico.total || 0, tab.storico.results.length),
+    kb: Math.max(tab.kbS.total || 0, tab.kbS.results.length),
+    faq: Math.max(tab.faqS.total || 0, tab.faqS.results.length),
   };
 }
 
-let pickPending = false;
-let lastBoxText = null;
-function autoPickSource() {
-  if (!pickPending || !isResultsView() || S.source === "faq" || S.loading || S.storico.loading || S.arS.loading || S.kbS.loading) return;
-  pickPending = false;
-  const c = sourceCounts();
-  if (c[S.source]) return;
+function autoPickSource(tab = activeTab) {
+  if (!tab || !tab.pickPending || !isResultsView(tab) || tab.source === "faq" || tab.loading || tab.storico.loading || tab.arS.loading || tab.kbS.loading) return;
+  tab.pickPending = false;
+  const c = sourceCounts(tab);
+  if (c[tab.source]) return;
   // Auto-switch solo tra le fonti interrogate dalla barra principale (MAI FAQ!)
   const next = ["touch", "kb", "ar", "storico"].find((k) => c[k]);
-  if (next && next !== S.source) {
-    S.source = next;
-    S.cursor = -1;
-    refreshSidebar();
+  if (next && next !== tab.source) {
+    tab.source = next;
+    tab.cursor = -1;
+    if (tab === activeTab) refreshSidebar();
+    renderSearchTabs();
   }
 }
 
@@ -1575,51 +2140,53 @@ function withArNames(r) {
 
 // ---------------------------------------------------------------- Vecchio Cruscotto
 
-function arQuery() {
-  const text = String(S.filters.text || "").trim();
+function arQuery(tab = activeTab) {
+  const text = String(tab.filters.text || "").trim();
   if (kbCodeFrom(text)) return null;
   const tid = ticketIdFrom(text);
   if (tid) return /z$/i.test(text) ? null : { ticketId: ticketNumber(tid) };
-  const filters = S.arS.filters;
+  const filters = tab.arS.filters;
   if (!text && !hasArFilter(filters)) return null;
   return { text, filters: { ...filters } };
 }
 
 const AR_RESULT_TTL = 2 * 60 * 1000;
-let arSeq = 0;
-let arInflight = null;
-function runAr({ fresh = false } = {}) {
-  const st = S.arS;
-  const q = ar ? arQuery() : null;
+function runAr({ fresh = false, tab = activeTab, recordHistory = false } = {}) {
+  if (!isLiveTab(tab)) return Promise.resolve([]);
+  const st = tab.arS;
+  const q = ar ? arQuery(tab) : null;
   const key = q ? JSON.stringify(q) : "";
   const exactNum = (q && q.ticketId) || "";
   if (!q) {
-    arSeq++; arInflight = null; names.queue.length = 0;
+    tab.arSeq++;
+    tab.arInflight = null;
+    if (tab === activeTab) names.queue.length = 0;
     Object.assign(st, { results: [], loading: false, error: null, key: "", notices: [] });
     return Promise.resolve([]);
   }
-  if (!fresh && arInflight && arInflight.key === key) return arInflight.promise;
+  if (recordHistory) recordSearchHistoryFor("ar", tab);
+  if (!fresh && tab.arInflight && tab.arInflight.key === key) return tab.arInflight.promise;
   if (!fresh && key === st.key && !st.error && Date.now() - st.at < (st.full ? 5 : 1) * AR_RESULT_TTL) {
-    st.results = sortUnifiedRows(st.results, exactNum, "ar");
+    st.results = sortUnifiedRows(st.results, exactNum, "ar", tab);
     return Promise.resolve(st.results);
   }
-  const my = ++arSeq;
-  names.queue.length = 0;
+  const my = ++tab.arSeq;
+  if (tab === activeTab) names.queue.length = 0;
   Object.assign(st, { results: [], loading: true, error: null, key: "", notices: [], full: false, progress: "" });
-  renderAll();
+  renderIfActive(tab);
   const info = {};
   const promise = ensureCentre()
     .then(() => ar.search({ ...q, force: fresh }, info))
     .then((rows) => {
       if (ar.state.connected) setArConn(true);
-      if (my !== arSeq) return rows || [];
-      st.results = sortUnifiedRows(rows || [], exactNum, "ar");
+      if (my !== tab.arSeq || !isLiveTab(tab)) return rows || [];
+      st.results = sortUnifiedRows(rows || [], exactNum, "ar", tab);
       st.key = key;
       st.at = Date.now();
       if (!exactNum && info.max && info.raw >= info.max) {
         st.notices.push({
           text: `Il Vecchio Cruscotto restituisce al massimo ${info.max} ticket per ricerca: alcuni possono mancare.`,
-          action: () => runArAll(),
+          action: () => runArAll(tab),
           actionLabel: "Cerca tutti",
         });
       }
@@ -1631,54 +2198,60 @@ function runAr({ fresh = false } = {}) {
     .catch((e) => {
       log(`vecchio cruscotto: ${e.message}`);
       if (ar && ar.state.connected === false) setArConn(false);
-      if (my === arSeq) st.error = e;
+      if (my === tab.arSeq && isLiveTab(tab)) st.error = e;
       return [];
     })
     .finally(() => {
-      if (arInflight && arInflight.promise === promise) arInflight = null;
-      if (my !== arSeq) return;
+      if (tab.arInflight && tab.arInflight.promise === promise) tab.arInflight = null;
+      if (my !== tab.arSeq || !isLiveTab(tab)) return;
       st.loading = false;
-      autoPickSource();
-      renderAll();
+      autoPickSource(tab);
+      renderIfActive(tab);
     });
-  arInflight = { key, promise };
+  tab.arInflight = { key, promise };
   return promise;
 }
 
-async function runArAll() {
-  const st = S.arS;
-  const q = ar ? arQuery() : null;
+async function runArAll(tab = activeTab) {
+  if (!isLiveTab(tab)) return;
+  const st = tab.arS;
+  const q = ar ? arQuery(tab) : null;
   if (!q || q.ticketId) return;
   const key = JSON.stringify(q);
-  const my = ++arSeq;
-  arInflight = null;
-  names.queue.length = 0;
+  const my = ++tab.arSeq;
+  tab.arInflight = null;
+  if (tab === activeTab) names.queue.length = 0;
   Object.assign(st, { loading: true, error: null, notices: [], progress: "" });
-  renderAll();
+  renderIfActive(tab);
   try {
     await ensureCentre();
     const res = await ar.searchAll(q, {
-      isCancelled: () => my !== arSeq,
+      isCancelled: () => my !== tab.arSeq || !isLiveTab(tab),
       onProgress: (p) => {
-        if (my !== arSeq) return;
+        if (my !== tab.arSeq || !isLiveTab(tab)) return;
         st.progress = `${p.rows.toLocaleString("it-IT")} ticket finora · ${p.queries} richieste`;
-        const n = document.querySelector("#results .loading .ar-progress");
-        if (n) n.textContent = st.progress;
+        if (tab === activeTab) {
+          const n = document.querySelector("#results .loading .ar-progress");
+          if (n) n.textContent = st.progress;
+        }
       },
     });
-    if (my !== arSeq || res.cancelled) return;
-    st.results = sortUnifiedRows(res.rows, "", "ar");
+    if (my !== tab.arSeq || res.cancelled || !isLiveTab(tab)) return;
+    st.results = sortUnifiedRows(res.rows, "", "ar", tab);
     Object.assign(st, { key, at: Date.now(), full: true });
     st.notices.push(`Ricerca completa: ${res.rows.length.toLocaleString("it-IT")} ticket in ${res.queries} periodi.`);
   } catch (e) {
     if (ar && ar.state.connected === false) setArConn(false);
-    if (my === arSeq) st.error = e;
+    if (my === tab.arSeq && isLiveTab(tab)) st.error = e;
   } finally {
-    if (my === arSeq) { Object.assign(st, { loading: false, progress: "" }); renderAll(); }
+    if (my === tab.arSeq && isLiveTab(tab)) {
+      Object.assign(st, { loading: false, progress: "" });
+      renderIfActive(tab);
+    }
   }
 }
 
-function arChanged() { refreshSidebar(); runAr(); renderAll(); }
+function arChanged() { refreshSidebar(); runAr({ tab: activeTab, recordHistory: true }); renderAll(); }
 function arSetFilter(key, val) {
   if (key && typeof key === "object") Object.assign(S.arS.filters, key);
   else S.arS.filters[key] = val;
@@ -1715,45 +2288,46 @@ function clearArKey(key) {
 
 // ---------------------------------------------------------------- Knowledge Base (HD Touch — KBArticles)
 
-function kbQuery() {
-  const text = String(S.filters.text || "").trim();
+function kbQuery(tab = activeTab) {
+  const text = String(tab.filters.text || "").trim();
   const ref = kbCodeFrom(text);
   if (ref) return { text, filters: null, browseAll: false };
   // Un numero ticket puro (es. 11943797 o 9876543Z) non è una ricerca KB
   const tid = ticketIdFrom(text);
-  if (tid) return hasKbFilter(S.kbS.filters) || S.kbS.browseAll ? { text: "", filters: { ...S.kbS.filters }, browseAll: S.kbS.browseAll } : null;
-  const filters = S.kbS.filters;
-  if (!text && !hasKbFilter(filters) && !S.kbS.browseAll) return null;
-  return { text, filters: { ...filters }, browseAll: S.kbS.browseAll };
+  if (tid) return hasKbFilter(tab.kbS.filters) || tab.kbS.browseAll ? { text: "", filters: { ...tab.kbS.filters }, browseAll: tab.kbS.browseAll } : null;
+  const filters = tab.kbS.filters;
+  if (!text && !hasKbFilter(filters) && !tab.kbS.browseAll) return null;
+  return { text, filters: { ...filters }, browseAll: tab.kbS.browseAll };
 }
 
 const KB_RESULT_TTL = 2 * 60 * 1000;
-let kbSeq = 0;
 
-async function runKb({ more = false, fresh = false } = {}) {
-  const st = S.kbS;
+async function runKb({ more = false, fresh = false, tab = activeTab, recordHistory = false } = {}) {
+  if (!isLiveTab(tab)) return [];
+  const st = tab.kbS;
   if (!kb) return [];
-  const q = kbQuery();
+  const q = kbQuery(tab);
   if (!q) {
-    kbSeq++;
-    if (kbAbort) kbAbort.abort();
+    tab.kbSeq++;
+    if (tab.kbAbort) { try { tab.kbAbort.abort(); } catch { /* */ } tab.kbAbort = null; }
     Object.assign(st, { results: [], total: 0, page: 1, loading: false, error: null, key: "", notices: [] });
     return [];
   }
+  if (recordHistory && !more) recordSearchHistoryFor("kb", tab);
   const wild = S.settings.autoWildcard !== false;
   const key = JSON.stringify([q, st.sort, wild]);
   if (!more && !fresh && key === st.key && !st.error && Date.now() - st.at < KB_RESULT_TTL) {
-    st.results = sortUnifiedRows(st.results, "", "kb");
+    st.results = sortUnifiedRows(st.results, "", "kb", tab);
     return st.results;
   }
-  if (kbAbort) kbAbort.abort();
+  if (tab.kbAbort) { try { tab.kbAbort.abort(); } catch { /* */ } }
   const ac = new AbortController();
-  kbAbort = ac;
-  const my = ++kbSeq;
+  tab.kbAbort = ac;
+  const my = ++tab.kbSeq;
   const nextPage = more ? st.page + 1 : 1;
   if (!more) Object.assign(st, { results: [], total: 0, page: 1, notices: [] });
   Object.assign(st, { loading: true, error: null });
-  renderAll();
+  renderIfActive(tab);
   try {
     const res = await kb.search({
       text: q.text,
@@ -1765,29 +2339,29 @@ async function runKb({ more = false, fresh = false } = {}) {
       sort: st.sort,
       signal: ac.signal,
     });
-    if (my !== kbSeq || ac.signal.aborted) return [];
+    if (my !== tab.kbSeq || ac.signal.aborted || !isLiveTab(tab)) return [];
     st.page = nextPage;
     const byId = new Map((more ? st.results : []).map((r) => [r.id, r]));
     for (const r of res.rows || []) if (!byId.has(r.id)) byId.set(r.id, r);
-    st.results = sortUnifiedRows([...byId.values()], "", "kb");
+    st.results = sortUnifiedRows([...byId.values()], "", "kb", tab);
     st.total = Math.max(res.total || 0, st.results.length);
     st.key = key;
     st.at = Date.now();
     archivedMap(st.results.map((r) => r.id))
-      .then((m) => { for (const [k, v] of m) S.archived.set(k, v); renderAll(); })
+      .then((m) => { for (const [k, v] of m) S.archived.set(k, v); renderIfActive(tab); })
       .catch(() => {});
     return st.results;
   } catch (e) {
-    if (e.name === "AbortError" || my !== kbSeq) return [];
+    if (e.name === "AbortError" || my !== tab.kbSeq || !isLiveTab(tab)) return [];
     log(`KB Touch: ${e.message}`);
     st.error = e;
     if (e instanceof AuthError) setConn(false);
     return [];
   } finally {
-    if (my === kbSeq) {
+    if (my === tab.kbSeq && isLiveTab(tab)) {
       st.loading = false;
-      autoPickSource();
-      renderAll();
+      autoPickSource(tab);
+      renderIfActive(tab);
     }
   }
 }
@@ -1795,7 +2369,7 @@ async function runKb({ more = false, fresh = false } = {}) {
 function kbChanged() {
   S.kbS.browseAll = false;
   refreshSidebar();
-  runKb();
+  runKb({ tab: activeTab, recordHistory: true });
   renderAll();
 }
 
@@ -1813,7 +2387,7 @@ function kbReset() {
 
 function kbBrowseAll() {
   S.kbS.browseAll = true;
-  runKb({ fresh: true });
+  runKb({ fresh: true, tab: activeTab, recordHistory: true });
 }
 
 function describeKb() {
@@ -1859,64 +2433,66 @@ function clearKbKey(key) {
 // ---------------------------------------------------------------- FAQ (HD Touch — ricerca dedicata!)
 
 const FAQ_RESULT_TTL = 2 * 60 * 1000;
-let faqSeq = 0;
 
-async function runFaq({ fresh = false } = {}) {
-  const st = S.faqS;
+async function runFaq({ fresh = false, tab = activeTab, recordHistory = false } = {}) {
+  if (!isLiveTab(tab)) return [];
+  const st = tab.faqS;
   if (!faq) return [];
   const f = { ...st.filters };
+  if (recordHistory && hasFaqFilter(f)) recordSearchHistoryFor("faq", tab);
   const key = JSON.stringify([f, st.sort]);
   if (!fresh && key === st.key && !st.error && Date.now() - st.at < FAQ_RESULT_TTL) {
     return st.results;
   }
-  if (faqAbort) faqAbort.abort();
+  if (tab.faqAbort) { try { tab.faqAbort.abort(); } catch { /* */ } }
   const ac = new AbortController();
-  faqAbort = ac;
-  const my = ++faqSeq;
+  tab.faqAbort = ac;
+  const my = ++tab.faqSeq;
   Object.assign(st, { loading: true, error: null, notices: [], loadedOnce: true });
-  renderAll();
+  renderIfActive(tab);
   try {
     const res = await faq.search({ filters: f, sort: st.sort, limit: 200, signal: ac.signal });
-    if (my !== faqSeq || ac.signal.aborted) return [];
+    if (my !== tab.faqSeq || ac.signal.aborted || !isLiveTab(tab)) return [];
     st.results = res.rows || [];
     st.total = Math.max(res.total || 0, st.results.length);
     st.key = key;
     st.at = Date.now();
     archivedMap(st.results.map((r) => r.id))
-      .then((m) => { for (const [k, v] of m) S.archived.set(k, v); renderAll(); })
+      .then((m) => { for (const [k, v] of m) S.archived.set(k, v); renderIfActive(tab); })
       .catch(() => {});
     return st.results;
   } catch (e) {
-    if (e.name === "AbortError" || my !== faqSeq) return [];
+    if (e.name === "AbortError" || my !== tab.faqSeq || !isLiveTab(tab)) return [];
     log(`FAQ Touch: ${e.message}`);
     st.error = e;
     if (e instanceof AuthError) setConn(false);
     return [];
   } finally {
-    if (my === faqSeq) {
+    if (my === tab.faqSeq && isLiveTab(tab)) {
       st.loading = false;
-      renderAll();
+      renderIfActive(tab);
     }
   }
 }
 
-function faqChanged() {
+function faqChanged({ recordHistory = true } = {}) {
   refreshSidebar();
   syncSearchBoxes();
-  runFaq();
+  runFaq({ tab: activeTab, recordHistory });
   renderAll();
 }
 
 function faqSetFilter(key, val) {
   if (key && typeof key === "object") Object.assign(S.faqS.filters, key);
   else S.faqS.filters[key] = val;
-  faqChanged();
+  faqChanged({ recordHistory: true });
 }
 
 function faqReset() {
   S.faqS.filters = emptyFaqFilters();
+  activeTab.draftFaqQ = null;
   listFilters.faq = "";
-  faqChanged();
+  faqChanged({ recordHistory: false });
 }
 
 function describeFaq() {
@@ -1940,39 +2516,41 @@ function describeFaq() {
 }
 
 function clearFaqKey(key) {
+  if (key === "query") return clearSearchBox("faq");
   if (key === "period") return faqSetFilter({ dateFrom: "", dateTo: "" });
   faqSetFilter(key, emptyFaqFilters()[key]);
 }
 
 // ---------------------------------------------------------------- Storico (Area Riservata)
 
-function storicoQuery() {
-  const text = String(S.filters.text || "").trim();
+function storicoQuery(tab = activeTab) {
+  const text = String(tab.filters.text || "").trim();
   if (ticketIdFrom(text) && isLegacyTicketNumber(text)) return { ...emptyStoricoFilters(), dateTo: "", number: ticketNumber(ticketIdFrom(text)), fromBox: true };
-  if (hasStoricoFilter(S.storico.filters)) return { ...S.storico.filters };
+  if (hasStoricoFilter(tab.storico.filters)) return { ...tab.storico.filters };
   return null;
 }
 
-let storicoSeq = 0;
-async function runStorico({ more = false, fresh = false } = {}) {
-  const st = S.storico;
+async function runStorico({ more = false, fresh = false, tab = activeTab, recordHistory = false } = {}) {
+  if (!isLiveTab(tab)) return [];
+  const st = tab.storico;
   if (!storico) return [];
-  const q = storicoQuery();
+  const q = storicoQuery(tab);
   const key = q ? JSON.stringify(q) : "";
   if (!q) {
-    storicoSeq++;
+    tab.storicoSeq++;
     Object.assign(st, { results: [], total: 0, error: null, key: "", loading: false });
     return [];
   }
+  if (recordHistory && !more) recordSearchHistoryFor("storico", tab);
   if (!more && !fresh && key === st.key && !st.error) return st.results;
-  const my = ++storicoSeq;
+  const my = ++tab.storicoSeq;
   if (!more) Object.assign(st, { results: [], total: 0 });
   Object.assign(st, { loading: true, error: null, key });
-  renderAll();
+  renderIfActive(tab);
   try {
     await ensureCentre();
     const res = await storico.search(q, { start: more ? st.results.length : 0, rows: Number(S.settings.pageSize) || 50, force: fresh });
-    if (my !== storicoSeq) return [];
+    if (my !== tab.storicoSeq || !isLiveTab(tab)) return [];
     setArConn(true);
     const seen = new Set(more ? st.results.map((r) => r.ttCodice) : []);
     const fresh_ = res.rows.filter((r) => !seen.has(r.ttCodice));
@@ -1986,14 +2564,18 @@ async function runStorico({ more = false, fresh = false } = {}) {
     }
     return st.results;
   } catch (e) {
-    if (my !== storicoSeq) return [];
+    if (my !== tab.storicoSeq || !isLiveTab(tab)) return [];
     if (ar && ar.state.connected === false) setArConn(false);
     st.error = e;
     st.key = "";
     log("storico: " + e.message);
     return [];
   } finally {
-    if (my === storicoSeq) { st.loading = false; autoPickSource(); renderAll(); }
+    if (my === tab.storicoSeq && isLiveTab(tab)) {
+      st.loading = false;
+      autoPickSource(tab);
+      renderIfActive(tab);
+    }
   }
 }
 
@@ -2099,7 +2681,7 @@ async function storicoLookup(kind, q) {
   return [...out.values()].slice(0, 20);
 }
 
-function storicoChanged() { refreshSidebar(); runStorico(); renderAll(); }
+function storicoChanged() { refreshSidebar(); runStorico({ tab: activeTab, recordHistory: true }); renderAll(); }
 function storicoSetFilter(key, val) {
   if (key && typeof key === "object") Object.assign(S.storico.filters, key);
   else S.storico.filters[key] = val;
@@ -2134,45 +2716,46 @@ function clearStoricoKey(key) {
 // ---------------------------------------------------------------- navigazione (Left Rail + Workspace Header)
 
 function pickSource(src) {
-  pickPending = false;
+  activeTab.pickPending = false;
   const changed = S.source !== src;
   S.source = src;
   S.view = "results";
   S.cursor = -1;
   if (changed) renderSidebar(ctx);
   syncSearchBoxes();
-  if (resultsTextDirty) {
-    resultsTextDirty = false;
-    search();
+  if (activeTab.resultsTextDirty) {
+    activeTab.resultsTextDirty = false;
+    search({ tab: activeTab });
   }
   // Prima visita alla scheda FAQ: carica automaticamente le FAQ di Touch (1 richiesta rapida)
   if (src === "faq" && !S.faqS.loadedOnce && S.connected !== false) {
-    runFaq();
+    runFaq({ tab: activeTab });
   }
   renderAll();
 }
 
 function pickView(view) {
-  pickPending = false;
+  activeTab.pickPending = false;
   const prev = S.view;
   S.view = view;
   S.cursor = -1;
-  if (view === "results" && resultsTextDirty) {
-    resultsTextDirty = false;
-    search();
+  if (view === "results" && activeTab.resultsTextDirty) {
+    activeTab.resultsTextDirty = false;
+    search({ tab: activeTab });
   }
-  if (view === "archive") runArchiveSearch();
+  if (view === "archive") runArchiveSearch(undefined, activeTab);
   if (prev !== view) refreshSidebar();
   renderAll();
 }
 
-function openFound(row) {
+function openFound(row, tab = activeTab) {
+  if (!isLiveTab(tab)) return;
   const src = sourceOf(row);
-  if (isResultsView() && S.source !== src) {
-    S.source = src;
-    refreshSidebar();
+  if (isResultsView(tab) && tab.source !== src) {
+    tab.source = src;
+    if (tab === activeTab) refreshSidebar();
   }
-  openTicket(row.id, row);
+  openTicket(row.id, row, { tab });
 }
 
 const DATE_CHIP_KEYS = new Set(["dateFrom", "dateTo", "updFrom", "updTo", "period", "dates", "statusDateFrom"]);
@@ -2638,8 +3221,10 @@ function favoritesFilterBar() {
 }
 
 function renderAll() {
+  renderSearchTabs();
   renderNavRail();
   renderWorkspaceHeader();
+  renderHistoryBtn();
   renderDateBar(ctx);
   renderResults();
   renderActivityPanel();
@@ -2689,9 +3274,13 @@ function renderResults() {
     const map = src === "kb" ? KB_SORTS : src === "faq" ? FAQ_SORTS : SORTS;
     const curSort = src === "kb" ? kbS.sort : src === "faq" ? faqS.sort : S.sort;
     const onSortChange = () => {
-      if (src === "kb") runKb({ fresh: false });
-      else if (src === "faq") runFaq({ fresh: false });
-      else { kvSet("sort", S.sort); search(); }
+      if (src === "kb") runKb({ fresh: false, recordHistory: false });
+      else if (src === "faq") runFaq({ fresh: false, recordHistory: false });
+      else {
+        defaultSortPref = { ...S.sort };
+        kvSet("sort", S.sort);
+        search({ recordHistory: false });
+      }
     };
     const sortSel = h("select", { class: "input", title: "Ordina per", onchange: (e) => { curSort.key = e.target.value; onSortChange(); } },
       Object.entries(map).map(([k, s]) => h("option", { value: k, selected: curSort.key === k ? true : null }, s.label)));
@@ -2716,7 +3305,7 @@ function renderResults() {
     ? h("button", {
         class: "btn btn-small btn-icon btn-subtle",
         title: "Aggiorna (rifà la ricerca sul portale)",
-        onclick: () => (src === "storico" ? runStorico({ fresh: true }) : src === "ar" ? runAr({ fresh: true }) : src === "kb" ? runKb({ fresh: true }) : src === "faq" ? runFaq({ fresh: true }) : search({ fresh: true })),
+        onclick: () => (src === "storico" ? runStorico({ fresh: true }) : src === "ar" ? runAr({ fresh: true }) : src === "kb" ? runKb({ fresh: true }) : src === "faq" ? runFaq({ fresh: true }) : search({ fresh: true, recordHistory: false })),
       }, icon("reload"))
     : null;
 
@@ -2943,6 +3532,7 @@ function renderResults() {
 }
 
 function clearFilterKey(key) {
+  if (key === "text") return clearSearchBox("main");
   const empty = emptyFilters();
   if (key in empty) S.filters[key] = empty[key];
   filtersChanged(true);
@@ -2974,30 +3564,37 @@ function applyCachedOperatorGroups(full) {
   return missing;
 }
 
-async function openTicket(id, row, { force = false } = {}) {
+async function openTicket(id, row, { force = false, tab = activeTab } = {}) {
+  if (!isLiveTab(tab)) return;
   if (!row && id) {
     const want = String(id).trim();
     row =
-      S.results.find((r) => r.id === want) ||
-      S.kbS.results.find((r) => r.id === want) ||
-      S.faqS.results.find((r) => r.id === want) ||
-      (ticketIdFrom(want) ? pickExactTicket(mergeRowLists(S.results, S.arS.results), want, { allowSingle: false }) : null) ||
-      S.arS.results.find((r) => r.id === want) ||
-      S.storico.results.find((r) => r.id === want) ||
+      tab.results.find((r) => r.id === want) ||
+      tab.kbS.results.find((r) => r.id === want) ||
+      tab.faqS.results.find((r) => r.id === want) ||
+      (ticketIdFrom(want) ? pickExactTicket(mergeRowLists(tab.results, tab.arS.results), want, { allowSingle: false }) : null) ||
+      tab.arS.results.find((r) => r.id === want) ||
+      tab.storico.results.find((r) => r.id === want) ||
       reviveRow((S.favorites.find((x) => x.id === want) || {}).row) ||
       reviveRow((S.annotations.get(want) || {}).row) ||
       null;
   }
   id = row && row.id ? String(row.id) : isKbId(id) || isFaqId(id) ? String(id).toUpperCase() : ticketIdFrom(id) || String(id || "").trim();
   if (!id) return;
-  if (!force && S.current === id && !$("#reader").hidden) return;
+  if (!force && tab.current === id && (tab !== activeTab || !$("#reader").hidden)) return;
   row = withArNames(row);
-  const my = ++openSeq;
-  S.current = id;
-  $("#layout").classList.add("reading");
-  for (const n of document.querySelectorAll("#results .item")) n.classList.toggle("sel", n.dataset.id === id);
-  ui.readerSearch = "";
-  renderReaderLoading(ctx, id, row);
+  const my = ++tab.openSeq;
+  tab.current = id;
+  tab.currentDoc = null;
+  tab.currentMeta = null;
+  tab.currentError = null;
+  if (tab === activeTab) {
+    $("#layout").classList.add("reading");
+    for (const n of document.querySelectorAll("#results .item")) n.classList.toggle("sel", n.dataset.id === id);
+    ui.readerSearch = "";
+    renderReaderLoading(ctx, id, row);
+  }
+  renderSearchTabs();
   try {
     const isKb = (row && row.source === "kb") || (!row && isKbId(id));
     const isFaq = (row && row.source === "faq") || (!row && isFaqId(id));
@@ -3012,30 +3609,36 @@ async function openTicket(id, row, { force = false } = {}) {
     let full = loaded;
     if (full.source === "ar") {
       setArConn(true);
-      full = await completeArTicket(full);
+      full = await completeArTicket(full, tab);
     } else if (full.source === "storico") {
       setArConn(true);
     }
     kvSet("caps", S.caps);
-    if (my !== openSeq) return;
+    if (my !== tab.openSeq || !isLiveTab(tab)) return;
     if (!full.row && !full.ticket && !full.items.length && !(full.timeline && full.timeline.length)) {
       throw new Error("elemento non trovato o non visibile con il tuo utente");
     }
-    S.current = full.id || id;
+    tab.current = full.id || id;
+    tab.currentDoc = full;
+    tab.currentMeta = {};
+    tab.currentError = null;
     const isTouchTicket = full.source !== "ar" && full.source !== "storico" && full.source !== "kb" && full.source !== "faq";
     const missingOpIds = isTouchTicket ? applyCachedOperatorGroups(full) : [];
     addRecent(full.id, full.row);
-    for (const n of document.querySelectorAll("#results .item")) {
-      if (n.dataset.id === id || n.dataset.id === full.id) n.classList.add("seen");
-    }
     if (S.settings.archiveOnRead) {
       saveTicket(full)
         .then(() => { S.archived.set(full.id, { savedAt: Date.now(), lastChange: full.row && full.row.lastChange ? +full.row.lastChange : null }); refreshArchiveCount(); })
         .catch((e) => log("archivio: " + e.message));
     }
-    renderReader(ctx, full);
-    renderActivityPanel();
-    soloTitle(full.row);
+    if (tab === activeTab) {
+      for (const n of document.querySelectorAll("#results .item")) {
+        if (n.dataset.id === id || n.dataset.id === full.id) n.classList.add("seen");
+      }
+      renderReader(ctx, full);
+      renderActivityPanel();
+      soloTitle(full.row);
+    }
+    renderSearchTabs();
     if (missingOpIds.length && lookups && typeof lookups.resolveUserGroups === "function") {
       lookups.resolveUserGroups(missingOpIds)
         .then((resolved) => {
@@ -3054,30 +3657,43 @@ async function openTicket(id, row, { force = false } = {}) {
           }
           if (!changed) return;
           if (S.settings.archiveOnRead) saveTicket(full).catch(() => {});
-          if (my === openSeq && S.current === full.id && !$("#reader").hidden && !$("#reader .local-note-box.editing")) renderReader(ctx, full);
+          if (tab === activeTab && my === tab.openSeq && tab.current === full.id && !$("#reader").hidden && !$("#reader .local-note-box.editing")) {
+            renderReader(ctx, full, tab.currentMeta || {});
+          }
         })
         .catch((err) => log("reparto operatori: " + (err && err.message ? err.message : err)));
     }
   } catch (e) {
     log(`lettura ${id}: ${e.message}`);
     if (e instanceof AuthError) setConn(false);
-    if (my !== openSeq) return;
+    if (my !== tab.openSeq || !isLiveTab(tab)) return;
     let rec = null;
     try {
       rec = (await getTicket(id)) || (!isTouchNativeId(id) && !isKbId(id) && !isFaqId(id) && !(row && row.source === "ar") ? await getTicket(ticketNumber(id) + "Z") : null);
     } catch { /* */ }
-    if (my !== openSeq) return;
-    if (rec) renderReader(ctx, { id: rec.id, source: rec.row && rec.row.source, row: rec.row, ticket: null, items: [], attachments: rec.attachments || [], timeline: rec.timeline, notes: [] }, { fromArchive: rec.savedAt });
-    else renderReaderError(ctx, id, row, e);
+    if (my !== tab.openSeq || !isLiveTab(tab)) return;
+    if (rec) {
+      const doc = { id: rec.id, source: rec.row && rec.row.source, row: rec.row, ticket: null, items: [], attachments: rec.attachments || [], timeline: rec.timeline, notes: [] };
+      tab.currentDoc = doc;
+      tab.currentMeta = { fromArchive: rec.savedAt };
+      tab.currentError = null;
+      if (tab === activeTab) renderReader(ctx, doc, tab.currentMeta);
+    } else {
+      tab.currentDoc = null;
+      tab.currentMeta = null;
+      tab.currentError = { id, row, error: e };
+      if (tab === activeTab) renderReaderError(ctx, id, row, e);
+    }
+    renderSearchTabs();
   }
 }
 
 const AR_COMPLETE_MS = 6000;
-async function completeArTicket(full) {
+async function completeArTicket(full, tab = activeTab) {
   const row = full.row || {};
   if (!storico || !row.ttCodice) return full;
   const own = !row.cenSer || !ctx.arCentre() || row.cenSer === ctx.arCentre();
-  const known = S.storico.results.find((r) => r.id === row.id && r.ttCodice === row.ttCodice) || null;
+  const known = (tab ? tab.storico.results : S.storico.results).find((r) => r.id === row.id && r.ttCodice === row.ttCodice) || null;
   const work = (async () => {
     const [mv, inf] = await Promise.allSettled([
       storico.loadMoves(row.ttCodice),
@@ -3186,20 +3802,30 @@ function soloTitle(row) {
   document.title = `${numberOf(row)}${row.subject ? " · " + row.subject : ""}`.slice(0, 120);
 }
 
-function closeReader() {
+function closeReader(tab = activeTab) {
   if (S.solo) {
     closeSoloPage();
     setTimeout(() => { if (S.solo) { leaveSolo(); closeReader(); } }, 600);
     return;
   }
-  openSeq++;
-  S.current = null;
-  const r = $("#reader");
-  r.hidden = true;
-  r.dataset.id = "";
-  clear(r);
-  $("#layout").classList.remove("reading");
-  for (const n of document.querySelectorAll("#results .item.sel")) n.classList.remove("sel");
+  const target = tab && typeof tab === "object" && "openSeq" in tab ? tab : activeTab;
+  if (!target) return;
+  target.openSeq++;
+  target.current = null;
+  target.currentDoc = null;
+  target.currentMeta = null;
+  target.currentError = null;
+  if (target === activeTab) {
+    const r = $("#reader");
+    if (r) {
+      r.hidden = true;
+      r.dataset.id = "";
+      clear(r);
+    }
+    $("#layout").classList.remove("reading");
+    for (const n of document.querySelectorAll("#results .item.sel")) n.classList.remove("sel");
+  }
+  renderSearchTabs();
 }
 
 async function openInTouch(id, entity = "Incident", recordView = "") {
@@ -3641,6 +4267,7 @@ function onKey(e) {
   if (document.querySelector("dialog[open]")) return;
   if (e.key === "Escape") {
     if (activeCtxMenu) return closeItemContextMenu();
+    if (historyOpen) return closeHistoryPop();
     if (typing && (t.id === "q" || t.id === "faqQ")) return t.blur();
     if (!$("#reader").hidden && !S.solo) closeReader();
     return;
@@ -3748,7 +4375,7 @@ function renderUpdateChrome() {
   const hasUpd = !!(lc && lc.status === "update_available");
 
   if (verEl) {
-    const curVer = (st && st.currentVersion) || (inExtension ? chrome.runtime.getManifest().version : "5.3.2");
+    const curVer = (st && st.currentVersion) || (inExtension ? chrome.runtime.getManifest().version : "5.4.0");
     verEl.textContent = hasUpd ? `↑ ${lc.remoteVersion}` : `v${curVer}`;
   }
   if (updBtn) updBtn.classList.toggle("has-update", hasUpd);
@@ -3892,10 +4519,10 @@ async function initUpdates() {
 // ---------------------------------------------------------------- avvio
 
 async function init() {
-  const [settings, savedUi, sort, saved, favorites, recent, learned, captures, caps, typesSeen, touchLang, transportMode, stLookups] = await Promise.all([
+  const [settings, savedUi, sort, saved, favorites, recent, learned, captures, caps, typesSeen, touchLang, transportMode, stLookups, searchHistory] = await Promise.all([
     kvGet("settings", null), kvGet("ui", null), kvGet("sort", null), kvGet("saved", []),
     kvGet("favorites", []), kvGet("recent", []), kvGet("learned", {}), kvGet("captures", []), kvGet("caps", {}), kvGet("typesSeen", {}),
-    kvGet("touchLang", null), kvGet("transportMode", null), kvGet("stLookups", null),
+    kvGet("touchLang", null), kvGet("transportMode", null), kvGet("stLookups", null), kvGet("searchHistory", []),
   ]);
   if (stLookups) S.stLookups = { groups: stLookups.groups || {}, operators: stLookups.operators || {}, clients: stLookups.clients || {} };
   Object.assign(S.settings, settings || {});
@@ -3903,8 +4530,19 @@ async function init() {
   applyFontSize(S.settings.fontSize);
   Object.assign(ui, savedUi || {});
   ui.openSections = ui.openSections || {};
-  if (sort && SORTS[sort.key]) S.sort = sort;
-  Object.assign(S, { saved: saved || [], favorites: favorites || [], recent: recent || [], captures: captures || [], caps: caps || {}, typesSeen: typesSeen || {} });
+  if (sort && SORTS[sort.key]) {
+    defaultSortPref = { ...sort };
+    S.sort = { ...sort };
+  }
+  Object.assign(S, {
+    saved: saved || [],
+    favorites: favorites || [],
+    recent: recent || [],
+    history: Array.isArray(searchHistory) ? searchHistory.slice(0, HISTORY_LIMIT) : [],
+    captures: captures || [],
+    caps: caps || {},
+    typesSeen: typesSeen || {},
+  });
   S.calib.learned = learned || {};
   if (S.caps.containsText && S.caps.containsText.wildcard) S.calib.containsText = S.caps.containsText;
   if (S.caps.fullTextRule) S.calib.overrides.text = { ...S.caps.fullTextRule, source: "calibrato" };
@@ -3963,6 +4601,11 @@ async function init() {
     if (ch.captures) S.captures = ch.captures.newValue || [];
     if (ch.saved) S.saved = ch.saved.newValue || [];
     if (ch.learned || ch.captures || ch.saved) refreshSidebar();
+    if (ch.searchHistory) {
+      S.history = Array.isArray(ch.searchHistory.newValue) ? ch.searchHistory.newValue.slice(0, HISTORY_LIMIT) : [];
+      renderHistoryBtn();
+      if (historyOpen) renderHistoryPop();
+    }
     if (ch.recent) S.recent = ch.recent.newValue || [];
     if (ch.favorites) S.favorites = ch.favorites.newValue || [];
     if (ch.recent || ch.favorites) renderAll();
@@ -3976,7 +4619,7 @@ async function init() {
   });
 
   $("#layout").classList.toggle("nofilters", !ui.showFilters);
-  syncSearchBoxes();
+  syncSearchBoxes(true);
   renderSidebar(ctx);
   renderAll();
   initUpdates();
@@ -3984,40 +4627,61 @@ async function init() {
   // Barra ricerca principale (NON cerca mai nelle FAQ)
   const onArchiveInput = debounce(() => {
     const v = $("#q").value.trim();
+    activeTab.draftQ = null;
+    if (!v && S.filters.text) {
+      clearSearchBox("main");
+      return;
+    }
     if (v !== S.filters.text) {
       S.filters.text = v;
-      resultsTextDirty = true;
-      runArchiveSearch(v);
+      activeTab.resultsTextDirty = true;
+      runArchiveSearch(v, activeTab);
       renderAll();
     }
   }, 180);
   const onSearchInput = debounce(() => {
     const v = $("#q").value.trim();
     if (v && v.length < 3 && !ticketIdFrom(v) && !kbCodeFrom(v)) return;
+    activeTab.draftQ = null;
+    if (!v && S.filters.text) {
+      clearSearchBox("main");
+      return;
+    }
     if (v !== S.filters.text) {
       S.filters.text = v;
-      resultsTextDirty = false;
+      activeTab.resultsTextDirty = false;
       S.view = "results";
       if (S.source === "storico") { S.source = "touch"; renderSidebar(ctx); }
       filtersChanged(true);
     }
   }, 650);
   $("#q").addEventListener("input", () => {
+    const raw = $("#q").value;
+    activeTab.draftQ = raw !== (activeTab.filters.text || "") ? raw : null;
     if (S.view === "archive") { onSearchInput.cancel(); onArchiveInput(); }
     else { onArchiveInput.cancel(); onSearchInput(); }
+  });
+  $("#q").addEventListener("search", () => {
+    if (!$("#q").value.trim()) clearSearchBox("main");
   });
   $("#searchForm").addEventListener("submit", (e) => {
     e.preventDefault();
     onSearchInput.cancel();
     onArchiveInput.cancel();
-    S.filters.text = $("#q").value.trim();
+    const v = $("#q").value.trim();
+    activeTab.draftQ = null;
+    if (!v) {
+      clearSearchBox("main");
+      return;
+    }
+    S.filters.text = v;
     if (S.view === "archive") {
-      resultsTextDirty = true;
-      runArchiveSearch(S.filters.text);
+      activeTab.resultsTextDirty = true;
+      runArchiveSearch(S.filters.text, activeTab);
       renderAll();
       return;
     }
-    resultsTextDirty = false;
+    activeTab.resultsTextDirty = false;
     S.view = "results";
     if (S.source === "storico") { S.source = "touch"; renderSidebar(ctx); }
     filtersChanged(true);
@@ -4026,20 +4690,53 @@ async function init() {
   // Barra ricerca dedicata FAQ (cerca insieme in Domanda e Risposta con varianti e attinenza)
   const onFaqInput = debounce(() => {
     const v = $("#faqQ").value.trim();
+    activeTab.draftFaqQ = null;
+    if (!v && S.faqS.filters.query) {
+      clearSearchBox("faq");
+      return;
+    }
     if (v !== S.faqS.filters.query) {
       S.view = "results";
       faqSetFilter("query", v);
     }
   }, 320);
-  $("#faqQ").addEventListener("input", onFaqInput);
+  $("#faqQ").addEventListener("input", () => {
+    const raw = $("#faqQ").value;
+    activeTab.draftFaqQ = raw !== (activeTab.faqS.filters.query || "") ? raw : null;
+    onFaqInput();
+  });
+  $("#faqQ").addEventListener("search", () => {
+    if (!$("#faqQ").value.trim()) clearSearchBox("faq");
+  });
   $("#faqSearchForm").addEventListener("submit", (e) => {
     e.preventDefault();
     onFaqInput.cancel();
+    const v = $("#faqQ").value.trim();
+    activeTab.draftFaqQ = null;
+    if (!v) {
+      clearSearchBox("faq");
+      return;
+    }
     S.view = "results";
-    S.faqS.filters.query = $("#faqQ").value.trim();
-    runFaq({ fresh: true });
+    S.faqS.filters.query = v;
+    runFaq({ fresh: true, tab: activeTab, recordHistory: true });
     renderAll();
   });
+
+  cancelInputDebounces = () => {
+    onSearchInput.cancel();
+    onArchiveInput.cancel();
+    onFaqInput.cancel();
+  };
+
+  const historyBtn = $("#historyBtn");
+  if (historyBtn) historyBtn.addEventListener("click", toggleHistoryPop);
+  const tabsBar = $("#searchTabsBar");
+  if (tabsBar) {
+    tabsBar.addEventListener("dblclick", (e) => {
+      if (e.target === tabsBar) createSearchTab({ source: activeTab ? activeTab.source : "touch", activate: true, focusSearch: true });
+    });
+  }
 
   $("#filterToggle").addEventListener("click", toggleFilters);
   $("#conn").addEventListener("click", () => { if (S.connected === false) openTouchHome(); });
@@ -4073,10 +4770,10 @@ async function init() {
       await reloadCalibration();
       refreshSidebar();
     }
-    const p = search();
+    const p = search({ tab: activeTab, recordHistory: false });
     const m = /[#&]t=(\d{5,10}[A-Za-z]?)/.exec(location.hash);
-    if (S.solo && openReq) await openTicket(openReq.id, openReq.row, { force: true });
-    else if (m) await openTicket(m[1], null);
+    if (S.solo && openReq) await openTicket(openReq.id, openReq.row, { force: true, tab: activeTab });
+    else if (m) await openTicket(m[1], null, { tab: activeTab });
     await p;
   };
 
@@ -4084,9 +4781,9 @@ async function init() {
     maybeAutoCheckUpdates();
     if (S.connected === false && (await checkConnection())) start();
     else if ((S.arConnected !== true || S.arS.error || S.storico.error) && (await checkArConnection())) {
-      if (S.current && isLegacyTicketNumber(S.current)) openTicket(S.current, null, { force: true });
-      else if (arQuery()) runAr({ fresh: true });
-      if (S.storico.error) runStorico({ fresh: true });
+      if (S.current && isLegacyTicketNumber(S.current)) openTicket(S.current, null, { force: true, tab: activeTab });
+      else if (arQuery(activeTab)) runAr({ fresh: true, tab: activeTab });
+      if (S.storico.error) runStorico({ fresh: true, tab: activeTab });
     }
   });
 
@@ -4095,7 +4792,7 @@ async function init() {
   } else {
     if (!S.error) S.error = new AuthError();
     renderAll();
-    if (S.solo && openReq) openTicket(openReq.id, openReq.row, { force: true });
+    if (S.solo && openReq) openTicket(openReq.id, openReq.row, { force: true, tab: activeTab });
   }
 }
 

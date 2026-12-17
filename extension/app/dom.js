@@ -123,6 +123,7 @@ export function icon(name) {
     note: "M4 4a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v10l-6 6H6a2 2 0 0 1-2-2V4zm2 0v14h7v-5h5V4H6zm2 3h8v2H8V7zm0 4h6v2H8v-2z",
     arrowUp: "M7.4 15.4 12 10.8l4.6 4.6L18 14l-6-6-6 6z",
     arrowDown: "M7.4 8.6 12 13.2l4.6-4.6L18 10l-6 6-6-6z",
+    plus: "M11 5h2v6h6v2h-6v6h-2v-6H5v-2h6z",
   };
   const ns = "http://www.w3.org/2000/svg";
   const svg = document.createElementNS(ns, "svg");
