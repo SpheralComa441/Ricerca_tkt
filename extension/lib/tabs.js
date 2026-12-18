@@ -11,7 +11,6 @@ export function tabIsLoading(tab) {
   if (!tab) return false;
   return Boolean(
     tab.loading ||
-    (tab.arS && tab.arS.loading) ||
     (tab.storico && tab.storico.loading) ||
     (tab.kbS && tab.kbS.loading) ||
     (tab.faqS && tab.faqS.loading),
@@ -25,10 +24,9 @@ export function tabResultCount(tab) {
   if (tab.view !== "results") return 0;
   const src = tab.source || "touch";
   if (src === "touch") {
-    const nTouch = (tab.results || []).filter((r) => r && r.source !== "ar").length;
+    const nTouch = (tab.results || []).length;
     return tab.loading ? nTouch : Math.max(nTouch, tab.touchTotal || 0);
   }
-  if (src === "ar") return (tab.arS && tab.arS.results ? tab.arS.results.length : 0);
   if (src === "storico") return Math.max((tab.storico && tab.storico.total) || 0, tab.storico && tab.storico.results ? tab.storico.results.length : 0);
   if (src === "kb") return Math.max((tab.kbS && tab.kbS.total) || 0, tab.kbS && tab.kbS.results ? tab.kbS.results.length : 0);
   if (src === "faq") return Math.max((tab.faqS && tab.faqS.total) || 0, tab.faqS && tab.faqS.results ? tab.faqS.results.length : 0);
@@ -48,12 +46,6 @@ function firstFilterLabel(tab) {
     if (Array.isArray(f.catalog) && f.catalog.length) return f.catalog[0].label || f.catalog[0].id || "Prodotto";
     if (Array.isArray(f.statuses) && f.statuses.length) return "Stati filtrati";
     if (f.dateFrom || f.dateTo || f.updFrom || f.updTo) return "Periodo filtrato";
-  } else if (src === "ar") {
-    const f = (tab.arS && tab.arS.filters) || {};
-    if (f.groupLabel || f.group) return f.groupLabel || `Gruppo ${f.group}`;
-    if (f.operator && (f.operator.label || f.operator.id)) return f.operator.label || f.operator.id;
-    if (f.clientCode && f.clientCode.trim()) return `Cliente ${f.clientCode.trim()}`;
-    if (f.dateFrom || f.dateTo) return "Vecchio Cruscotto";
   } else if (src === "storico") {
     const f = (tab.storico && tab.storico.filters) || {};
     if (f.number && String(f.number).trim()) return `#${String(f.number).trim()}`;

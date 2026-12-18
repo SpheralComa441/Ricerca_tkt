@@ -1,11 +1,10 @@
 // Ticket completo: dati, richiesta, conversazione, soluzione, allegati → una sola timeline ordinata.
 
-import { parseMsDate, fmtDateTime, norm, ticketNumber, displayTicketNumber, ticketIdVariants, isLegacyTicketNumber, isTouchNativeId } from "./util.js";
+import { parseMsDate, fmtDateTime, norm, ticketNumber, displayTicketNumber, ticketIdVariants, isLegacyTicketNumber } from "./util.js";
 import { htmlToText, cleanText, isProbablyHtml, unescapeIfEscapedHtml, hasHtmlImages } from "./richtext.js";
 import { guessMimeFromName } from "./hda.js";
 import { statusInfo } from "./statuses.js";
 import { rowFromIncident } from "./rows.js";
-import { buildArTicket } from "./ar.js";
 
 // Colonne base della conversazione (verificate via Projection su Touch)
 export const CONV_COLUMNS_CORE = ["ID", "Text", "TextHTML", "FirstUpdate", "UserID", "User.FullName", "ContactID", "Contact.FirstName", "Contact.LastName", "AccountID", "Account.CompanyName", "SiteVisible", "MSGDIR", "TicketConversationItemStat.AttachmentCount"];
@@ -200,7 +199,7 @@ export function buildTimeline({ ticket = {}, row = {}, items = [], attachments =
       kind: "solution",
       date: parseMsDate(ticket.ClosureDate) || null,
       role: "operator",
-      author: row.assigned || "",
+      author: row.assigned || row.ownerUser || "",
       group: row.assignedGroup || row.ownerGroup || "",
       html: solHtml || null,
       text: solText,
@@ -223,7 +222,6 @@ export function timelineText(entries, header = "") {
 
 const SOURCE_LABELS = {
   touch: "HDA Touch",
-  ar: "Vecchio Cruscotto (Area Riservata)",
   storico: "Ricerca avanzata (Area Riservata)",
 };
 
@@ -558,23 +556,13 @@ export async function fetchIncidentRow(hda, id, { lookups = null, signal = undef
 }
 
 /**
- * Carica tutto ciò che serve per leggere un ticket.
- *  - riga del Vecchio Cruscotto (source "ar") → si legge dal Vecchio Cruscotto: lo stesso numero con la "Z"
- *    su HDA TOUCH è un ALTRO ticket, quindi non si cercano varianti su Touch;
+ * Carica tutto ciò che serve per leggere un ticket da HDA TOUCH.
  *  - riga di Touch già nota (dall'elenco) → ID certo: dati del ticket, conversazione e allegati in parallelo
  *    (una sola attesa invece di due in fila);
- *  - solo il numero (link, numero citato nel testo) → si provano in parallelo le varianti con/senza "Z"
- *    e, se su Touch non c'è e il numero non ha la "Z", il Vecchio Cruscotto.
+ *  - solo il numero (link, numero citato nel testo) → si provano in parallelo le varianti con/senza "Z".
  */
-export async function loadTicket(hda, id, { row = null, rowReader, conditionsFor, caps = {}, ar = null, log = () => {} } = {}) {
-  const arRowSeed = (row && row.source === "ar" ? row : row && row.arRow) || null;
-  if (row && row.source === "ar") {
-    if (ar) return await ar.loadTicket(id, { row });
-    return buildArTicket({ id, row });
-  }
-
+export async function loadTicket(hda, id, { row = null, rowReader, conditionsFor, caps = {}, log = () => {} } = {}) {
   const notes = [];
-  const typedNativeZ = isTouchNativeId(id);
   let candidates = row && row.id ? [String(row.id)] : ticketIdVariants(id);
   if (!candidates.length) candidates = [String(id || "").trim()].filter(Boolean);
 
@@ -600,15 +588,6 @@ export async function loadTicket(hda, id, { row = null, rowReader, conditionsFor
     };
     const found = await Promise.all(candidates.map(queryOne));
     const k = found.findIndex(Boolean);
-    // numero a 5-7 cifre senza "Z" che su Touch esiste solo con la "Z": prima si guarda se è un ticket del
-    // Vecchio Cruscotto con lo stesso numero (la forma scritta), poi si apre quello di Touch con la "Z"
-    if (k > 0 && ar && !typedNativeZ && isLegacyTicketNumber(id) && ar.state && ar.state.connected === true) {
-      try {
-        return await ar.loadTicket(ticketNumber(id), { row: null });
-      } catch (arErr) {
-        log(`ticket vecchio cruscotto #${ticketNumber(id)}: ${arErr.message}`);
-      }
-    }
     if (k >= 0) {
       row = found[k];
       candidates = [String(row.id || candidates[k])];
@@ -703,27 +682,10 @@ export async function loadTicket(hda, id, { row = null, rowReader, conditionsFor
     if (ticket || row) [items, attachments] = await Promise.all([fetchConversation(resolvedId), fetchAttachments(resolvedId)]);
   }
 
-  // 3. non su Touch: Vecchio Cruscotto, ma solo per numeri senza "Z" (con la "Z" è un ticket nativo di Touch)
-  if (!ticket && !row && ar && !typedNativeZ) {
-    try {
-      return await ar.loadTicket(ticketNumber(id), { row: arRowSeed });
-    } catch (arErr) {
-      log(`ticket vecchio cruscotto #${ticketNumber(id)}: ${arErr.message}`);
-    }
-  }
-  // riga di Touch senza "Z" (ticket migrato) ma dettaglio non leggibile: si prova il testo del Vecchio Cruscotto
-  if (!ticket && row && ar && arRowSeed && !isTouchNativeId(row.id)) {
-    try {
-      return await ar.loadTicket(ticketNumber(id), { row: arRowSeed });
-    } catch (arErr) {
-      log(`ticket vecchio cruscotto #${ticketNumber(id)}: ${arErr.message}`);
-    }
-  }
-
   if (!row && !ticket) {
     if (isLegacyTicketNumber(id)) {
       const err = new Error(
-        `Il ticket #${ticketNumber(id)} non è su HDA TOUCH e potrebbe appartenere al Vecchio Cruscotto (Area Riservata Zucchetti). Collega il Vecchio Cruscotto per leggerlo qui, oppure cerca i ticket Touch che lo richiamano.`
+        `Il ticket #${ticketNumber(id)} non è su HDA TOUCH. Se è un ticket storico (pre-2024), prova a cercarlo in Ricerca avanzata (Area Riservata), oppure cerca i ticket Touch che lo richiamano.`
       );
       err.isLegacyTicket = true;
       err.ticketNum = ticketNumber(id);
@@ -745,6 +707,6 @@ export async function loadTicket(hda, id, { row = null, rowReader, conditionsFor
     attachments,
     timeline,
     notes,
-    arUrl: (row && row.arUrl) || (arRowSeed && arRowSeed.arUrl) || "",
+    arUrl: (row && row.arUrl) || "",
   };
 }

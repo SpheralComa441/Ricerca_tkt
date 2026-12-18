@@ -4,7 +4,7 @@
 import { ST_DEFAULT_TO } from "./storico.js";
 
 export const HISTORY_LIMIT = 15;
-export const HISTORY_SOURCES = ["touch", "ar", "storico", "kb", "faq"];
+export const HISTORY_SOURCES = ["touch", "storico", "kb", "faq"];
 
 function cloneJson(obj) {
   try {
@@ -49,20 +49,13 @@ export function historySourceOf(rec) {
 /**
  * Calcola una chiave univoca per i soli filtri (escluso il testo principale),
  * utile per riconoscere quando l'utente sta raffinando la stessa digitazione.
- * Rimuove i soli valori di default neutri (es. dateRef="1", searchIn="2", dateTo predefinita dello Storico)
+ * Rimuove i soli valori di default neutri (es. dateRef="1", dateTo predefinita dello Storico)
  * così una ricerca senza filtri reali non viene scambiata per filtrata.
  */
 function filtersSignature(source, filters, browseAll) {
   const f = cloneJson(filters || {});
   if (source === "touch") delete f.text;
   if (source === "faq") delete f.query;
-  if (source === "ar") {
-    if (!f.dateFrom && !f.dateTo) delete f.dateRef;
-    else if (f.dateRef === "1") delete f.dateRef;
-    if (f.searchIn === "2") delete f.searchIn;
-    delete f.groupLabel;
-    delete f.groupInLabel;
-  }
   if (source === "storico") {
     if (f.dateTo === ST_DEFAULT_TO) delete f.dateTo;
     if (!f.dateFrom && !f.dateTo) delete f.dateRef;
@@ -73,7 +66,7 @@ function filtersSignature(source, filters, browseAll) {
 }
 
 /**
- * Crea una voce di cronologia normalizzata per una delle 5 fonti.
+ * Crea una voce di cronologia normalizzata per una delle 4 fonti.
  * Ritorna null se la ricerca è vuota (nessun testo né filtri attivi).
  */
 export function buildHistoryEntry({

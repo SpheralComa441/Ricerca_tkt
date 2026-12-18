@@ -8,7 +8,6 @@ import { orderSavedForSource } from "../lib/saved.js";
 
 const SAVED_SOURCE_META = {
   touch: { short: "T", label: "HDA Touch" },
-  ar: { short: "VC", label: "Vecchio Cruscotto" },
   storico: { short: "RA", label: "Ricerca avanzata" },
   kb: { short: "KB", label: "Knowledge Base" },
   faq: { short: "FQ", label: "FAQ" },
@@ -337,49 +336,6 @@ function renderStoricoSidebar(ctx) {
   if (tagsEl) el.appendChild(tagsEl);
 }
 
-/** Filtri della scheda Vecchio Cruscotto: quelli della «Ricerca rapida» dell'Area Riservata. */
-function renderArSidebar(ctx) {
-  const f = ctx.S.arS.filters;
-  const el = clear(document.getElementById("sidebar"));
-  el.dataset.source = "ar";
-  el.appendChild(h("div", { class: "side-head" }, h("h2", null, "Filtri Vecchio Cruscotto"), h("button", { class: "linkbtn", onclick: () => ctx.arReset() }, "Azzera tutto")));
-  const savedEl = savedSection(ctx, "ar");
-  if (savedEl) el.appendChild(savedEl);
-  el.appendChild(h("div", { class: "side-note src-ar" },
-    "Filtri della Ricerca rapida dell'Area Riservata. Le parole si scrivono nella barra in alto e il periodo nella barra sopra i risultati."));
-
-  const seg = (key, options, def) => h("div", { class: "seg" },
-    options.map(([v, name]) => h("button", { type: "button", class: "preset" + ((f[key] || def) === v ? " on" : ""), onclick: () => (f[key] || def) !== v && ctx.arSetFilter(key, v) }, name)));
-  const one = (v) => (v ? [v] : []);
-  const groupField = (key, labelKey, placeholder) => tokenInput({
-    values: one(f[key] ? { id: f[key], label: f[labelKey] || ctx.S.stLookups.groups[f[key]] || f[key] } : null),
-    placeholder,
-    onChange: (v) => { const g = v[v.length - 1]; ctx.arSetFilter({ [key]: g ? g.id : "", [labelKey]: g ? g.label : "" }); },
-    search: (q) => ctx.storicoLookup("groups", q),
-  });
-  const operatorField = (key) => tokenInput({
-    values: one(f[key]),
-    placeholder: "Nome operatore…",
-    onChange: (v) => ctx.arSetFilter(key, v[v.length - 1] || null),
-    search: (q) => ctx.storicoLookup("operators", q),
-  });
-  const client = h("input", { class: "input", type: "text", inputmode: "numeric", value: f.clientCode || "", placeholder: "es. 1234" });
-  const applyClient = () => client.value.replace(/\D/g, "") !== (f.clientCode || "") && ctx.arSetFilter("clientCode", client.value.replace(/\D/g, ""));
-  client.addEventListener("change", applyClient);
-  client.addEventListener("keydown", (e) => e.key === "Enter" && (e.preventDefault(), applyClient()));
-
-  el.appendChild(h("div", { class: "fbody plain" },
-    field("Stato", seg("statoBase", [["", "Tutti"], ["A", "Aperti"], ["C", "Chiusi"]], "")),
-    field("Gruppo in carico", groupField("group", "groupLabel", "es. Paghe Infinity…")),
-    field("Operatore in carico", operatorField("operator")),
-    field("Cliente (codice)", client),
-    field("Gruppo partecipante", groupField("groupIn", "groupInLabel", "es. Paghe Infinity - Test…")),
-    field("Operatore partecipante", operatorField("operatorIn")),
-    field("Dove cercare le parole", seg("searchIn", [["2", "Testo e oggetto"], ["0", "Solo testo"], ["1", "Solo oggetto"]], "2"))));
-  const tagsEl = personalTagsSection(ctx);
-  if (tagsEl) el.appendChild(tagsEl);
-}
-
 /** Filtri della scheda Knowledge Base (HD Touch — Articoli Knowledge Base). */
 function renderKbSidebar(ctx) {
   const f = ctx.S.kbS.filters;
@@ -499,7 +455,6 @@ function renderFaqSidebar(ctx) {
 export function renderSidebar(ctx) {
   const { S, ui } = ctx;
   if (S.source === "storico") return renderStoricoSidebar(ctx);
-  if (S.source === "ar") return renderArSidebar(ctx);
   if (S.source === "kb") return renderKbSidebar(ctx);
   if (S.source === "faq") return renderFaqSidebar(ctx);
 
@@ -678,33 +633,6 @@ export function renderDateBar(ctx) {
       standardDatePresets(),
     );
     el.append(h("span", { class: "db-lbl" }, icon("calendar")), seg, inputs, pills);
-    return;
-  }
-
-  if (S.source === "ar") {
-    const f = S.arS.filters;
-    const now = new Date();
-    const y = now.getFullYear();
-    const p2 = (n) => String(n).padStart(2, "0");
-    const iso = (d) => `${d.getFullYear()}-${p2(d.getMonth() + 1)}-${p2(d.getDate())}`;
-    const presets = [
-      ["Ultimi 3 mesi", iso(new Date(y, now.getMonth() - 2, 1)), iso(new Date(y, now.getMonth() + 1, 0))],
-      [String(y), `${y}-01-01`, `${y}-12-31`],
-      [String(y - 1), `${y - 1}-01-01`, `${y - 1}-12-31`],
-      ["Tutto", "", ""],
-    ];
-    const ref = f.dateRef || "1";
-    const seg = h("div", { class: "db-seg", role: "group", "aria-label": "Riferimento periodo" },
-      [["1", "Ultimo aggiornamento"], ["2", "Apertura"]].map(([v, name]) =>
-        h("button", { type: "button", class: "db-seg-btn" + (ref === v ? " on" : ""), onclick: () => ref !== v && ctx.arSetFilter("dateRef", v) }, name)));
-    const [inputs, pills] = makeRangeControls(
-      f.dateFrom,
-      f.dateTo,
-      (a, b) => ctx.arSetFilter({ dateFrom: a, dateTo: b }),
-      presets,
-      { showClear: false },
-    );
-    el.append(h("span", { class: "db-lbl", title: "Il portale ragiona a mesi interi" }, icon("calendar")), seg, inputs, pills);
     return;
   }
 

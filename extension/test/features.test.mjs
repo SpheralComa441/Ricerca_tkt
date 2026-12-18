@@ -219,20 +219,21 @@ test("note personali ed etichette locali: normalizzazione, conteggio, ricerca in
 test("ricerche salvate multi-fonte: retrocompatibilità, upsert per fonte e ordinamento", () => {
   const legacy = [{ name: "Miei aperti", filters: { statuses: ["S1"] }, sort: { key: "date", dir: "DESC" } }];
   assert.equal(savedSourceOf(legacy[0]), "touch");
+  assert.equal(savedSourceOf({ name: "Vecchia ricerca", source: "ar" }), "touch");
 
-  const recAr = buildSavedRecord({ name: "Miei aperti", source: "ar", text: "cedolino", filters: { statoBase: "A" }, sort: { key: "relevance", dir: "DESC" } });
-  assert.equal(recAr.source, "ar");
-  assert.equal(recAr.text, "cedolino");
+  const recSt = buildSavedRecord({ name: "Miei aperti", source: "storico", text: "", filters: { statoBase: "A" } });
+  assert.equal(recSt.source, "storico");
+  assert.equal(recSt.text, "");
 
   // Stesso nome su fonte diversa NON sovrascrive Touch
-  let list = upsertSavedSearch(legacy, recAr);
+  let list = upsertSavedSearch(legacy, recSt);
   assert.equal(list.length, 2);
 
   // Stesso nome sulla stessa fonte aggiorna in place
-  const recAr2 = buildSavedRecord({ name: "miei aperti", source: "ar", text: "cu 2026", filters: { statoBase: "C" } });
-  list = upsertSavedSearch(list, recAr2);
+  const recSt2 = buildSavedRecord({ name: "miei aperti", source: "storico", text: "5123456", filters: { statoBase: "C" } });
+  list = upsertSavedSearch(list, recSt2);
   assert.equal(list.length, 2);
-  assert.equal(list[1].text, "cu 2026");
+  assert.equal(list[1].text, "5123456");
 
   const recKb = buildSavedRecord({ name: "Tutte KB", source: "kb", text: "", filters: { statuses: ["1"] }, browseAll: true });
   assert.equal(recKb.browseAll, true);

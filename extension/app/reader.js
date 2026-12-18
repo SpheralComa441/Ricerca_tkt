@@ -1,4 +1,4 @@
-// Lettore: Ticket (Touch / Vecchio Cruscotto / Storico), Knowledge Base (HD Touch) e FAQ (HD Touch).
+// Lettore: Ticket (HDA Touch / Ricerca avanzata), Knowledge Base (HD Touch) e FAQ (HD Touch).
 
 import { h, clear, icon, highlight, toast } from "./dom.js";
 import { fmtDateTime, fmtDate, ticketNumber, displayTicketNumber, isLegacyTicketNumber, debounce } from "../lib/util.js";
@@ -731,14 +731,14 @@ export function renderReaderError(ctx, id, row, err) {
   if (ld) ld.remove();
   const kb = isKbRow(id, row, null);
   const faq = isFaqRow(id, row, null);
-  const isLegacy = !kb && !faq && ((err && err.isLegacyTicket) || (row && (row.source === "ar" || row.source === "storico")) || (isLegacyTicketNumber(id) && !(row && row.source !== "ar" && row.id)));
+  const isLegacy = !kb && !faq && ((err && err.isLegacyTicket) || (row && row.source === "storico") || (isLegacyTicketNumber(id) && !(row && row.id)));
   const num = ticketNumber(id);
   body.appendChild(
     h("div", { class: "err-box" },
       (kb ? "Non riesco a leggere l'articolo KB: " : faq ? "Non riesco a leggere la FAQ: " : "Non riesco a leggere il ticket: ") + err.message,
       h("div", { style: { display: "flex", gap: "8px", flexWrap: "wrap", marginTop: "10px" } },
         isLegacy && ctx.openArHome
-          ? h("button", { class: "btn btn-primary", onclick: () => ctx.openArHome(row && row.arUrl) }, icon("external"), "Apri e collega Vecchio Cruscotto")
+          ? h("button", { class: "btn btn-primary", onclick: () => ctx.openArHome(row && row.arUrl) }, icon("external"), "Apri e collega Area Riservata")
           : null,
         isLegacy && ctx.searchLegacyRefInTouch
           ? h("button", { class: "btn", onclick: () => ctx.searchLegacyRefInTouch(num) }, `Cerca #${num} nei ticket Touch`)
@@ -752,7 +752,7 @@ function header(ctx, id, row, full) {
   const isStorico = source === "storico";
   const isKb = source === "kb";
   const isFaq = source === "faq";
-  const isAr = source === "ar" || isStorico;
+  const isAr = isStorico || source === "ar";
   const num = shownNumber(id, row, full);
   const t = (full && full.ticket) || {};
   const subject = (row && row.subject) || t.Subject || "";
@@ -793,11 +793,11 @@ function header(ctx, id, row, full) {
     statusPill = pill(statusId, row && row.statusText);
   }
 
-  const badgeText = isKb ? "Knowledge Base" : isFaq ? "FAQ" : isStorico ? "Ricerca avanzata" : isAr ? "Vecchio Cruscotto" : "HDA Touch";
-  const badgeCls = isKb ? "kb" : isFaq ? "faq" : isStorico ? "storico" : isAr ? "ar" : "touch";
+  const badgeText = isKb ? "Knowledge Base" : isFaq ? "FAQ" : isAr ? "Ricerca avanzata" : "HDA Touch";
+  const badgeCls = isKb ? "kb" : isFaq ? "faq" : isAr ? "storico" : "touch";
 
   const openPortalBtn = isAr
-    ? h("button", { class: "btn", title: "Apri questo ticket nell'Area Riservata", onclick: () => ctx.openArHome && ctx.openArHome(arUrl) }, icon("external"), isStorico ? "Apri nell'Area Riservata" : "Apri nel vecchio cruscotto")
+    ? h("button", { class: "btn", title: "Apri questo ticket nell'Area Riservata", onclick: () => ctx.openArHome && ctx.openArHome(arUrl) }, icon("external"), "Apri nell'Area Riservata")
     : isKb
       ? h("button", { class: "btn", title: "Apri questo articolo in HDA TOUCH", onclick: () => ctx.openInTouch((row && row.kbId) || kbNumericId(id), "KBArticle", "CommKB") }, icon("external"), "Apri in Touch")
       : isFaq
@@ -809,7 +809,7 @@ function header(ctx, id, row, full) {
       h("span", { class: "rd-num", title: "Copia il codice/numero", onclick: () => { navigator.clipboard.writeText(num); toast("Copiato negli appunti", "ok", 1500); } }, (isKb || isFaq ? "" : "#") + num),
       statusPill,
       h("span", { class: `src-badge src-${badgeCls}` }, badgeText),
-      row && row.typeText && source !== "ar" ? h("span", { class: "tag-mini" }, row.typeText) : null,
+      row && row.typeText ? h("span", { class: "tag-mini" }, row.typeText) : null,
       h("div", { class: "rd-actions" },
         favBtn,
         full ? h("button", { class: "btn", title: "Copia come testo", onclick: copyText }, icon("copy"), "Copia") : null,

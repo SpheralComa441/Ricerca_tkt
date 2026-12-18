@@ -10,6 +10,7 @@ import { clearArchive, kvSet } from "../lib/store.js";
 import { isLegacyTicketNumber } from "../lib/util.js";
 import { isKbId } from "../lib/kb.js";
 import { isFaqId } from "../lib/faq.js";
+import { SORT_MAPS, SORT_SCOPE_LABELS, normalizeDefaultSorts, normalizeSort, formatSortLabel } from "../lib/sort.js";
 
 let liveUpdatesRender = null;
 
@@ -245,7 +246,7 @@ function probeSection(ctx, onDone) {
       if (res.config && Object.keys(res.config.mapping || {}).length) await ctx.reloadCalibration(true, res.config);
       let arDiag = null;
       if (ctx.ar && typeof ctx.ar.checkStatus === "function") {
-        const arStep = { name: "Area Riservata / Vecchio Cruscotto", ok: false, detail: "", ms: null };
+        const arStep = { name: "Area Riservata (Ricerca avanzata)", ok: false, detail: "", ms: null };
         res.steps.push(arStep);
         draw(res.steps);
         const tAr = Date.now();
@@ -254,9 +255,9 @@ function probeSection(ctx, onDone) {
           arStep.ms = Date.now() - tAr;
           arStep.ok = st.connected === true;
           arStep.detail = st.connected
-            ? `collegata (${st.mode || "direct"}${st.idCenSer ? ", centro " + st.idCenSer : ""}, area ${ctx.ar.state.pArea || "TICKOPEXXX"})`
+            ? `collegata (${st.mode || "direct"}${st.idCenSer ? ", centro " + st.idCenSer : ""})`
             : "non collegata o sessione scaduta (clicca «Collega Area Riservata»)";
-          arDiag = { connected: st.connected === true, mode: st.mode || null, origin: st.origin || ctx.ar.state.origin, idCenSer: st.idCenSer || ctx.ar.state.idCenSer || "", pArea: ctx.ar.state.pArea || "TICKOPEXXX" };
+          arDiag = { connected: st.connected === true, mode: st.mode || null, origin: st.origin || ctx.ar.state.origin, idCenSer: st.idCenSer || ctx.ar.state.idCenSer || "" };
         } catch (e) {
           arStep.ms = Date.now() - tAr;
           arStep.ok = false;
@@ -362,10 +363,47 @@ function settingsSection(ctx) {
       sel("archiveCap", [[100, "100"], [300, "300"], [1000, "1000"], [3000, "3000"]], "Massimo per «Archivia risultati»", "Tanti ticket = tante richieste al portale: meglio a blocchi."),
       sel("portalLang", [["auto", "Automatica (la stessa di Touch)"], ["it", "Italiano"], ["en", "Inglese"]], "Lingua del portale", "Automatica usa la lingua delle richieste della pagina di Touch. Ricarica la pagina dopo averla cambiata."),
       centroField(ctx),
-      h("div", { class: "field" }, h("label", null, "Archivio"), h("label", { class: "check" }, cb, "Salva nell'archivio locale ogni ticket che apro"))));
+      h("div", { class: "field" }, h("label", null, "Archivio"), h("label", { class: "check" }, cb, "Salva nell'archivio locale ogni ticket che apro")),
+      defaultSortsField(ctx)));
 }
 
-/** Centro servizi dell'Area Riservata: di solito l'app lo trova da sola (dal gruppo di Touch); qui lo si può scrivere a mano. */
+function defaultSortsField(ctx) {
+  const defs = normalizeDefaultSorts(ctx.S.settings && ctx.S.settings.defaultSorts);
+  const scopes = ["touch", "kb", "faq", "archive"];
+  const rows = scopes.map((scope) => {
+    const map = SORT_MAPS[scope];
+    const cur = defs[scope];
+    const keySel = h("select", { class: "input", "aria-label": `Ordine predefinito ${SORT_SCOPE_LABELS[scope]}` },
+      Object.entries(map).map(([k, s]) => h("option", { value: k, selected: cur.key === k ? true : null }, s.label)));
+    const dirSel = h("select", { class: "input sort-dir-sel", "aria-label": `Direzione ordine ${SORT_SCOPE_LABELS[scope]}` },
+      [["DESC", "Decrescente"], ["ASC", "Crescente"]].map(([v, l]) => h("option", { value: v, selected: cur.dir === v ? true : null }, l)));
+    const syncDir = () => {
+      const noDir = keySel.value === "relevance" && scope !== "archive";
+      dirSel.disabled = noDir;
+      if (noDir) dirSel.value = "DESC";
+    };
+    const apply = async () => {
+      syncDir();
+      const next = normalizeSort({ key: keySel.value, dir: dirSel.value }, scope);
+      if (typeof ctx.setDefaultSort === "function") {
+        await ctx.setDefaultSort(scope, next, { applyToActive: true });
+      }
+      toast(`Ordine predefinito (${SORT_SCOPE_LABELS[scope]}): ${formatSortLabel(next, scope)}`, "ok", 1800);
+    };
+    keySel.addEventListener("change", apply);
+    dirSel.addEventListener("change", apply);
+    syncDir();
+    return h("div", { class: "sort-def-row" },
+      h("span", { class: "sort-def-scope" }, SORT_SCOPE_LABELS[scope]),
+      h("div", { class: "sort-def-controls" }, keySel, dirSel));
+  });
+  return h("div", { class: "field sort-defaults-field" },
+    h("label", null, "Ordine predefinito dei risultati"),
+    h("div", { class: "sort-defaults-grid" }, rows),
+    h("div", { class: "hint" }, "Applicato all'avvio e alle nuove schede di ricerca. Puoi impostarlo anche direttamente dalla barra sopra i risultati con «Imposta predefinito»."));
+}
+
+/** Centro servizi dell'Area Riservata: di solito l'app lo trova da sola (dal modulo dell'Area Riservata); qui lo si può scrivere a mano. */
 function centroField(ctx) {
   const found = ctx.arCentre ? ctx.arCentre() : "";
   const inp = h("input", { class: "input", type: "text", value: ctx.S.settings.arCentro || "", placeholder: found ? `trovato: ${found}` : "es. PAOW", maxlength: "12", style: { maxWidth: "160px", textTransform: "uppercase" } });
@@ -373,7 +411,7 @@ function centroField(ctx) {
     ctx.saveSettings({ arCentro: inp.value.trim().toUpperCase() });
   });
   return h("div", { class: "field" }, h("label", null, "Centro servizi dell'Area Riservata"), inp,
-    h("div", { class: "hint" }, "Serve al Vecchio Cruscotto e a Ricerca avanzata per cercare solo tra i ticket del tuo centro. Vuoto = lo trova l'app" + (found ? ` (ora: ${found}).` : ".")));
+    h("div", { class: "hint" }, "Serve a Ricerca avanzata (Area Riservata) per cercare solo tra i ticket del tuo centro. Vuoto = lo trova l'app" + (found ? ` (ora: ${found}).` : ".")));
 }
 
 function archiveSection(ctx) {

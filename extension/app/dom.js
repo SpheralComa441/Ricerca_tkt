@@ -124,6 +124,8 @@ export function icon(name) {
     arrowUp: "M7.4 15.4 12 10.8l4.6 4.6L18 14l-6-6-6 6z",
     arrowDown: "M7.4 8.6 12 13.2l4.6-4.6L18 10l-6 6-6-6z",
     plus: "M11 5h2v6h6v2h-6v6h-2v-6H5v-2h6z",
+    check: "M9 16.2 4.8 12l-1.4 1.4L9 19 21 7l-1.4-1.4z",
+    pin: "M16 3v2h-1v5l2 2v2h-4v6l-1 1-1-1v-6H7v-2l2-2V5H8V3h8z",
   };
   const ns = "http://www.w3.org/2000/svg";
   const svg = document.createElementNS(ns, "svg");

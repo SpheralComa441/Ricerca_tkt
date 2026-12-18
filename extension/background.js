@@ -30,7 +30,7 @@ function normalizeArOrigin(raw) {
 function buildArHeaderRules(origin, includeSecFetch = true) {
   const extId = chrome.runtime && chrome.runtime.id ? chrome.runtime.id : "";
   if (!extId) return [];
-  const referer = `${origin}/areariservata/jsp/sipv_psearch_infi.jsp`;
+  const referer = `${origin}/areariservata/jsp/gspv_psearch.jsp`;
   const postHeaders = [
     { header: "Origin", operation: "set", value: origin },
     { header: "Referer", operation: "set", value: referer },
@@ -178,45 +178,16 @@ async function abortProxyFetch(reqId) {
 }
 
 function readArVarsInMainWorld() {
-  let mcid = null;
   let idCenSer = "";
-  let pArea = "";
   try {
-    if (window.splResults && window.splResults.m_cID) mcid = String(window.splResults.m_cID);
-    for (const k of Object.keys(window)) {
-      let v;
-      try {
-        v = window[k];
-      } catch {
-        continue;
-      }
-      if (!v || typeof v !== "object") continue;
-      if (!mcid && v.splResults && typeof v.splResults.m_cID === "string" && /^[0-9a-fA-F]{16,64}$/.test(v.splResults.m_cID)) {
-        mcid = v.splResults.m_cID;
-      }
-      if (!mcid && v.m_cServlet === "spsl_fquery_mc" && typeof v.m_cID === "string" && /^[0-9a-fA-F]{16,64}$/.test(v.m_cID)) {
-        mcid = v.m_cID;
-      }
-      if (!idCenSer && v.userInput && typeof v.userInput.Value === "function") {
-        const uiVal = String(v.userInput.Value() || "");
-        const m = /\bIdCenSer:([A-Z0-9_]+)/.exec(uiVal);
-        if (m) idCenSer = m[1];
-      }
-      if (!pArea && v.area && typeof v.area.Value === "function") {
-        const aVal = String(v.area.Value() || "").trim();
-        if (aVal) pArea = aVal;
-      }
-    }
     if (typeof window.w_IdCenSer === "string" && window.w_IdCenSer) idCenSer = window.w_IdCenSer;
-    if (typeof window.w_pArea === "string" && window.w_pArea) pArea = window.w_pArea;
   } catch {
     /* */
   }
-  return { mcid, idCenSer, pArea };
+  return { idCenSer };
 }
 
-// Parametri della Ricerca rapida letti dalla pagina dell'Area Riservata (m_cID, centro di servizio, area),
-// tenuti per scheda: la lettura (script in tutti i frame) si fa una volta sola e non a ogni ricerca.
+// Centro servizi dell'Area Riservata letto dalla scheda aperta (usato da Ricerca avanzata).
 const arHints = new Map(); // tabId → { url, hint }
 
 async function readArHint(tab) {
@@ -229,15 +200,12 @@ async function readArHint(tab) {
     });
     for (const f of frames || []) {
       const r = f && f.result;
-      if (!r) continue;
-      if (r.mcid && !hint.mcid) hint.mcid = r.mcid;
-      if (r.idCenSer && !hint.idCenSer) hint.idCenSer = r.idCenSer;
-      if (r.pArea && !hint.pArea) hint.pArea = r.pArea;
+      if (r && r.idCenSer && !hint.idCenSer) hint.idCenSer = r.idCenSer;
     }
   } catch {
     /* */
   }
-  if (hint.mcid || hint.idCenSer) arHints.set(tab.id, { url: tab.url, hint });
+  if (hint.idCenSer) arHints.set(tab.id, { url: tab.url, hint });
   return hint;
 }
 
@@ -261,9 +229,11 @@ async function arProxy(msg) {
   if (tabOrigin !== currentArOrigin || !arRulesReady) {
     syncArHeaderRules(tabOrigin).catch(() => {});
   }
-  const cached = arHints.get(tab.id);
-  const fresh = !cached || cached.url !== tab.url || msg.cmd === "status";
-  const hint = fresh ? await readArHint(tab) : cached.hint;
+  let hint = {};
+  if (msg.cmd === "status") {
+    const cached = arHints.get(tab.id);
+    hint = cached && cached.url === tab.url ? cached.hint : await readArHint(tab);
+  }
   const send = (h) => chrome.tabs.sendMessage(tab.id, { ...msg, type: "ar-cmd", hint: h });
   let res;
   try {
@@ -271,11 +241,6 @@ async function arProxy(msg) {
   } catch {
     await chrome.scripting.executeScript({ target: { tabId: tab.id }, files: ["content/ar_bridge.js"] });
     res = await send(hint);
-  }
-  // risposta non valida con i parametri in memoria: si rileggono dalla pagina e si riprova una volta
-  if (!fresh && (!res || res.error || (msg.cmd === "search" && !res.ok))) {
-    arHints.delete(tab.id);
-    res = await send(await readArHint(tab));
   }
   if (res && typeof res === "object" && !res.origin) res.origin = tabOrigin;
   return res;

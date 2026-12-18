@@ -10,7 +10,7 @@ import { buildConditions, emptyFilters, formatDateValue, learnFromConditions, ru
 import { htmlToText, splitQuoted, linkifyParts, decodeEntities, unescapeIfEscapedHtml, cleanText } from "../lib/richtext.js";
 import { makeTransport, AuthError, HdaError, formBody, abortable } from "../lib/transport.js";
 import { makeHda, parsePreviewAttachmentResponse, guessMimeFromName } from "../lib/hda.js";
-import { buildArQuery, parseArResponse, buildArTicket, extractMcidFromHtml, extractCentreFromForm, splitArTesti, makeAr, emptyArFilters, hasArFilter } from "../lib/ar.js";
+import { extractCentreFromForm, makeAr } from "../lib/ar.js";
 import { loadTicket, normalizeAttachment } from "../lib/ticket.js";
 
 // ---------------------------------------------------------------- util
@@ -391,71 +391,6 @@ test("hda: projection rimappa le colonne sulle espressioni", async () => {
   assert.deepEqual(JSON.parse(body.get("columnExpressions")), ["ID", "User.FullName"]);
 });
 
-// ---------------------------------------------------------------- vecchio cruscotto (Area Riservata)
-
-test("ar: extractMcidFromHtml, buildArQuery (NumTic, prefissi * e AND tra parole), parseArResponse (HTML comment) e splitArTesti", () => {
-  const info = extractMcidFromHtml('var w_IdCenSer="PAOW"; var w_pArea="TICKOPEXXX"; this.splResults.m_cID = "869b6b5acf5d583993b21322b693202a";');
-  assert.deepEqual(info, { mcid: "869b6b5acf5d583993b21322b693202a", idCenSer: "PAOW", pArea: "TICKOPEXXX" });
-
-  // Ricerca per più parole/radici concatenate in AND (formato reale di spsl_fquery_mc con prefisso parola*)
-  const qWords = buildArQuery({ text: "voc retributiv", idCenSer: "PAOW" });
-  assert.equal(
-    qWords,
-    "IdCenSer:PAOW and ( Testi:(voc OR voc*) or Oggetto:(voc OR voc*) ) and ( Testi:(retributiv OR retributiv*) or Oggetto:(retributiv OR retributiv*) )"
-  );
-
-  // Ricerca per numero ticket a 7 cifre tramite il campo Solr NumTic
-  const qTid = buildArQuery({ ticketId: "9018200Z", idCenSer: "PAOW" });
-  assert.equal(qTid, "IdCenSer:PAOW and NumTic:9018200");
-
-  // Risposta HTML reale di spsl_fquery_mc con commento `<!-- Function return value:{...} -->` e riga sentinella finale
-  const sampleHtml = [
-    "<!doctype html><html><body><p class='TabLabel'>Ok routine eseguita.</p><!--",
-    "Function return value:" +
-      JSON.stringify({
-        fields: ["id", "type", "description", "altDescription", "NumTic", "IdStato", "StatoBase", "IdProdotto", "Oggetto", "DataApe", "IdCenSer", "IdGruppo", "Testi", "url1"],
-        data: [
-          [
-            "000000009021830",
-            "TICKOPE003",
-            "[#9018200] [PAGHEW] [02-09-2026] Gestione contrattuale festività cadenti di domenica",
-            "<div>Buongiorno, il cliente ha una ditta...</div>",
-            "9018200",
-            "CLOSE",
-            "C",
-            "PAGHEW",
-            "Gestione contrattuale festività cadenti di domenica",
-            "2026-09-02 15:30:31.0",
-            "PAOW",
-            "10663",
-            "Buongiorno, richiesta del cliente con freccia --> interna.  Ticket preassegnato dal dispatcher automatico alla coda operatore.  Ticket preassegnato dal dispatcher automatico alla coda operatore.  Buongiorno, ecco la prima risposta operatore.  Ciao, replica del cliente.  Ciao, ecco la soluzione finale.  Gentile cliente, In riferimento alla richiesta di assistenza in oggetto, procediamo alla chiusura.",
-            "gspv_psearch_card.jsp?w_TTCODICE=000000009021830",
-          ],
-          "t,CCCCCCCCCCCCCC,-1",
-        ],
-      }),
-    "--></body></html>",
-  ].join("\n");
-
-  const rows = parseArResponse(sampleHtml);
-  assert.equal(rows.length, 1);
-  assert.equal(rows[0].id, "9018200");
-  assert.equal(rows[0].source, "ar");
-  assert.equal(rows[0].catalog, "PAGHEW");
-  assert.equal(rows[0].ownerGroup, "PAOW · 10663");
-  assert.equal(rows[0].subject, "Gestione contrattuale festività cadenti di domenica");
-  assert.equal(rows[0].arUrl, "https://www.zucchetti.it/areariservata/jsp/gspv_psearch_card.jsp?w_TTCODICE=000000009021830");
-
-  const full = buildArTicket({ id: "9018200", row: rows[0] });
-  assert.equal(full.id, "9018200");
-  assert.equal(full.source, "ar");
-  assert.equal(full.timeline.length, 6);
-  assert.equal(full.timeline[0].kind, "request");
-  assert.equal(full.timeline[1].internal, true);
-  assert.equal(full.timeline[4].kind, "solution");
-  assert.equal(full.timeline[5].internal, true);
-});
-
 test("loadTicket: risolve i ticket a 7 cifre senza Z su HDA TOUCH (es. 9042633) anche se aperti dalla ricerca per parole", async () => {
   const fakeHda = {
     async projection(entity, conditions) {
@@ -570,76 +505,6 @@ test("allegati: normalizeAttachment (8 e 9 colonne con KBSize), parsePreviewAtta
   });
   assert.equal(prev.content, "JVBERi0xLjQK");
   assert.equal(prev.fileName, "retribuzione lavoratore a chiamata.pdf");
-});
-
-// ---------------------------------------------------------------- Vecchio Cruscotto: formato reale di spsl_fquery_mc
-
-// Elenco dei campi come nella risposta reale (42 colonne); i valori delle righe sono inventati.
-const AR_FIELDS = ["type", "category", "id", "description", "altDescription", "attachmentData", "entityName", "NumTic", "IdStato", "StatoBase", "IdPriorita", "IdTipologia", "Durata", "Lavoro", "IdGruppo", "IdOperatore", "IdCliente", "IdPersCli", "IdProdotto", "IdSede", "Oggetto", "DataApe", "IdCenSer", "IdArgomenti", "IdClassificazioni", "IdRifTick", "IdRifPers", "IdRifAzi", "Testi", "IdMeseA", "IdAnnoA", "IdMeseM", "IdAnnoM", "IdOperatoreIn", "IdGruppoIn", "img", "url1", "url2", "url2lbl", "urlPublic", "mimeType", "viewFields"];
-function arRow({ num, code, subject, date, testi, gruppo = "10663" }) {
-  const v = Object.fromEntries(AR_FIELDS.map((f) => [f, ""]));
-  Object.assign(v, {
-    type: "TICKOPE003", category: "TICKOPE003", id: code, entityName: "sipv_aticketssolrTICKOPE003",
-    description: `[#${num}] [PAGHEW] [${date.slice(8, 10)}-${date.slice(5, 7)}-${date.slice(0, 4)}] <span style="font-weight:bold;" solrfound="true">${subject}</span>`,
-    altDescription: `<div style="padding-top:2px;">${testi.slice(0, 60)}</div>`,
-    NumTic: num, IdStato: "CLOSE", StatoBase: "C", IdPriorita: "LOW", IdTipologia: "INFO", IdGruppo: gruppo,
-    IdProdotto: "PAGHEW", Oggetto: subject, DataApe: `${date} 14:14:58.0`, IdCenSer: "PAOW", Testi: testi,
-    url1: `gspv_psearch_card.jsp?w_TTCODICE=${code}`,
-  });
-  return AR_FIELDS.map((f) => v[f]);
-}
-function arPage(rows) {
-  const payload = { data: [...rows, "t,CCCCCCCCCCCCCCCCCCCC,-1"], maxResults: [210], fields: AR_FIELDS, facet: [["TICKOPE003", rows.length, "TICKET"]], errors: [] };
-  return `<!doctype html>\n<html><body>\n<p class='TabLabel' style='margin:0'>Ok routine eseguita.</p>\n<!--\nFunction return value:${JSON.stringify(payload)}\n -->\n</body>\n</html>`;
-}
-
-test("ar: risposta nel formato reale (42 campi, riga sentinella, maxResults) e filtro gruppo/anno", () => {
-  const html = arPage([
-    arRow({ num: "8900042", code: "000000008903653", subject: "detassazione", date: "2026-04-21", testi: "detassazione pregresso  spiegata la detassazione" }),
-    arRow({ num: "8916529", code: "000000008920147", subject: "ricalcolo detassazione", date: "2026-05-07", testi: "ricalcolo detassazione versione 26.05.00  informazioni sul ricalcolo" }),
-  ]);
-  const rows = parseArResponse(html);
-  assert.deepEqual(rows.map((r) => r.id), ["8900042", "8916529"]);
-  assert.equal(rows[0].ownerGroup, "PAOW · 10663");
-  assert.equal(rows[0].statusId, "S5"); // Chiuso (S8 su Touch è uno stato aperto)
-  assert.equal(rows[0].date.getFullYear(), 2026);
-  assert.equal(rows[1].arUrl, "https://www.zucchetti.it/areariservata/jsp/gspv_psearch_card.jsp?w_TTCODICE=000000008920147");
-
-  // gruppo come nella Ricerca rapida (… and IdGruppo:10663) e anni di apertura
-  assert.equal(
-    buildArQuery({ text: "detassazione", idCenSer: "PAOW", groups: ["10663"] }),
-    "IdCenSer:PAOW and ( Testi:(detassazione OR detassazion*) or Oggetto:(detassazione OR detassazion*) ) and IdGruppo:10663"
-  );
-  assert.match(buildArQuery({ text: "x", groups: ["10663", "10552"] }), /\( IdGruppo:10663 or IdGruppo:10552 \)$/);
-  assert.match(buildArQuery({ text: "cud", dateFrom: "2020-01-01", dateTo: "2026-12-31" }), /^\( \(IdAnnoA:2020 \) or .*\(IdAnnoA:2026 \) \) and /);
-});
-
-test("ar: loadTicket apre solo il ticket con quel numero; senza collegamento non riprova a ogni ricerca", async () => {
-  const portlet = "this.splResults.m_cID='f0f7834fde6879c8685311c282f6734a';";
-  const seen = [];
-  let answer = arPage([arRow({ num: "8916529", code: "000000008920147", subject: "cita 8900042 nel testo", date: "2026-05-07", testi: "vedi 8900042" })]);
-  const fetchImpl = async (url, init = {}) => {
-    seen.push(url.replace(/^.*areariservata\//, "") + (init.body && init.body.startsWith("pKeyword=") ? " " + decodeURIComponent(init.body.split("&")[0].slice(9)) : ""));
-    const body = /portlet\.jsp$/.test(url) ? portlet : /spsl_fquery_mc$/.test(url) ? answer : "<html></html>";
-    return { ok: true, status: 200, text: async () => body };
-  };
-  const ar = makeAr({ fetch: fetchImpl });
-  // la ricerca larga trova solo un ALTRO ticket che cita il numero: non va aperto al posto di 8900042
-  await assert.rejects(() => ar.loadTicket("8900042"), /non trovato/);
-  assert.ok(seen.some((s) => s.endsWith("NumTic:8900042")));
-
-  answer = arPage([arRow({ num: "8900042", code: "000000008903653", subject: "detassazione", date: "2026-04-21", testi: "Richiesta  Risposta" })]);
-  const full = await ar.loadTicket("8900042");
-  assert.equal(full.id, "8900042");
-  assert.equal(full.source, "ar");
-
-  // nessuna sessione: il primo tentativo cerca il collegamento, quelli subito dopo no
-  const calls = [];
-  const offline = makeAr({ fetch: async (url) => (calls.push(url), { ok: true, status: 200, text: async () => "<html>login</html>" }) });
-  await assert.rejects(() => offline.search({ text: "cud" }), /non collegato/);
-  const n = calls.length;
-  await assert.rejects(() => offline.search({ text: "cud" }), /non collegato/);
-  assert.equal(calls.length, n, "nessuna richiesta in più entro un minuto");
 });
 
 // ---------------------------------------------------------------- correzioni della revisione
@@ -778,44 +643,7 @@ test("transport: una richiesta dalla scheda di Touch si può annullare (invia hd
   await assert.rejects(abortable(new Promise(() => {}), done.signal), (e) => e.name === "AbortError");
 });
 
-test("ar: centro servizi ricavato dai ticket del proprio gruppo; le parole non si cercano fuori dal centro", async () => {
-  const portlet = "this.splResults.m_cID='f0f7834fde6879c8685311c282f6734a';"; // la pagina non riporta il centro
-  const queries = [];
-  const fetchImpl = async (url, init = {}) => {
-    let body = "<html></html>";
-    if (/portlet\.jsp$/.test(url)) body = portlet;
-    else if (/spsl_fquery_mc$/.test(url)) {
-      const q = decodeURIComponent(init.body.split("&")[0].slice(9));
-      queries.push(q);
-      // ticket del gruppo 10663: tutti del centro PAOW; le parole nel proprio centro non trovano nulla
-      body = q === "IdGruppo:10663"
-        ? arPage([arRow({ num: "8900042", code: "000000008903653", subject: "a", date: "2026-04-21", testi: "x" }), arRow({ num: "8916529", code: "000000008920147", subject: "b", date: "2026-05-07", testi: "y" })])
-        : /^IdCenSer:PAOW and /.test(q) ? arPage([]) : arPage([arRow({ num: "7000001", code: "000000007000001", subject: "ticket di un partner", date: "2026-05-07", testi: "cud" })]);
-    }
-    return { ok: true, status: 200, text: async () => body };
-  };
-  const ar = makeAr({ fetch: fetchImpl });
-  await ar.checkStatus();
-  assert.equal(ar.state.idCenSer, "", "dalla pagina il centro non si ricava");
-  assert.equal(await ar.findCentre(["10663"]), "PAOW");
-  assert.equal(ar.state.idCenSer, "PAOW");
-  const rows = await ar.search({ text: "cud" });
-  assert.deepEqual(rows, [], "niente nel proprio centro: non si pescano i ticket degli altri centri");
-  assert.ok(queries.every((q) => q === "IdGruppo:10663" || q.startsWith("IdCenSer:PAOW and ")), queries.join(" | "));
-  // un numero ticket invece si cerca anche fuori dal centro
-  const byNum = await ar.search({ ticketId: "7000001" });
-  assert.equal(byNum[0].id, "7000001");
-  // centro scritto a mano nelle impostazioni
-  const manual = makeAr({ fetch: fetchImpl });
-  manual.setCentre("paox");
-  assert.equal(manual.state.idCenSer, "PAOX");
-  manual.setCentre("non valido!");
-  assert.equal(manual.state.idCenSer, "PAOX");
-  manual.setCentre("");
-  assert.equal(manual.state.idCenSer, "");
-});
-
-test("ar: centro servizi letto dal modulo di ricerca del portale; i ticket degli altri centri si scartano", async () => {
+test("ar: centro servizi letto dal modulo di ricerca del portale e impostazione manuale (Area Riservata)", async () => {
   const FORM = `<script>\nDeclareWVs('PAOW','',new Date(2026,10,10,0,0,0,0),['',''],0);\n</script>
 <select name='CentroServizi' id='MQCQNKQMGB' class='Combobox' title='Centro servizi'><option value=''></option>\n<option value='PAOW' >[HR] Paghe Infinity</option>\n</select>`;
   assert.equal(extractCentreFromForm(FORM), "PAOW");
@@ -824,86 +652,22 @@ test("ar: centro servizi letto dal modulo di ricerca del portale; i ticket degli
   assert.equal(extractCentreFromForm(two), "PRES1", "con più centri vale quello preselezionato");
   assert.equal(extractCentreFromForm(two.replace("'PRES1',new", "'',new")), "", "più centri e nessuno preselezionato: non si tira a indovinare");
 
-  const queries = [];
-  const partner = arRow({ num: "7000001", code: "000000007000001", subject: "cud di un partner", date: "2026-05-07", testi: "cud" });
-  partner[AR_FIELDS.indexOf("IdCenSer")] = "GZ067";
-  const fetchImpl = async (url, init = {}) => {
-    let body = "<html></html>";
-    if (/gspv_winf_search/.test(url)) body = FORM;
-    else if (/portlet\.jsp$/.test(url)) body = "this.splResults.m_cID='f0f7834fde6879c8685311c282f6734a';";
-    else if (/spsl_fquery_mc$/.test(url)) {
-      queries.push(decodeURIComponent(init.body.split("&")[0].slice(9)));
-      body = arPage([arRow({ num: "8900042", code: "000000008903653", subject: "cud", date: "2026-04-21", testi: "cud" }), partner]);
-    }
-    return { ok: true, status: 200, text: async () => body };
+  const fetchImpl = async (url) => {
+    const body = /gspv_winf_search/.test(url) ? FORM : "<html><body>ZtVWeb</body></html>";
+    return { ok: true, status: 200, url, text: async () => body };
   };
   const ar = makeAr({ fetch: fetchImpl });
-  assert.equal(await ar.findCentre(["10663"]), "PAOW");
-  assert.deepEqual(queries, [], "dal modulo: nessuna ricerca per ricavarlo");
-  const rows = await ar.search({ text: "cud" });
-  assert.deepEqual(rows.map((r) => r.id), ["8900042"], "il ticket del centro di un partner non compare");
-  assert.match(queries[0], /^IdCenSer:PAOW and /);
-});
+  assert.equal(await ar.findCentre(), "PAOW");
+  assert.equal(ar.state.idCenSer, "PAOW");
 
-test("ar: filtri della Ricerca rapida (gruppo, operatore, cliente, stato, chi ha partecipato, periodo) anche senza parole", async () => {
-  assert.equal(hasArFilter(emptyArFilters()), false);
-  assert.equal(hasArFilter({ ...emptyArFilters(), searchIn: "1", dateRef: "2" }), false, "le sole opzioni non sono un filtro");
-  assert.equal(hasArFilter({ ...emptyArFilters(), groupIn: "50454" }), true);
-  assert.equal(buildArQuery({ idCenSer: "PAOW" }), "", "senza parole e senza filtri non si cerca tutto il centro");
-
-  // come nella ricerca reale del portale: … and ( Testi:(x) or Oggetto:(x) ) and IdOperatore:… and IdCliente:…
-  assert.equal(
-    buildArQuery({ text: "cud", idCenSer: "PAOW", operator: "000000000100001", clientCode: "1234" }),
-    "IdCenSer:PAOW and ( Testi:(cud OR cud*) or Oggetto:(cud OR cud*) ) and IdOperatore:000000000100001 and IdCliente:000000000001234",
-  );
-  // solo filtri: il gruppo che ha partecipato si cerca nelle due forme in cui può essere scritto nell'indice
-  assert.equal(buildArQuery({ idCenSer: "PAOW", groupsIn: ["50454"] }), "IdCenSer:PAOW and ( IdGruppoIn:50454 or IdGruppoIn:50454.0 )");
-  assert.equal(
-    buildArQuery({ idCenSer: "PAOW", groups: ["10663"], statoBase: "C", operatorIn: "100002" }),
-    "IdCenSer:PAOW and IdGruppo:10663 and StatoBase:C and IdOperatoreIn:000000000100002",
-  );
-  // periodo: a mesi, riferito all'ultimo aggiornamento (M) o all'apertura (A)
-  assert.equal(
-    buildArQuery({ idCenSer: "PAOW", dateFrom: "2026-09-01", dateTo: "2026-11-30", dateRef: "1", statoBase: "A" }),
-    "IdCenSer:PAOW and ( (IdMeseM:9 and IdAnnoM:2026) or (IdMeseM:10 and IdAnnoM:2026) or (IdMeseM:11 and IdAnnoM:2026) ) and StatoBase:A",
-  );
-  assert.match(buildArQuery({ dateFrom: "2026-09-01", dateTo: "2026-09-30", dateRef: "2" }), /^\( \(IdMeseA:9 and IdAnnoA:2026\) \)$/);
-  const y = new Date().getFullYear();
-  assert.match(buildArQuery({ text: "cud", dateTo: `${y}-02-10`, dateRef: "1" }), new RegExp(`^\\( \\(IdMeseM:1 and IdAnnoM:${y - 2}\\) or .*\\(IdMeseM:2 and IdAnnoM:${y}\\) \\) and `), "solo «al»: dai due anni prima");
-  assert.match(buildArQuery({ text: "cud", dateFrom: `${y}-01-15` }), new RegExp(`^\\( \\(IdMeseA:1 and IdAnnoA:${y}\\)`), "solo «dal»: fino a oggi");
-  // dove cercare le parole
-  assert.equal(buildArQuery({ text: "cud", searchIn: "1" }), "Oggetto:(cud OR cud*)");
-  assert.equal(buildArQuery({ text: "cud", searchIn: "0" }), "Testi:(cud OR cud*)");
-  // con un numero ticket i filtri non contano
-  assert.equal(buildArQuery({ ticketId: "8900042", idCenSer: "PAOW", statoBase: "C", groupsIn: ["50454"], dateFrom: "2026-01-01", dateTo: "2026-03-31" }), "IdCenSer:PAOW and NumTic:8900042");
-
-  // il client: filtri → ricerca; limite di risultati del portale riportato a chi chiama
-  const queries = [];
-  const fetchImpl = async (url, init = {}) => {
-    let body = "<html></html>";
-    if (/portlet\.jsp$/.test(url)) body = "this.splResults.m_cID='f0f7834fde6879c8685311c282f6734a';";
-    else if (/spsl_fquery_mc$/.test(url)) {
-      queries.push(decodeURIComponent(init.body.split("&")[0].slice(9)));
-      body = arPage([arRow({ num: "8900042", code: "000000008903653", subject: "cud", date: "2026-04-21", testi: "cud" })]).replace('"maxResults":[210]', '"maxResults":[1]');
-    }
-    return { ok: true, status: 200, text: async () => body };
-  };
-  const logs = [];
-  const ar = makeAr({ fetch: fetchImpl, log: (m) => logs.push(m) });
-  ar.setCentre("PAOW");
-  const info = {};
-  const rows = await ar.search({ text: "", filters: { ...emptyArFilters(), groupIn: "50454", statoBase: "C", operator: { id: "000000000100001", label: "VERDI LAURA" } } }, info);
-  assert.equal(rows.length, 1);
-  assert.equal(queries[0], "IdCenSer:PAOW and IdOperatore:000000000100001 and StatoBase:C and ( IdGruppoIn:50454 or IdGruppoIn:50454.0 )");
-  assert.equal(info.query, queries[0]);
-  assert.equal(info.max, 1);
-  assert.equal(info.raw, 1);
-  assert.ok(logs.some((l) => /IdOperatore:…/.test(l) && !/100001/.test(l)), "nel registro la ricerca compare senza i codici delle persone");
-  // con un numero i filtri della scheda non si mandano
-  await ar.search({ ticketId: "8900042", filters: { ...emptyArFilters(), statoBase: "C" } });
-  assert.equal(queries[1], "IdCenSer:PAOW and NumTic:8900042");
-  assert.deepEqual(await ar.search({ text: "", filters: emptyArFilters() }), [], "niente parole e niente filtri: nessuna richiesta");
-  assert.equal(queries.length, 2);
+  // centro scritto a mano nelle impostazioni
+  const manual = makeAr({ fetch: fetchImpl });
+  manual.setCentre("paox");
+  assert.equal(manual.state.idCenSer, "PAOX");
+  manual.setCentre("non valido!");
+  assert.equal(manual.state.idCenSer, "PAOX");
+  manual.setCentre("");
+  assert.equal(manual.state.idCenSer, "");
 });
 
 // ---------------------------------------------------------------- attinenza (calcolata nel browser)
@@ -990,84 +754,6 @@ test("attinenza: radici italiane, tutte le parole con le varianti, fasce di atti
   assert.deepEqual(searchTerms("premio -cedolino").map((t) => t.text), ["premio"], "le esclusioni non sono parole da cercare");
 });
 
-test("ar: la ricerca usa la radice per singolare/plurale; oltre il limite del portale si divide per periodi", async () => {
-  assert.equal(buildArQuery({ text: "cedolino" }), "( Testi:(cedolino OR cedolin*) or Oggetto:(cedolino OR cedolin*) )");
-  assert.equal(buildArQuery({ text: "premio" }), "( Testi:(premio OR premi*) or Oggetto:(premio OR premi*) )");
-  assert.equal(buildArQuery({ text: "paga" }), "( Testi:(paga OR paga*) or Oggetto:(paga OR paga*) )", "le parole corte non si allargano");
-  assert.equal(buildArQuery({ text: "f24" }), "( Testi:(f24 OR f24*) or Oggetto:(f24 OR f24*) )");
-
-  // portale finto: 9 ticket nel 2026 (3 al mese da gennaio a marzo), limite 4 per ricerca
-  const y = new Date().getFullYear();
-  const all = [];
-  for (let m = 1; m <= 3; m++) for (let k = 0; k < 3; k++) all.push({ num: String(8800000 + m * 10 + k), m, y });
-  const queries = [];
-  const fetchImpl = async (url, init = {}) => {
-    let body = "<html></html>";
-    if (/portlet\.jsp$/.test(url)) body = "this.splResults.m_cID='f0f7834fde6879c8685311c282f6734a';";
-    else if (/spsl_fquery_mc$/.test(url)) {
-      const q = decodeURIComponent(init.body.split("&")[0].slice(9));
-      queries.push(q);
-      const months = [...q.matchAll(/IdMeseM:(\d+) and IdAnnoM:(\d+)/g)].map((x) => `${x[2]}-${x[1]}`);
-      const hit = all.filter((t) => !months.length || months.includes(`${t.y}-${t.m}`)).slice(0, 4);
-      body = arPage(hit.map((t) => arRow({ num: t.num, code: "0000000" + t.num, subject: "cud", date: `${t.y}-0${t.m}-10`, testi: "cud" }))).replace('"maxResults":[210]', '"maxResults":[4]');
-    }
-    return { ok: true, status: 200, text: async () => body };
-  };
-  const ar = makeAr({ fetch: fetchImpl });
-  ar.setCentre("PAOW");
-  const info = {};
-  assert.equal((await ar.search({ text: "cud", filters: emptyArFilters() }, info)).length, 4);
-  assert.equal(info.raw >= info.max, true, "la ricerca normale è troncata");
-  const progress = [];
-  const res = await ar.searchAll({ text: "cud", filters: { ...emptyArFilters(), dateFrom: `${y}-01-01`, dateTo: `${y}-03-31` } }, { onProgress: (p) => progress.push(p.rows) });
-  assert.equal(res.rows.length, 9, "tutti i ticket, senza doppioni");
-  assert.equal(new Set(res.rows.map((r) => r.id)).size, 9);
-  assert.deepEqual(res.cappedMonths, []);
-  assert.equal(res.stopped, false);
-  assert.ok(res.queries >= 4 && res.queries <= 6, `gennaio-marzo → divisi fino al mese (${res.queries} richieste)`);
-  assert.equal(progress[progress.length - 1], 9);
-  // un mese che da solo supera il limite resta troncato e lo si dice
-  for (let k = 3; k < 8; k++) all.push({ num: String(8800000 + 10 + k), m: 1, y });
-  const res2 = await ar.searchAll({ text: "cud", filters: { ...emptyArFilters(), dateFrom: `${y}-01-01`, dateTo: `${y}-03-31` } });
-  assert.deepEqual(res2.cappedMonths, [`${y}-01`]);
-  // ci si ferma al tetto di richieste
-  const res3 = await ar.searchAll({ text: "cud", filters: { ...emptyArFilters(), dateFrom: `${y}-01-01`, dateTo: `${y}-03-31` } }, { maxQueries: 2 });
-  assert.equal(res3.stopped, true);
-  assert.equal(res3.queries, 2);
-  // annullata (nuova ricerca partita nel frattempo)
-  const res4 = await ar.searchAll({ text: "cud", filters: emptyArFilters() }, { isCancelled: () => true });
-  assert.equal(res4.cancelled, true);
-});
-
-test("ar: con più parole i ticket trovati dal portale non si scartano anche se il testo ricevuto non le contiene tutte", async () => {
-  const queries = [];
-  const fetchImpl = async (url, init = {}) => {
-    let body = "<html></html>";
-    if (/portlet\.jsp$/.test(url)) body = "this.splResults.m_cID='f0f7834fde6879c8685311c282f6734a';";
-    else if (/spsl_fquery_mc$/.test(url)) {
-      queries.push(decodeURIComponent(init.body.split("&")[0].slice(9)));
-      body = arPage([
-        arRow({ num: "8900001", code: "000000008900001", subject: "Detassazione premio di risultato", date: "2026-04-21", testi: "detassazione del premio" }),
-        // il portale lo trova (riconosce «detassato», o la parola è in un pezzo di testo che la risposta non riporta)
-        arRow({ num: "8900002", code: "000000008900002", subject: "Quesito premio", date: "2026-04-22", testi: "il premio va detassato" }),
-        arRow({ num: "8900003", code: "000000008900003", subject: "Conguaglio", date: "2026-04-23", testi: "testo tagliato che non riporta le parole" }),
-      ]);
-    }
-    return { ok: true, status: 200, text: async () => body };
-  };
-  const ar = makeAr({ fetch: fetchImpl });
-  ar.setCentre("PAOW");
-  const info = {};
-  const rows = await ar.search({ text: "detassazione premio", filters: emptyArFilters() }, info);
-  assert.match(queries[0], /Testi:\(detassazione OR detassazion\*\).* and .*Testi:\(premio OR premi\*\)/, "le parole sono già chieste tutte al portale");
-  assert.deepEqual(rows.map((r) => r.id), ["8900001", "8900002", "8900003"], "restano tutti i ticket che il portale ha trovato");
-  assert.equal(info.raw, 3);
-  assert.equal(info.kept, 3);
-  // l'attinenza li mette comunque in ordine: prima chi ha tutte le parole vicine
-  const { sortByRelevance } = await import("../lib/relevance.js");
-  assert.deepEqual(sortByRelevance(rows, "detassazione premio").map((r) => r.id), ["8900001", "8900002", "8900003"]);
-});
-
 test("touch: più parole vanno al portale in una sola condizione, come fa HDA Touch; la soluzione è testo del ticket", async () => {
   const { buildConditions } = await import("../lib/filters.js");
   const { makeRowReader } = await import("../lib/rows.js");
@@ -1100,7 +786,6 @@ test("touch: più parole vanno al portale in una sola condizione, come fa HDA To
 test("asterisco: automatico per HDA Touch, scritto a mano ovunque", async () => {
   const { wildcardWord, wildcardText, buildConditions: bc } = await import("../lib/filters.js");
   const { searchTerms, relevance, matchesAllTerms, TIERS, highlightPatterns } = await import("../lib/relevance.js");
-  const { buildArQuery } = await import("../lib/ar.js");
   const { buildKbConditions } = await import("../lib/kb.js");
   const { tokens: toks } = await import("../lib/util.js");
 
@@ -1151,9 +836,7 @@ test("asterisco: automatico per HDA Touch, scritto a mano ovunque", async () => 
   assert.equal(loose.tier, exact.tier, "tutte le parole vicine nel testo in tutti e due");
   assert.ok(exact.score > loose.score, "la parola scritta così viene prima");
 
-  // Vecchio Cruscotto e Knowledge Base Touch: l'asterisco scritto resta
-  assert.match(buildArQuery({ text: "Centr* di cost*", idCenSer: "PAOW" }), /Testi:\(centr\*\) or Oggetto:\(centr\*\)/);
-  assert.match(buildArQuery({ text: "Centr* di cost*", idCenSer: "PAOW" }), /Testi:\(cost\*\) or Oggetto:\(cost\*\)/);
+  // Knowledge Base Touch: l'asterisco scritto resta
   assert.deepEqual(buildKbConditions({ text: "cost*", autoWildcard: false }), [{ property: "FullText", value: "cost*", op: "eq", id: "FullText" }]);
 });
 

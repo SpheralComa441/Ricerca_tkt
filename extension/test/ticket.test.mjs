@@ -111,16 +111,6 @@ function fakePortal(tickets) {
 const rowReader = { read: (raw) => ({ id: raw.c23, subject: raw.c45 }) };
 const conditionsFor = (id) => [{ property: "ID", value: id, op: "eq" }];
 
-test("loadTicket: una riga del Vecchio Cruscotto non apre il ticket di Touch con le stesse cifre + Z", async () => {
-  const { hda, calls } = fakePortal({ "8900042Z": { ID: "8900042Z", Subject: "Altro ticket di Touch" } });
-  const arRow = { id: "8900042", source: "ar", subject: "detassazione", fullText: "Richiesta del cliente  Risposta dell'operatore" };
-  const ar = { state: { connected: true }, async loadTicket(id, { row }) { return { id, source: "ar", row, timeline: [{ kind: "request", text: row.fullText }], items: [], notes: [] }; } };
-  const full = await loadTicket(hda, "8900042", { row: arRow, rowReader, conditionsFor, ar });
-  assert.equal(full.source, "ar");
-  assert.equal(full.id, "8900042");
-  assert.deepEqual(calls, [], "nessuna richiesta a Touch per un ticket del Vecchio Cruscotto");
-});
-
 test("loadTicket: numero a 7 cifre senza riga → varianti con e senza Z in parallelo, trova il ticket nativo 9876543Z", async () => {
   const { hda, calls } = fakePortal({ "9876543Z": { ID: "9876543Z", Subject: "Ticket nativo Touch", ProblemHTML: "<p>Richiesta</p>" } });
   const full = await loadTicket(hda, "9876543", { rowReader, conditionsFor, caps: {} });
@@ -131,28 +121,24 @@ test("loadTicket: numero a 7 cifre senza riga → varianti con e senza Z in para
   assert.ok(calls.includes("projection:TicketConversationItem:9876543Z"));
 });
 
-test("loadTicket: 7 cifre trovato su Touch solo con la Z ma presente nel Vecchio Cruscotto → si apre quello del Vecchio Cruscotto (forma scritta)", async () => {
-  const { hda } = fakePortal({ "9876543Z": { ID: "9876543Z", Subject: "Ticket nativo Touch" } });
-  const ar = { state: { connected: true }, async loadTicket(id) { return { id, source: "ar", row: { id, source: "ar" }, timeline: [], items: [], notes: [] }; } };
-  const full = await loadTicket(hda, "9876543", { rowReader, conditionsFor, ar, caps: {} });
-  assert.equal(full.source, "ar");
-  assert.equal(full.id, "9876543");
-});
-
-test("loadTicket: con la Z scritta si cerca solo su Touch, mai nel Vecchio Cruscotto", async () => {
+test("loadTicket: numero a 7 cifre con la Z scritta cerca solo la variante con Z su Touch", async () => {
   const { hda, calls } = fakePortal({});
-  let arCalled = false;
-  const ar = { state: { connected: true }, async loadTicket() { arCalled = true; throw new Error("non deve servire"); } };
-  await assert.rejects(() => loadTicket(hda, "9876543Z", { rowReader, conditionsFor, ar, caps: {} }), /non trovato/);
-  assert.equal(arCalled, false);
+  await assert.rejects(() => loadTicket(hda, "9876543Z", { rowReader, conditionsFor, caps: {} }), /non trovato/);
   assert.deepEqual(calls.filter((c) => c.startsWith("list:")), ["list:Incidents:9876543Z"]);
 });
 
-test("loadTicket: numero non su Touch e senza Z → Vecchio Cruscotto", async () => {
-  const { hda } = fakePortal({});
-  const ar = { state: { connected: false }, async loadTicket(id) { return { id, source: "ar", row: { id }, timeline: [], items: [], notes: [] }; } };
-  const full = await loadTicket(hda, "8900042", { rowReader, conditionsFor, ar, caps: {} });
-  assert.equal(full.source, "ar");
+test("loadTicket: numero a 5-7 cifre assente su Touch segnala errore di ticket storico (Ricerca avanzata)", async () => {
+  const { hda, calls } = fakePortal({});
+  await assert.rejects(
+    () => loadTicket(hda, "8900042", { rowReader, conditionsFor, caps: {} }),
+    (err) => {
+      assert.equal(err.isLegacyTicket, true);
+      assert.equal(err.ticketNum, "8900042");
+      assert.match(err.message, /Ricerca avanzata/);
+      return true;
+    },
+  );
+  assert.deepEqual(calls.filter((c) => c.startsWith("list:")), ["list:Incidents:8900042", "list:Incidents:8900042Z"]);
 });
 
 test("loadTicket: se Projection rifiuta le colonne estese OTHERDEPT/REMOTETKT, riprova con CONV_COLUMNS_CORE senza perdere TextHTML", async () => {
@@ -303,7 +289,7 @@ test("buildTimeline & formatTicketTxt: preserva messaggi con sola immagine incol
   assert.equal((txt.match(/\[Immagine incollata nel messaggio\]/g) || []).length, 4);
 });
 
-test("normalizeItem: BrainBusiness (#BB#) con ContactID/AccountID è cliente verde con nome del contatto/partner", () => {
+test("normalizeItem: BrainBusiness (#BB#) con ContactID/AccountID è cliente con nome del contatto/partner", () => {
   // Caso reale dalla cattura HDA Touch (T6241430Z su ticket 12044583Z)
   const bb = normalizeItem({
     ID: "T6241430Z",

@@ -1,7 +1,7 @@
-// Ricerche salvate / preset multi-fonte (HDA Touch, Vecchio Cruscotto, Ricerca avanzata, KB, FAQ).
+// Ricerche salvate / preset multi-fonte (HDA Touch, Ricerca avanzata, KB, FAQ).
 // Compatibile con i preset salvati nelle versioni precedenti (che non avevano il campo `source` → "touch").
 
-export const SAVED_SOURCES = ["touch", "ar", "storico", "kb", "faq"];
+export const SAVED_SOURCES = ["touch", "storico", "kb", "faq"];
 
 export function savedSourceOf(rec) {
   const s = rec && rec.source;
@@ -9,7 +9,7 @@ export function savedSourceOf(rec) {
 }
 
 /**
- * Crea un record di ricerca salvata per una qualunque delle 5 fonti.
+ * Crea un record di ricerca salvata per una qualunque delle 4 fonti.
  */
 export function buildSavedRecord({ name, source = "touch", text = "", filters = {}, sort = null, browseAll = false } = {}) {
   const cleanName = String(name || "").trim();

@@ -17,29 +17,28 @@ import {
   nextActiveTabIndex,
 } from "../lib/tabs.js";
 import { emptyFilters } from "../lib/filters.js";
-import { emptyArFilters } from "../lib/ar.js";
 import { emptyStoricoFilters } from "../lib/storico.js";
 import { emptyKbFilters } from "../lib/kb.js";
 import { emptyFaqFilters } from "../lib/faq.js";
 
 describe("cronologia ricerche (history.js)", () => {
-  it("esporta limite 15 e tutte le 5 fonti supportate", () => {
+  it("esporta limite 15 e tutte le 4 fonti supportate (con fallback legacy per 'ar')", () => {
     assert.equal(HISTORY_LIMIT, 15);
-    assert.deepEqual(HISTORY_SOURCES, ["touch", "ar", "storico", "kb", "faq"]);
+    assert.deepEqual(HISTORY_SOURCES, ["touch", "storico", "kb", "faq"]);
     assert.equal(historySourceOf({ source: "kb" }), "kb");
+    assert.equal(historySourceOf({ source: "ar" }), "touch");
     assert.equal(historySourceOf({ source: "invalid" }), "touch");
     assert.equal(historySourceOf(null), "touch");
   });
 
-  it("rifiuta (ritorna null) ricerche vuote in tutte e 5 le fonti inclusi i filtri predefiniti", () => {
+  it("rifiuta (ritorna null) ricerche vuote in tutte e 4 le fonti inclusi i filtri predefiniti", () => {
     assert.equal(buildHistoryEntry({ source: "touch", text: "   ", filters: emptyFilters() }), null);
-    assert.equal(buildHistoryEntry({ source: "ar", text: "", filters: emptyArFilters() }), null);
     assert.equal(buildHistoryEntry({ source: "storico", text: "", filters: emptyStoricoFilters() }), null);
     assert.equal(buildHistoryEntry({ source: "kb", text: "", filters: emptyKbFilters(), browseAll: false }), null);
     assert.equal(buildHistoryEntry({ source: "faq", text: "", filters: emptyFaqFilters() }), null);
   });
 
-  it("costruisce voci normalizzate per Touch, Vecchio Cruscotto, Storico, KB e FAQ", () => {
+  it("costruisce voci normalizzate per Touch, Storico, KB e FAQ", () => {
     const t = buildHistoryEntry({
       source: "touch",
       text: "aspettativa ricalcolo",
@@ -55,10 +54,10 @@ describe("cronologia ricerche (history.js)", () => {
     assert.equal(t.summary, "Stato: Aperto");
     assert.deepEqual(t.sort, { key: "relevance", dir: "DESC" });
 
-    const arDefault = buildHistoryEntry({ source: "ar", text: "cedolino", filters: emptyArFilters(), at: 2000 });
-    const arBare = buildHistoryEntry({ source: "ar", text: "  CEDOLINO  ", filters: {}, at: 2001 });
-    assert.ok(arDefault && arBare);
-    assert.equal(arDefault.fingerprint, arBare.fingerprint);
+    const kbDefault = buildHistoryEntry({ source: "kb", text: "cedolino", filters: emptyKbFilters(), at: 2000 });
+    const kbBare = buildHistoryEntry({ source: "kb", text: "  CEDOLINO  ", filters: {}, at: 2001 });
+    assert.ok(kbDefault && kbBare);
+    assert.equal(kbDefault.fingerprint, kbBare.fingerprint);
 
     const st = buildHistoryEntry({
       source: "storico",
@@ -129,9 +128,9 @@ describe("cronologia ricerche (history.js)", () => {
 
     // Con fonte diversa entro 12s non si fonde
     const e6 = buildHistoryEntry({
-      source: "ar",
+      source: "kb",
       text: "aspettativa ricalcolo contributivo",
-      filters: emptyArFilters(),
+      filters: emptyKbFilters(),
       at: 33000,
     });
     list = recordHistoryEntry(list, e6);
@@ -174,7 +173,6 @@ describe("schede di ricerca (tabs.js)", () => {
     filters: emptyFilters(),
     results: [],
     touchTotal: 0,
-    arS: { filters: emptyArFilters(), results: [], loading: false },
     storico: { filters: emptyStoricoFilters(), results: [], total: 0, loading: false },
     kbS: { filters: emptyKbFilters(), results: [], total: 0, loading: false, browseAll: false },
     faqS: { filters: emptyFaqFilters(), results: [], total: 0, loading: false },
@@ -198,7 +196,7 @@ describe("schede di ricerca (tabs.js)", () => {
     assert.equal(tabTitle(makeTab({ filters: { ...emptyFilters(), ownerGroups: [{ id: "G1", label: "Paghe" }] } })), "Paghe");
     assert.equal(tabTitle(makeTab({ filters: { ...emptyFilters(), statuses: ["1"] } })), "Stati filtrati");
 
-    assert.equal(tabTitle(makeTab({ source: "ar", arS: { filters: { ...emptyArFilters(), clientCode: "0042" }, results: [], loading: false } })), "Cliente 0042");
+    assert.equal(tabTitle(makeTab({ source: "storico", storico: { filters: { ...emptyStoricoFilters(), clientCode: "0042" }, results: [], total: 0, loading: false } })), "Cliente 0042");
     assert.equal(tabTitle(makeTab({ source: "storico", storico: { filters: { ...emptyStoricoFilters(), number: "8897955" }, results: [], total: 0, loading: false } })), "#8897955");
     assert.equal(tabTitle(makeTab({ source: "kb", kbS: { filters: emptyKbFilters(), results: [], total: 0, loading: false, browseAll: true } })), "KB · Tutti");
     assert.equal(tabTitle(makeTab({ source: "faq", faqS: { filters: { ...emptyFaqFilters(), query: "cedolino" }, results: [], total: 0, loading: false } })), "cedolino");
@@ -217,14 +215,12 @@ describe("schede di ricerca (tabs.js)", () => {
   it("tabIsLoading e tabResultCount riflettono la fonte e lo stato della singola scheda", () => {
     assert.equal(tabIsLoading(makeTab()), false);
     assert.equal(tabIsLoading(makeTab({ loading: true })), true);
-    assert.equal(tabIsLoading(makeTab({ arS: { filters: emptyArFilters(), results: [], loading: true } })), true);
     assert.equal(tabIsLoading(makeTab({ storico: { filters: emptyStoricoFilters(), results: [], total: 0, loading: true } })), true);
     assert.equal(tabIsLoading(makeTab({ kbS: { filters: emptyKbFilters(), results: [], total: 0, loading: true } })), true);
     assert.equal(tabIsLoading(makeTab({ faqS: { filters: emptyFaqFilters(), results: [], total: 0, loading: true } })), true);
 
     assert.equal(tabResultCount(makeTab({ results: [{ id: "1" }, { id: "2" }], touchTotal: 24 })), 24);
     assert.equal(tabResultCount(makeTab({ loading: true, results: [{ id: "1" }], touchTotal: 24 })), 1);
-    assert.equal(tabResultCount(makeTab({ source: "ar", arS: { filters: emptyArFilters(), results: [{ id: "1" }, { id: "2" }], loading: false } })), 2);
     assert.equal(tabResultCount(makeTab({ source: "storico", storico: { filters: emptyStoricoFilters(), results: [{ id: "1" }], total: 15, loading: false } })), 15);
     assert.equal(tabResultCount(makeTab({ source: "kb", kbS: { filters: emptyKbFilters(), results: [], total: 8, loading: false } })), 8);
     assert.equal(tabResultCount(makeTab({ source: "faq", faqS: { filters: emptyFaqFilters(), results: [{ id: "FAQ1" }], total: 3, loading: false } })), 3);

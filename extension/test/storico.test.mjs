@@ -4,12 +4,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
-import { buildArTicket } from "../lib/ar.js";
-
 import {
   buildStoricoParams, encodeParams, companyId, nextDay, extractCmdHash, parseSqlData, parseSqlDate, storicoRow,
   unescapeJs, parsePreview, previewTimeline, parsePreviewDate, buildStoricoTicket, makeStorico, emptyStoricoFilters, hasStoricoFilter, ST_DEFAULT_TO,
-  ticketLookupFilters, shiftDay, movePeople, enrichArTicket,
+  ticketLookupFilters, shiftDay, movePeople,
 } from "../lib/storico.js";
 
 const HASH = "0123456789abcdef0123456789abcdef";
@@ -201,48 +199,11 @@ test("nomi: un ticket di cui si conoscono numero e giorno si chiede allo Storico
   assert.equal(await st.findTicket({ number: "5999999", date: new Date(2021, 1, 22) }), null, "ticket che lo Storico non riporta");
 });
 
-test("nomi: ticket del Vecchio Cruscotto completato con la scheda (chi scrive) e con lo Storico (cliente, operatore)", () => {
-  const arRow = {
-    id: "5123456", source: "ar", ttCodice: "000000005123456", subject: "Errore Uniemens", date: new Date(2021, 1, 22), statusId: "S5", statusText: "Chiuso (Vecchio cruscotto)",
-    fullText: "Errore nell'invio  basta rigenerare il flusso", account: "Cliente 1234", customerCode: "1234", ownerGroup: "PAOW · 10663", ownerGroupId: "10663",
-    assigned: "Op. 100001", assignedId: "000000000100001", cenSer: "PAOW", priority: "",
-  };
-  const full = buildArTicket({ id: "5123456", row: arRow });
-  assert.equal(full.row.ttCodice, "000000005123456", "la riga del ticket conserva i codici");
-  assert.equal(full.row.customerCode, "1234");
-  assert.equal(full.timeline[0].account, "Cliente 1234");
-  assert.equal(enrichArTicket(full, {}), full, "senza dati in più resta com'è");
-
+test("storico: movePeople estrae solo gli operatori del centro servizi dai movimenti della scheda", () => {
   const moves = parsePreview(PREVIEW).map((m, i) => ({ ...m, DTMITPER: i === 0 ? "000000000555555" : "000000000100001", DTDESPER: "" }));
   assert.deepEqual(movePeople(moves), { "000000000100001": "VERDI LAURA" }, "solo chi scrive dal centro servizi, non il cliente");
-
   const st = makeStorico({ request: async () => "", centro: () => "PAOW" });
   assert.equal(typeof st.loadMoves, "function");
-  const info = storicoRow(Object.fromEntries(FIELDS.map((k, i) => [k, String(sqlRow("5123456", "Errore Uniemens", "2021-02-22")[i]).trim()])));
-  const rich = enrichArTicket(full, { info, moves, attachments: [{ id: "st-1", fileName: "flusso.xml" }] });
-  assert.equal(rich.source, "ar", "resta un ticket del Vecchio Cruscotto");
-  assert.equal(rich.row.account, "ALFA MECCANICA SRL");
-  assert.equal(rich.row.contact, "ROSSI ANNA");
-  assert.equal(rich.row.assigned, "VERDI LAURA");
-  assert.equal(rich.row.ownerGroup, "Paghe Web P");
-  assert.equal(rich.row.statusText, "Chiuso");
-  assert.equal(rich.row.fullText, arRow.fullText, "il testo per la ricerca resta");
-  assert.equal(rich.timeline.length, 3);
-  assert.equal(rich.timeline[0].author, "ROSSI ANNA");
-  assert.equal(rich.timeline[0].account, "ALFA MECCANICA SRL");
-  assert.equal(rich.timeline[2].author, "VERDI LAURA (Paghe Web P)");
-  assert.equal(rich.attachments.length, 1);
-  assert.match(rich.notes[0], /scheda del ticket/);
-
-  // solo la scheda (lo Storico non riporta il ticket): i nomi di chi scrive ci sono comunque
-  const onlyMoves = enrichArTicket(full, { moves });
-  assert.equal(onlyMoves.row.account, "Cliente 1234");
-  assert.equal(onlyMoves.row.contact, "ROSSI ANNA");
-  assert.equal(onlyMoves.timeline[2].author, "VERDI LAURA (Paghe Web P)");
-  // solo lo Storico (scheda non leggibile): nomi nei dati del ticket, conversazione ricostruita dal testo
-  const onlyInfo = enrichArTicket(full, { info });
-  assert.equal(onlyInfo.row.account, "ALFA MECCANICA SRL");
-  assert.equal(onlyInfo.timeline, full.timeline);
 });
 
 test("storico/ar: allegati Area Riservata con VFCODICEID + VFAUTHCODE → percorso diretto gsdm_btlk_openfile e download binario", async () => {
@@ -388,89 +349,58 @@ test("ar/storico senza scheda aperta: sessione fredda → riscaldamento gspv_pse
   assert.ok(calls.some((c) => c === "GET https://www.zucchetti.it/areariservata/jsp/gspv_psearch.jsp"));
 });
 
-test("ar: alla chiusura della scheda Vecchio Cruscotto conserva l'origine reale e continua in diretto (con rinnovo m_cID su sessione fredda)", async () => {
+test("ar: alla chiusura della scheda Area Riservata conserva l'origine reale e continua in diretto per Ricerca avanzata", async () => {
   const { makeAr } = await import("../lib/ar.js");
   let tabOpen = true;
   let directWarmed = false;
   const originEvents = [];
   const fetchUrls = [];
-  const sampleJson = `<!-- Function return value:{"fields":["id","numtic","oggetto","testi","url1","idcenser"],"data":[["000000008900042","8900042","Cedolino","Testo","../jsp/gspv_psearch_card.jsp?w_TTCODICE=000000008900042","PAOW"]],"maxResults":[210]}-->`;
 
   const ar = makeAr({
     onOriginChange: (o) => originEvents.push(o),
     sendMessage: async (msg) => {
       if (msg.type === "ar-set-origin") return { ok: true, origin: msg.origin };
-      if (tabOpen && msg.cmd === "search") {
-        return { ok: true, text: sampleJson, mcid: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", idCenSer: "PAOW", origin: "https://my.zucchetti.it" };
+      if (tabOpen && msg.cmd === "status") {
+        return { ok: true, idCenSer: "PAOW", origin: "https://my.zucchetti.it" };
+      }
+      if (tabOpen && msg.cmd === "fetch" && msg.path === "/jsp/gspv_psearch_res.jsp") {
+        return { ok: true, status: 200, text: RES_PAGE, origin: "https://my.zucchetti.it" };
       }
       return { error: "no-tab", origin: "https://my.zucchetti.it" };
     },
     fetch: async (url, init = {}) => {
       fetchUrls.push(`${init.method || "GET"} ${url}`);
-      if (url === "https://my.zucchetti.it/areariservata/jsp/sipv_psearch_infi.jsp") {
+      if (url === "https://my.zucchetti.it/areariservata/jsp/gspv_psearch.jsp") {
         directWarmed = true;
         return { ok: true, status: 200, url, text: async () => "<html><body><script>ZtVWeb.init();</script></body></html>" };
       }
-      if (url === "https://my.zucchetti.it/areariservata/jsp/spsl_wsolrresultsgrid_portlet.jsp") {
+      if (url === "https://my.zucchetti.it/areariservata/jsp/gspv_psearch_res.jsp") {
         if (!directWarmed) return { ok: true, status: 200, url, text: async () => "<html>login</html>" };
-        return { ok: true, status: 200, url, text: async () => "this.splResults.m_cID='bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';" };
+        return { ok: true, status: 200, url, text: async () => RES_PAGE };
       }
-      if (url === "https://my.zucchetti.it/areariservata/servlet/spsl_fquery_mc") {
-        // Il vecchio m_cID della scheda chiusa viene rifiutato; il nuovo m_cID ottenuto in diretto funziona
-        if (String(init.body || "").includes("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")) {
-          return { ok: true, status: 200, url, text: async () => sampleJson };
-        }
-        return { ok: true, status: 200, url, text: async () => "<html>sessione scaduta</html>" };
+      if (url === "https://my.zucchetti.it/areariservata/servlet/SQLDataProviderServer") {
+        return { ok: true, status: 200, url, text: async () => sqlResponse([sqlRow("5123456", "Errore Uniemens", "2021-02-22")], 1) };
       }
       return { ok: false, status: 404, url, text: async () => "" };
     },
   });
 
-  // 1. Ricerca iniziale con scheda aperta su https://my.zucchetti.it
-  const rowsTab = await ar.search({ text: "cedolino" });
-  assert.equal(rowsTab.length, 1);
+  // 1. Con scheda Area Riservata aperta su https://my.zucchetti.it
+  const stTab = await ar.checkStatus();
+  assert.equal(stTab.connected, true);
+  assert.equal(stTab.mode, "tab");
   assert.equal(ar.state.origin, "https://my.zucchetti.it");
   assert.deepEqual(originEvents, ["https://my.zucchetti.it"]);
 
-  // 2. L'utente chiude la scheda Area Riservata → la ricerca prosegue in diretto sullo stesso host
+  // 2. L'utente chiude la scheda Area Riservata → Ricerca avanzata prosegue in diretto sullo stesso host
   tabOpen = false;
-  const rowsDirect = await ar.search({ text: "cedolino" });
-  assert.equal(rowsDirect.length, 1);
-  assert.equal(rowsDirect[0].arUrl, "https://my.zucchetti.it/areariservata/jsp/gspv_psearch_card.jsp?w_TTCODICE=000000008900042");
+  const st = makeStorico({ request: (p, o) => ar.request(p, o), centro: () => ar.state.idCenSer, origin: () => ar.state.origin });
+  const res = await st.search({ ...emptyStoricoFilters(), number: "5123456" });
+  assert.equal(res.rows.length, 1);
+  assert.equal(res.rows[0].arUrl, "https://my.zucchetti.it/areariservata/jsp/gspv_psearch_card.jsp?w_TTCODICE=000000005123456");
   assert.equal(ar.state.connected, true);
   assert.ok(fetchUrls.every((u) => u.includes("https://my.zucchetti.it/")), "tutte le chiamate dirette usano l'origine reale: " + fetchUrls.join(", "));
-  assert.ok(fetchUrls.includes("GET https://my.zucchetti.it/areariservata/jsp/sipv_psearch_infi.jsp"), "scalda la sessione prima di riprovare la portlet");
-});
-
-test("ar: solrText non segna connected=true su risposta login; force=true (Riprova) supera il cooldown", async () => {
-  const { makeAr } = await import("../lib/ar.js");
-  let loggedIn = false;
-  let calls = 0;
-  const sampleJson = `<!-- Function return value:{"fields":["id","numtic","oggetto","testi"],"data":[["000000008900042","8900042","Cedolino","Testo"]],"maxResults":[210]}-->`;
-
-  const ar = makeAr({
-    fetch: async (url) => {
-      calls++;
-      if (!loggedIn) return { ok: true, status: 200, url, text: async () => "<html>login</html>" };
-      if (/portlet\.jsp$/.test(url)) return { ok: true, status: 200, url, text: async () => "this.splResults.m_cID='cccccccccccccccccccccccccccccccc';" };
-      if (/spsl_fquery_mc$/.test(url)) return { ok: true, status: 200, url, text: async () => sampleJson };
-      return { ok: true, status: 200, url, text: async () => "<html><body>ZtVWeb</body></html>" };
-    },
-  });
-
-  await assert.rejects(() => ar.search({ text: "cedolino" }), /non collegato/);
-  assert.equal(ar.state.connected, false);
-  const callsAfterFail = calls;
-
-  // Senza force resta nel cooldown di 60 s
-  loggedIn = true;
-  await assert.rejects(() => ar.search({ text: "cedolino" }), /non collegato/);
-  assert.equal(calls, callsAfterFail);
-
-  // Con force=true (pulsante Riprova) ritenta subito e si ricollega
-  const rows = await ar.search({ text: "cedolino", force: true });
-  assert.equal(rows.length, 1);
-  assert.equal(ar.state.connected, true);
+  assert.ok(fetchUrls.includes("GET https://my.zucchetti.it/areariservata/jsp/gspv_psearch.jsp"), "scalda la sessione prima di riprovare in diretto");
 });
 
 test("ar: sicurezza SSO (extractZucchettiSsoForm, looksLikeArLogin) e completamento transito SAML *.zucchetti.it", async () => {
@@ -499,16 +429,16 @@ test("ar: sicurezza SSO (extractZucchettiSsoForm, looksLikeArLogin) e completame
   assert.equal(looksLikeArLogin("<html>ok</html>", { status: 401 }), true);
   assert.equal(looksLikeArLogin("<html></html>", { status: 200, url: "https://sso.zucchetti.it/idp/login" }), true);
 
-  // End-to-end: cold GET su sipv_psearch_infi.jsp risponde con form SAML verso www.zucchetti.it → completato → portlet e allegato binario funzionano
+  // End-to-end: cold GET su gspv_psearch.jsp risponde con form SAML verso www.zucchetti.it → completato → checkStatus e allegato binario funzionano
   let ssoDone = false;
   const pdfBytes = new Uint8Array([0x25, 0x50, 0x44, 0x46, 0x2d]);
   const ar = makeAr({
     fetch: async (url, init = {}) => {
       if (url === "https://www.zucchetti.it/areariservata/sso?a=1&b=2" && init.method === "POST") {
         ssoDone = true;
-        return { ok: true, status: 200, url: "https://www.zucchetti.it/areariservata/jsp/sipv_psearch_infi.jsp", text: async () => "<html><body>ZtVWeb</body></html>" };
+        return { ok: true, status: 200, url: "https://www.zucchetti.it/areariservata/jsp/gspv_psearch.jsp", text: async () => "<html><body>ZtVWeb</body></html>" };
       }
-      if (url.endsWith("/jsp/sipv_psearch_infi.jsp") || url.endsWith("/jsp/gspv_psearch.jsp")) {
+      if (url.endsWith("/jsp/gspv_psearch.jsp")) {
         return {
           ok: true,
           status: 200,
@@ -532,9 +462,6 @@ test("ar: sicurezza SSO (extractZucchettiSsoForm, looksLikeArLogin) e completame
           arrayBuffer: async () => pdfBytes.buffer,
         };
       }
-      if (/portlet\.jsp$/.test(url)) {
-        return { ok: true, status: 200, url, text: async () => (ssoDone ? "this.splResults.m_cID='dddddddddddddddddddddddddddddddd';" : "<html>login</html>") };
-      }
       return { ok: false, status: 404, url, text: async () => "" };
     },
   });
@@ -550,28 +477,22 @@ test("ar: sicurezza SSO (extractZucchettiSsoForm, looksLikeArLogin) e completame
   assert.deepEqual([...bin.bytes], [0x25, 0x50, 0x44, 0x46, 0x2d]);
 });
 
-test("ar: con centro già salvato (PAOW) non accetta m_cID ospite su sessione scaduta e rileva redirect JS SSO con ReturnUrl", async () => {
+test("ar: con centro già salvato (PAOW) rifiuta sessioni scadute e rileva redirect JS/meta SSO con ReturnUrl", async () => {
   const { looksLikeArLogin, makeAr } = await import("../lib/ar.js");
 
-  // Un redirect JS/meta verso sso.zucchetti.it che contiene sipv_psearch_infi.jsp nel ReturnUrl è comunque un login
+  // Un redirect JS/meta verso sso.zucchetti.it che contiene una JSP nel ReturnUrl è comunque un login
   assert.equal(
-    looksLikeArLogin(`<html><script>top.location.href='https://sso.zucchetti.it/login?ReturnUrl=/areariservata/jsp/sipv_psearch_infi.jsp';</script></html>`),
+    looksLikeArLogin(`<html><script>top.location.href='https://sso.zucchetti.it/login?ReturnUrl=/areariservata/jsp/gspv_psearch.jsp';</script></html>`),
     true,
   );
   assert.equal(
-    looksLikeArLogin(`<html><head><meta http-equiv="refresh" content="0;url=https://sso.zucchetti.it/idp/login?next=sipv_psearch_infi.jsp"></head></html>`),
+    looksLikeArLogin(`<html><head><meta http-equiv="refresh" content="0;url=https://sso.zucchetti.it/idp/login?next=gspv_psearch.jsp"></head></html>`),
     true,
   );
 
-  // Portlet rilascia un m_cID anche su sessione ospite/scaduta, ma sipv_psearch_infi.jsp e gspv_winf_search richiedono accesso
-  let portletCalls = 0;
   const ar = makeAr({
     fetch: async (url) => {
-      if (/portlet\.jsp$/.test(url)) {
-        portletCalls++;
-        return { ok: true, status: 200, url, text: async () => "this.splResults.m_cID='11111111111111111111111111111111';" };
-      }
-      if (url.includes("/jsp/sipv_psearch_infi.jsp") || url.includes("/jsp/gspv_psearch.jsp") || url.includes("/servlet/gspv_winf_search")) {
+      if (url.includes("/jsp/gspv_psearch.jsp") || url.includes("/servlet/gspv_winf_search")) {
         return {
           ok: true,
           status: 200,
@@ -585,110 +506,52 @@ test("ar: con centro già salvato (PAOW) non accetta m_cID ospite su sessione sc
   ar.setCentre("PAOW");
 
   const st = await ar.checkStatus();
-  assert.equal(st.connected, false, "non deve dichiararsi collegato con un m_cID ospite");
+  assert.equal(st.connected, false);
   assert.equal(ar.state.connected, false);
-  assert.equal(portletCalls, 0, "fermato prima della portlet quando la pagina protetta richiede login");
 });
 
-test("ar: con centro PAOW già in cache riscalda SSO all'avvio e su 0 risultati con sessione scaduta recupera o avvisa", async () => {
+test("ar + storico: riscaldamento SSO a freddo e recupero sessione scaduta su Ricerca avanzata", async () => {
   const { makeAr } = await import("../lib/ar.js");
-  const realJson = `<!-- Function return value:{"fields":["id","numtic","oggetto","testi","idcenser"],"data":[["000000008900099","8900099","Detassazione premi","Testo completo","PAOW"]],"maxResults":[210]}-->`;
   const samlHtml = `<html><form method="POST" action="https://www.zucchetti.it/areariservata/sso"><input type="hidden" name="SAMLResponse" value="ok"></form></html>`;
   const authFormHtml = `<select name='CentroServizi'><option value=''></option><option value='PAOW'>[HR] Paghe Infinity</option></select>`;
 
-  // Caso 1: all'avvio il centro PAOW è già salvato ma la sessione Area Riservata è fredda con SSO attivo →
-  //         discoverDirect deve comunque scaldare sipv_psearch_infi.jsp PRIMA della portlet, così m_cID è autenticato.
+  // Caso 1: sessione fredda con SSO attivo → ar.request() riscalda gspv_psearch.jsp via SAML e storico.search() riesce
   let ssoDone = false;
   const arCold = makeAr({
     fetch: async (url, init = {}) => {
       if (url === "https://www.zucchetti.it/areariservata/sso" && init.method === "POST") {
         ssoDone = true;
-        return { ok: true, status: 200, url: "https://www.zucchetti.it/areariservata/jsp/sipv_psearch_infi.jsp", text: async () => "<html><body>ZtVWeb</body></html>" };
+        return { ok: true, status: 200, url: "https://www.zucchetti.it/areariservata/jsp/gspv_psearch.jsp", text: async () => "<html><body>ZtVWeb</body></html>" };
       }
-      if (url.includes("/jsp/sipv_psearch_infi.jsp")) {
+      if (url.includes("/jsp/gspv_psearch.jsp")) {
         return { ok: true, status: 200, url: ssoDone ? url : "https://sso.zucchetti.it/idp/saml", text: async () => (ssoDone ? "<html><body>ZtVWeb</body></html>" : samlHtml) };
       }
       if (url.includes("/servlet/gspv_winf_search")) {
         return { ok: true, status: 200, url, text: async () => (ssoDone ? authFormHtml : "<html><input type='password'></html>") };
       }
-      if (/portlet\.jsp$/.test(url)) {
-        const id = (ssoDone ? "b" : "a").repeat(32);
-        return { ok: true, status: 200, url, text: async () => `this.splResults.m_cID='${id}';` };
+      if (url.includes("/jsp/gspv_psearch_res.jsp")) {
+        return { ok: true, status: 200, url, text: async () => (ssoDone ? RES_PAGE : "<html><input type='password'></html>") };
       }
-      if (/spsl_fquery_mc$/.test(url)) {
-        const hasAuthMcid = String(init.body || "").includes("b".repeat(32));
-        return { ok: true, status: 200, url, text: async () => (hasAuthMcid ? realJson : `<!-- Function return value:{"fields":[],"data":[]}-->`) };
+      if (url.includes("/servlet/SQLDataProviderServer")) {
+        return { ok: true, status: 200, url, text: async () => (ssoDone ? sqlResponse([sqlRow("5123456", "Errore Uniemens", "2021-02-22")], 1) : "<html>login</html>") };
       }
       return { ok: false, status: 404, url, text: async () => "" };
     },
   });
   arCold.setCentre("PAOW");
-  const coldRows = await arCold.search({ text: "detassazione" });
+  const stCold = makeStorico({ request: (p, o) => arCold.request(p, o), centro: () => arCold.state.idCenSer, origin: () => arCold.state.origin });
+  const coldRes = await stCold.search({ ...emptyStoricoFilters(), number: "5123456" });
   assert.equal(ssoDone, true, "deve completare lo SSO anche se PAOW è già noto");
-  assert.equal(coldRows.length, 1);
-  assert.equal(coldRows[0].id, "8900099");
+  assert.equal(coldRes.rows.length, 1);
+  assert.equal(coldRes.rows[0].id, "5123456");
 
-  // Caso 2: sessione scaduta a metà giornata ma SSO ancora valido → 0 righe attiva controllo, rinnovo SSO e nuovo tentativo
-  let authed = false;
-  const arMid = makeAr({
-    fetch: async (url, init = {}) => {
-      if (url === "https://www.zucchetti.it/areariservata/sso" && init.method === "POST") {
-        authed = true;
-        return { ok: true, status: 200, url: "https://www.zucchetti.it/areariservata/servlet/gspv_winf_search", text: async () => authFormHtml };
-      }
-      if (url.includes("/jsp/sipv_psearch_infi.jsp") || url.includes("/jsp/gspv_psearch.jsp")) {
-        return { ok: true, status: 200, url, text: async () => "<html><body>ZtVWeb</body></html>" };
-      }
-      if (url.includes("/servlet/gspv_winf_search")) {
-        if (!authed) return { ok: true, status: 200, url: "https://sso.zucchetti.it/idp/saml", text: async () => samlHtml };
-        return { ok: true, status: 200, url, text: async () => authFormHtml };
-      }
-      if (/portlet\.jsp$/.test(url)) {
-        const id = (authed ? "d" : "c").repeat(32);
-        return { ok: true, status: 200, url, text: async () => `this.splResults.m_cID='${id}';` };
-      }
-      if (/spsl_fquery_mc$/.test(url)) {
-        const hasAuthMcid = String(init.body || "").includes("d".repeat(32));
-        return { ok: true, status: 200, url, text: async () => (authed && hasAuthMcid ? realJson : `<!-- Function return value:{"fields":[],"data":[]}-->`) };
-      }
-      return { ok: false, status: 404, url, text: async () => "" };
-    },
-  });
-  arMid.setCentre("PAOW");
-  authed = true;
-  await arMid.checkStatus();
-  authed = false;
-  const recovered = await arMid.search({ text: "detassazione" });
-  assert.equal(recovered.length, 1, "dopo rinnovo SSO automatico deve ritentare e trovare il ticket");
-  assert.equal(recovered[0].id, "8900099");
-  assert.equal(arMid.state.connected, true);
-
-  // Caso B: sessione e SSO entrambi scaduti → segnala errore di sessione scaduta invece di 0 risultati silenziosi
-  let expired = false;
+  // Caso 2: sessione e SSO entrambi scaduti → storico.search() segnala Storico non collegato e ar.state.connected diventa false
   const arExpired = makeAr({
-    fetch: async (url) => {
-      if (url.includes("/jsp/sipv_psearch_infi.jsp") || url.includes("/jsp/gspv_psearch.jsp")) {
-        if (expired) return { ok: true, status: 200, url: "https://sso.zucchetti.it/login", text: async () => "<html><input type='password'></html>" };
-        return { ok: true, status: 200, url, text: async () => "<html><body>ZtVWeb</body></html>" };
-      }
-      if (url.includes("/servlet/gspv_winf_search")) {
-        if (expired) return { ok: true, status: 200, url: "https://sso.zucchetti.it/login", text: async () => "<html><input type='password'></html>" };
-        return { ok: true, status: 200, url, text: async () => authFormHtml };
-      }
-      if (/portlet\.jsp$/.test(url)) {
-        return { ok: true, status: 200, url, text: async () => `this.splResults.m_cID='${"e".repeat(32)}';` };
-      }
-      if (/spsl_fquery_mc$/.test(url)) {
-        return { ok: true, status: 200, url, text: async () => `<!-- Function return value:{"fields":[],"data":[]}-->` };
-      }
-      return { ok: false, status: 404, url, text: async () => "" };
-    },
+    fetch: async () => ({ ok: true, status: 200, url: "https://sso.zucchetti.it/login", text: async () => "<html><input type='password'></html>" }),
   });
   arExpired.setCentre("PAOW");
-  await arExpired.checkStatus();
-  assert.equal(arExpired.state.connected, true);
-  expired = true;
-  await assert.rejects(() => arExpired.search({ text: "detassazione" }), /Sessione Area Riservata scaduta/);
+  const stExpired = makeStorico({ request: (p, o) => arExpired.request(p, o), centro: () => arExpired.state.idCenSer, origin: () => arExpired.state.origin });
+  await assert.rejects(() => stExpired.search({ ...emptyStoricoFilters(), number: "5123456" }), /Storico non collegato/);
   assert.equal(arExpired.state.connected, false);
 });
 

@@ -1,5 +1,4 @@
-// Storico (Ricerca avanzata dell'Area Riservata): tutti i ticket del Vecchio Cruscotto, anche degli anni
-// che la ricerca per parole non copre più.
+// Storico (Ricerca avanzata dell'Area Riservata): archivio storico completo dei ticket dell'Area Riservata (anche pre-2024).
 //
 // Il portale la interroga così (richieste reali di gspv_psearch.jsp):
 //   POST jsp/gspv_psearch_res.jsp  clientsideinclusion=true        → pagina con la "firma" (cmdhash) della query
@@ -14,7 +13,7 @@ import { ticketNumber } from "./util.js";
 
 export const ST_QUERY = "gspv_qsearch_tickets";
 export const ST_PAGE_SIZE = 50;
-/** La scheda Storico parte dai ticket che il Vecchio Cruscotto non mostra più (fino a tutto il 2023). */
+/** La scheda Ricerca avanzata parte dai ticket storici fino a tutto il 2023 (con "Tutti gli anni" cerca su tutto). */
 export const ST_DEFAULT_TO = "2023-12-31";
 const ST_FIRST_DAY = "2000-01-01";
 
@@ -364,52 +363,13 @@ export function movePeople(moves) {
   return out;
 }
 
-/**
- * Ticket del Vecchio Cruscotto (letto dalla ricerca per parole, che riporta solo codici e il testo tutto attaccato)
- * completato con i dati veri del portale: `info` è la riga dello Storico (nomi di cliente, contatto, gruppo, operatore),
- * `moves` i movimenti della scheda (chi ha scritto ogni messaggio, a chi, quando).
- */
-export function enrichArTicket(full, { info = null, moves = [], attachments = [] } = {}) {
-  if (!full || (!info && !moves.length)) return full;
-  const base = full.row || {};
-  const firstCustomer = moves.find((v) => Number(v.DTTIPMIT) === 2);
-  const last = moves[moves.length - 1] || {};
-  const row = {
-    ...base,
-    account: (info && info.account) || base.account || "",
-    contact: (info && info.contact) || base.contact || (firstCustomer && firstCustomer.DTMITPER_DESC) || "",
-    ownerGroup: (info && info.ownerGroup) || base.ownerGroup || "",
-    assigned: (info && info.assigned) || base.assigned || "",
-    statusText: (info && info.statusText) || last.STDESCRI || base.statusText || "",
-    typeText: (info && info.typeText) || last.TRDESCRI || base.typeText || "",
-    priority: (info && info.priority) || last.PRDESCRI || base.priority || "",
-    catalog: base.catalog || (info && info.catalog) || "",
-    lastChange: (info && info.lastChange) || base.lastChange || null,
-    topic: (info && info.topic) || base.topic || "",
-  };
-  const mergedAtts = attachments.length ? attachments : full.attachments || [];
-  const timeline = moves.length ? previewTimeline(moves, row, mergedAtts) : full.timeline;
-  const extraFacts = (full.extraFacts || []).filter(([k]) => k !== "Priorità" && k !== "Argomento");
-  if (row.topic) extraFacts.unshift(["Argomento", row.topic]);
-  return {
-    ...full,
-    row,
-    timeline,
-    attachments: mergedAtts,
-    extraFacts,
-    notes: moves.length
-      ? ["Ticket del Vecchio Cruscotto (Area Riservata Zucchetti): conversazione letta dalla scheda del ticket."]
-      : full.notes,
-  };
-}
-
 // ---------------------------------------------------------------- client
 
 export class StoricoError extends Error {}
 
 /**
  * opts.request(path, { method, body }) → testo della risposta (dalla scheda dell'Area Riservata o diretta).
- * opts.centro() → centro servizi dell'operatore (es. "PAOW"), letto dal Vecchio Cruscotto.
+ * opts.centro() → centro servizi dell'operatore (es. "PAOW"), letto dal modulo dell'Area Riservata.
  */
 export function makeStorico({ log = () => {}, request, centro = () => "", origin = () => "" } = {}) {
   const state = { connected: null, cmdhash: "" };
@@ -430,7 +390,7 @@ export function makeStorico({ log = () => {}, request, centro = () => "", origin
     if (!h) {
       state.cmdhash = "";
       state.connected = false;
-      throw new StoricoError("Storico non collegato: apri l'Area Riservata (Vecchio Cruscotto), esegui l'accesso e riprova.");
+      throw new StoricoError("Storico non collegato: apri l'Area Riservata, esegui l'accesso e riprova.");
     }
     state.cmdhash = h;
     return h;
