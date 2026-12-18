@@ -492,3 +492,246 @@ test("searchParticipatingGroups: recupera in parallelo più batch da 40 ID dalle
   assert.equal(res.rows.length, 55);
   assert.deepEqual(idBatchSizes.sort((a, b) => b - a), [40, 15]);
 });
+
+test("lookups.usersOfGroups: persiste la cache operatori del gruppo su IndexedDB (restore → 0 chiamate di rete)", async () => {
+  const kv = memKv();
+  let calls = 0;
+  const hda = {
+    async projection(ent, conds) {
+      assert.equal(ent, "User");
+      calls++;
+      const p = conds[0] && conds[0].property;
+      if (p === "DefaultUserGroupID") {
+        return [
+          { ID: "U1", FullName: "Laura Verdi", Active: true, DefaultUserGroupID: "G100" },
+          { ID: "U_OFF", FullName: "Ex Operatore", Active: false, DefaultUserGroupID: "G100" },
+        ];
+      }
+      if (p === "Relations.UserGroup.ID") {
+        return [{ ID: "U2", FullName: "Marco Sec", Active: true, DefaultUserGroupID: "G999" }];
+      }
+      return [];
+    },
+  };
+
+  const lk1 = makeLookups(hda, kv);
+  const r1 = await lk1.usersOfGroups(["G100"]);
+  assert.deepEqual(r1.allIds, ["U1", "U2", "U_OFF"]);
+  assert.deepEqual(r1.activeIds, ["U1", "U2"]);
+  assert.equal(calls, 2);
+
+  await new Promise((r) => setTimeout(r, 1700)); // attende scheduleSave() (1,5 s)
+  const saved = await kv.kvGet("lookups", null);
+  assert.ok(saved && Array.isArray(saved.groupUsers) && saved.groupUsers.length === 1, "groupUsers salvato in kv");
+
+  // Nuova istanza dopo riavvio estensione: restore() ricarica groupUsersCache senza chiamare il portale
+  const lk2 = makeLookups(hda, kv);
+  await lk2.restore();
+  const r2 = await lk2.usersOfGroups(["G100"]);
+  assert.deepEqual(r2.allIds, ["U1", "U2", "U_OFF"]);
+  assert.deepEqual(r2.activeIds, ["U1", "U2"]);
+  assert.equal(calls, 2, "nessuna chiamata di rete dopo restore() entro il TTL");
+
+  // force: true forza comunque l'aggiornamento dal portale
+  const r3 = await lk2.usersOfGroups(["G100"], { force: true });
+  assert.deepEqual(r3.allIds, ["U1", "U2", "U_OFF"]);
+  assert.equal(calls, 4);
+});
+
+test("searchParticipatingGroups (solo filtro Gruppo partecipante, modalità single): non blocca conversazioni, finestra LastChange 180g, max 6 operatori prioritizzati e activeIds", async () => {
+  const rowReader = makeRowReader(null);
+  const kv = memKv();
+  const events = [];
+  const modQueries = [];
+  let convCondsSeen = null;
+  let convLimitSeen = 0;
+
+  const users = [];
+  for (let i = 1; i <= 10; i++) {
+    users.push({ ID: `U${String(i).padStart(2, "0")}`, FullName: `Op ${i}`, Active: true, DefaultUserGroupID: "G100" });
+  }
+  users.push({ ID: "U_OFF", FullName: "Disattivo", Active: false, DefaultUserGroupID: "G100" });
+
+  const tickets = {
+    "601Z": { c23: "601Z", c45: "Owner G100", c37: "G100", c8: "G100", c9: "U01", c38: "U01" },
+    "602Z": { c23: "602Z", c45: "Assegnato G100", c37: "G200", c8: "G100", c9: "U02", c38: "U02" },
+    "603Z": { c23: "603Z", c45: "Nota recente U09", c37: "G300", c8: "G300", c9: "U99", c38: "U99" },
+    "604Z": { c23: "604Z", c45: "Nota vecchia U08", c37: "G300", c8: "G300", c9: "U99", c38: "U99" },
+    "605Z": { c23: "605Z", c45: "Modificato da U09", c37: "G300", c8: "G300", c9: "U99", c38: "U99" },
+  };
+  const now = Date.now();
+  const ms = (daysAgo) => `/Date(${now - daysAgo * 86400000})/`;
+
+  const hda = {
+    currentUserId: "U01",
+    async projection(ent, conds, _cols, limit) {
+      if (ent === "User") {
+        const p = conds[0] && conds[0].property;
+        return p === "DefaultUserGroupID" ? users : [];
+      }
+      if (ent === "TicketConversationItem") {
+        convCondsSeen = conds;
+        convLimitSeen = limit;
+        // 604Z è più vecchio ma compare prima: deve essere riordinato per FirstUpdate DESC (603Z prima di 604Z)
+        return [
+          { TicketID: "604Z", UserID: "U08", FirstUpdate: ms(20) },
+          { TicketID: "603Z", UserID: "U09", FirstUpdate: ms(1) },
+          { TicketID: "601Z", UserID: "U09", FirstUpdate: ms(2) },
+        ];
+      }
+      return [];
+    },
+    async listData(_col, { conditions = [], limit = 50 }) {
+      const findP = (p) => conditions.find((c) => c.property === p);
+      const findK = (k) => conditions.find((c) => c.extKey === k);
+      if (findP("OwnerUserGroupID")) return { rows: [tickets["601Z"]], total: 1 };
+      if (findP("AssignedUserGroupID")) return { rows: [tickets["602Z"]], total: 1 };
+      if (findP("AssignedUserOrGroupID")) return { rows: [], total: 0 };
+      if (findP("ID")) {
+        const ids = findP("ID").value.split("|");
+        events.push(`conv_fetch:${ids.join(",")}`);
+        return { rows: ids.map((id) => tickets[id]).filter(Boolean), total: ids.length };
+      }
+      if (findK("MODIFIEDTICKET")) {
+        const uid = findK("MODIFIEDTICKET").value;
+        events.push(`mod:${uid}`);
+        modQueries.push({ uid, limit, hasLastChange: Boolean(findP("LastChange")) });
+        if (uid === "U09") return { rows: [tickets["605Z"]], total: 1 };
+        return { rows: [], total: 0 };
+      }
+      return { rows: [], total: 0 };
+    },
+  };
+
+  const lookups = makeLookups(hda, kv);
+  const caps = { defaultGroupId: "G100", modifiedByMode: "single" };
+  const res = await searchParticipatingGroups(hda, {
+    filters: { ...emptyFilters(), participatingGroups: [{ id: "G100", label: "Analisi Paghe" }] },
+    size: 50,
+    fetchLimit: 50,
+    sort: [{ property: "c20", direction: "DESC" }],
+    readRawRows: (rows) => rows.map((r) => rowReader.read(r)),
+    verifyRows: async (rows) => rows,
+    lookups,
+    caps,
+    onPart: (k) => events.push(`part:${k}`),
+  });
+
+  assert.deepEqual(res.rows.map((r) => r.id).sort(), ["601Z", "602Z", "603Z", "604Z", "605Z"]);
+
+  // TicketConversationItem usa solo activeIds (esclude U_OFF) e limit 500
+  const userCond = convCondsSeen.find((c) => c.property === "UserID");
+  assert.ok(userCond && !userCond.value.includes("U_OFF"), "convScanP esclude operatori disattivati quando non c'è filtro data");
+  assert.equal(convLimitSeen, 500, "convScanP usa limit 500 quando Gruppo partecipante è l'unico filtro");
+
+  // Ordine FirstUpdate DESC: 603Z (1g fa) prima di 604Z (20g fa), saltando 601Z già noto da leg1P
+  assert.ok(events.includes("conv_fetch:603Z,604Z"), `atteso conv_fetch:603Z,604Z in ${JSON.stringify(events)}`);
+
+  // Ramo 4 (pg_conv) viene emesso PRIMA che parta MODIFIEDTICKET
+  const convPartIdx = events.indexOf("part:pg_conv");
+  const firstModIdx = events.findIndex((e) => e.startsWith("mod:"));
+  assert.ok(convPartIdx !== -1 && firstModIdx !== -1 && convPartIdx < firstModIdx, `pg_conv deve precedere MODIFIEDTICKET: ${JSON.stringify(events)}`);
+
+  // MODIFIEDTICKET: max 6 operatori, finestra LastChange, limit compatto, priorità a U01 (me) + U09, U08 (attivi in conv)
+  assert.equal(modQueries.length, 6, "single pool limitato a 6 operatori");
+  assert.ok(modQueries.every((q) => q.hasLastChange), "ogni query MODIFIEDTICKET applica finestra LastChange");
+  assert.ok(modQueries.every((q) => q.limit <= 20), "limit compatto per operatore");
+  const queriedUids = modQueries.map((q) => q.uid);
+  assert.equal(queriedUids[0], "U01", "currentUserId al primo posto");
+  assert.ok(queriedUids.slice(1, 3).includes("U09") && queriedUids.slice(1, 3).includes("U08"), `operatori attivi in conv prioritizzati: ${JSON.stringify(queriedUids)}`);
+});
+
+test("searchParticipatingGroups: timeout su MODIFIEDTICKET condivide il fallback (aperti) tra gli operatori successivi", async () => {
+  const rowReader = makeRowReader(null);
+  const kv = memKv();
+  const notices = [];
+  const modAttempts = [];
+  const users = ["U1", "U2", "U3", "U4", "U5"].map((id) => ({ ID: id, FullName: id, Active: true, DefaultUserGroupID: "G100" }));
+  const tickets = {
+    "801Z": { c23: "801Z", c45: "Aperto U1", c37: "G300", c8: "G300", c9: "U9", c38: "U9" },
+    "804Z": { c23: "804Z", c45: "Aperto U4", c37: "G300", c8: "G300", c9: "U9", c38: "U9" },
+  };
+
+  const hda = {
+    async projection(ent, conds) {
+      if (ent === "User" && conds[0] && conds[0].property === "DefaultUserGroupID") return users;
+      return [];
+    },
+    async listData(_col, { conditions = [] }) {
+      const mod = conditions.find((c) => c.extKey === "MODIFIEDTICKET");
+      if (!mod) return { rows: [], total: 0 };
+      const uid = mod.value;
+      const hasStatus = conditions.some((c) => c.property === "TicketStatusID");
+      modAttempts.push({ uid, hasStatus });
+      if (!hasStatus) throw new Error("Si è verificato un errore durante il caricamento dei dati (timeout)");
+      if (uid === "U1") return { rows: [tickets["801Z"]], total: 1 };
+      if (uid === "U4") return { rows: [tickets["804Z"]], total: 1 };
+      return { rows: [], total: 0 };
+    },
+  };
+
+  const lookups = makeLookups(hda, kv);
+  const res = await searchParticipatingGroups(hda, {
+    filters: { ...emptyFilters(), participatingGroups: [{ id: "G100", label: "Paghe" }] },
+    size: 50,
+    fetchLimit: 50,
+    sort: [{ property: "c20", direction: "DESC" }],
+    readRawRows: (rows) => rows.map((r) => rowReader.read(r)),
+    verifyRows: async (rows) => rows,
+    lookups,
+    caps: { modifiedByMode: "single" },
+    onNotice: (m) => notices.push(m),
+  });
+
+  assert.deepEqual(res.rows.map((r) => r.id).sort(), ["801Z", "804Z"]);
+  assert.equal(notices.length, 1, "avviso timeout mostrato una sola volta");
+  // Gli operatori della seconda ondata (U4, U5) devono partire subito con il filtro aperti senza subire un nuovo timeout
+  const u4Attempts = modAttempts.filter((a) => a.uid === "U4");
+  const u5Attempts = modAttempts.filter((a) => a.uid === "U5");
+  assert.deepEqual(u4Attempts, [{ uid: "U4", hasStatus: true }], "U4 riusa subito il fallback aperti senza timeout");
+  assert.deepEqual(u5Attempts, [{ uid: "U5", hasStatus: true }], "U5 riusa subito il fallback aperti senza timeout");
+});
+
+test("searchParticipatingGroups: gruppo inattivo da oltre 180 giorni ripete MODIFIEDTICKET senza finestra temporale solo se trova 0 ticket", async () => {
+  const rowReader = makeRowReader(null);
+  const kv = memKv();
+  const modCalls = [];
+  const oldTicket = { c23: "999Z", c45: "Ticket storico 2024", c37: "G300", c8: "G300", c9: "U9", c38: "U9" };
+
+  const hda = {
+    async projection(ent, conds) {
+      if (ent === "User" && conds[0] && conds[0].property === "DefaultUserGroupID") {
+        return [{ ID: "U1", FullName: "Laura", Active: true, DefaultUserGroupID: "G100" }];
+      }
+      return [];
+    },
+    async listData(_col, { conditions = [] }) {
+      const mod = conditions.find((c) => c.extKey === "MODIFIEDTICKET");
+      if (!mod) return { rows: [], total: 0 };
+      const hasLastChange = conditions.some((c) => c.property === "LastChange");
+      modCalls.push({ uid: mod.value, hasLastChange });
+      // Finestra 180g vuota, storico completo contiene 999Z
+      if (hasLastChange) return { rows: [], total: 0 };
+      return { rows: [oldTicket], total: 1 };
+    },
+  };
+
+  const lookups = makeLookups(hda, kv);
+  const res = await searchParticipatingGroups(hda, {
+    filters: { ...emptyFilters(), participatingGroups: [{ id: "G100", label: "Gruppo Storico" }] },
+    size: 50,
+    fetchLimit: 50,
+    sort: [{ property: "c20", direction: "DESC" }],
+    readRawRows: (rows) => rows.map((r) => rowReader.read(r)),
+    verifyRows: async (rows) => rows,
+    lookups,
+    caps: { modifiedByMode: "single" },
+  });
+
+  assert.deepEqual(res.rows.map((r) => r.id), ["999Z"]);
+  assert.deepEqual(modCalls, [
+    { uid: "U1", hasLastChange: true },
+    { uid: "U1", hasLastChange: false },
+  ], "prima finestra veloce 180g, poi 1 solo fallback storico quando 0 risultati");
+});
+

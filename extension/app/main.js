@@ -1138,7 +1138,7 @@ function renderHistoryPop() {
       },
     },
       h("div", { class: "hist-row1" },
-        h("span", { class: `saved-src src-${src}`, title: meta.label }, meta.short),
+        src !== "touch" ? h("span", { class: `saved-src src-${src}`, title: meta.label }, meta.short) : null,
         h("span", { class: "hist-lbl" }, entry.label || entry.text || "Ricerca")),
       entry.summary || when
         ? h("div", { class: "hist-meta" },
@@ -4127,7 +4127,7 @@ function renderUpdateChrome() {
   const hasUpd = !!(lc && lc.status === "update_available");
 
   if (verEl) {
-    const curVer = (st && st.currentVersion) || (inExtension ? chrome.runtime.getManifest().version : "5.5.0");
+    const curVer = (st && st.currentVersion) || (inExtension ? chrome.runtime.getManifest().version : "5.5.1");
     verEl.textContent = hasUpd ? `↑ ${lc.remoteVersion}` : `v${curVer}`;
   }
   if (updBtn) updBtn.classList.toggle("has-update", hasUpd);

@@ -20,6 +20,8 @@ export function makeLookups(hda, { kvGet, kvSet, log = () => {} }) {
   };
   const loaded = { groups: false, users: false, userGroups: false, catalog: false, services: false, catalogItems: false, catalogFolders: false };
   const groupMembers = new Map(); // groupId → Set<userId>
+  const GROUP_USERS_TTL = 2 * 60 * 60 * 1000; // 2 ore, persistito in IndexedDB
+  const groupUsersCache = new Map(); // cacheKey → { at, ids }
   const checkedUsers = new Set(); // userId già interrogati senza gruppo disponibile nella sessione
   const checkedGroups = new Set(); // groupId già interrogati senza descrizione nella sessione
   let relUserGroupOk = null;
@@ -104,7 +106,12 @@ export function makeLookups(hda, { kvGet, kvSet, log = () => {} }) {
       for (const [k, m] of Object.entries(lists)) o[k] = [...m.values()].slice(0, 30000);
       // il segno "elenco completo" va salvato insieme, altrimenti al riavvio si riscaricherebbe tutto
       const full = fullAt ? { at: fullAt, loaded: { ...loaded } } : undefined;
-      await kvSet("lookups", { at: Date.now(), groupsVer: 2, ...o, full });
+      const now = Date.now();
+      const groupUsers = [];
+      for (const [k, v] of groupUsersCache.entries()) {
+        if (v && now - v.at < GROUP_USERS_TTL) groupUsers.push([k, v]);
+      }
+      await kvSet("lookups", { at: now, groupsVer: 2, ...o, full, ...(groupUsers.length ? { groupUsers } : {}) });
     }, 1500);
   }
 
@@ -125,6 +132,16 @@ export function makeLookups(hda, { kvGet, kvSet, log = () => {} }) {
           if (trustedGroups && Array.isArray(x.groups)) {
             for (const gid of x.groups) addUserGroup(x.id, gid);
           }
+        }
+      }
+    }
+    if (trustedGroups && Array.isArray(saved.groupUsers)) {
+      const now = Date.now();
+      for (const entry of saved.groupUsers) {
+        if (!Array.isArray(entry) || entry.length < 2) continue;
+        const [k, v] = entry;
+        if (k && v && Array.isArray(v.ids) && now - (v.at || 0) < GROUP_USERS_TTL) {
+          groupUsersCache.set(String(k), { at: v.at, ids: v.ids.map(String) });
         }
       }
     }
@@ -343,9 +360,6 @@ export function makeLookups(hda, { kvGet, kvSet, log = () => {} }) {
     return [...found.map((r) => lists.accounts.get(String(r.ID))), ...local].filter((x) => x && !ids.has(x.id) && ids.add(x.id)).slice(0, 30);
   }
 
-  const GROUP_USERS_TTL = 15 * 60 * 1000;
-  const groupUsersCache = new Map(); // cacheKey → { at, ids }
-
   async function usersOfGroups(groupIds, { currentUserId = "", defaultGroupId = "", signal, force = false } = {}) {
     const want = [...new Set((groupIds || []).map((g) => String((g && typeof g === "object" ? g.id : g) || "").trim()).filter(Boolean))];
     if (!want.length) return { allIds: [], activeIds: [] };
@@ -436,6 +450,7 @@ export function makeLookups(hda, { kvGet, kvSet, log = () => {} }) {
         groupUsersCache.delete(cacheKey);
         groupUsersCache.set(cacheKey, { at: Date.now(), ids: [...directHits] });
         while (groupUsersCache.size > 60) groupUsersCache.delete(groupUsersCache.keys().next().value);
+        dirty = true;
       }
     }
 
