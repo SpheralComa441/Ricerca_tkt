@@ -82,22 +82,30 @@ function personalTagsSection(ctx) {
 }
 
 /** Casella con suggerimenti e valori scelti come "gettoni" */
-function tokenInput({ values, onChange, search, placeholder }) {
+function tokenInput({ values, onChange, search, placeholder, minChars = 0 }) {
+  const sameId = (a, b) => String(a || "").trim().toUpperCase() === String(b || "").trim().toUpperCase();
   let items = (values || []).slice();
   let opts = [];
   let active = -1;
   let seq = 0;
+  let inflightAc = null;
   const input = h("input", { type: "text", placeholder: items.length ? "" : placeholder, "aria-autocomplete": "list" });
   const box = h("div", { class: "tokens" });
   const sug = h("div", { class: "suggest", hidden: true, role: "listbox" });
 
+  function abortInflight() {
+    if (inflightAc) {
+      try { inflightAc.abort(); } catch { /* */ }
+      inflightAc = null;
+    }
+  }
   function draw() {
     clear(box);
     for (const it of items) {
       box.appendChild(
         h("span", { class: "token", title: it.label + (it.id ? ` (${it.id})` : "") },
           h("span", null, it.label || it.id),
-          h("button", { type: "button", "aria-label": "Togli " + (it.label || it.id), onclick: (e) => { e.stopPropagation(); items = items.filter((x) => x.id !== it.id); draw(); onChange(items); } }, "×")),
+          h("button", { type: "button", "aria-label": "Togli " + (it.label || it.id), onclick: (e) => { e.stopPropagation(); items = items.filter((x) => !sameId(x.id, it.id)); draw(); onChange(items); } }, "×")),
       );
     }
     input.placeholder = items.length ? "" : placeholder;
@@ -112,25 +120,60 @@ function tokenInput({ values, onChange, search, placeholder }) {
       sug.hidden = true;
       return;
     }
+    const q = input.value.trim();
     sug.hidden = false;
     if (loading && !opts.length) {
       sug.appendChild(h("div", { class: "empty" }, "Cerco…"));
       return;
     }
     if (!opts.length) {
-      sug.appendChild(h("div", { class: "empty" }, input.value.trim() ? "Nessun risultato" : "Scrivi per cercare"));
+      const msg = minChars >= 2 && q.length < minChars
+        ? `Scrivi almeno ${minChars} caratteri per cercare`
+        : q ? "Nessun risultato" : "Scrivi per cercare";
+      sug.appendChild(h("div", { class: "empty" }, msg));
       return;
     }
     opts.forEach((o, i) => {
+      const meta = [o.type, o.group, o.code, o.city].filter(Boolean).join(" · ");
+      const tip = [o.label, o.group, o.code || o.id].filter(Boolean).join(" — ");
       sug.appendChild(
-        h("div", { class: "opt" + (i === active ? " active" : ""), role: "option", onmousedown: (e) => { e.preventDefault(); pick(o); } },
+        h("div", { class: "opt" + (i === active ? " active" : ""), role: "option", title: tip, onmousedown: (e) => { e.preventDefault(); pick(o); } },
           h("span", null, o.label),
-          o.type || o.code || o.city ? h("small", null, [o.type, o.code, o.city].filter(Boolean).join(" · ")) : null),
+          meta ? h("small", null, meta) : null),
       );
     });
+    if (loading && minChars >= 2 && q.length >= minChars) {
+      sug.appendChild(h("div", { class: "empty" }, "Cerco sul portale…"));
+    }
+  }
+  const run = debounce(async () => {
+    abortInflight();
+    const my = ++seq;
+    const ac = new AbortController();
+    inflightAc = ac;
+    drawSug(true);
+    try {
+      const res = await search(input.value.trim(), ac.signal);
+      if (my !== seq || ac.signal.aborted) return;
+      inflightAc = null;
+      opts = (res || []).filter((o) => o && !items.some((x) => sameId(x.id, o.id)));
+      active = opts.length ? 0 : -1;
+      drawSug(false);
+    } catch (e) {
+      if ((e && e.name === "AbortError") || my !== seq || ac.signal.aborted) return;
+      inflightAc = null;
+      clear(sug).appendChild(h("div", { class: "empty" }, "Errore: " + e.message));
+    }
+  }, 220);
+  function cancelInflight() {
+    run.cancel();
+    seq++;
+    abortInflight();
   }
   function pick(o) {
-    if (!items.some((x) => x.id === o.id)) items.push({ id: o.id, label: o.label });
+    cancelInflight();
+    const id = String(o.id || "").trim();
+    if (id && !items.some((x) => sameId(x.id, id))) items.push({ id, label: o.label });
     input.value = "";
     opts = [];
     sug.hidden = true;
@@ -138,28 +181,20 @@ function tokenInput({ values, onChange, search, placeholder }) {
     onChange(items);
     input.focus();
   }
-  const run = debounce(async () => {
-    const my = ++seq;
-    drawSug(true);
-    try {
-      const res = await search(input.value.trim());
-      if (my !== seq) return;
-      opts = res.filter((o) => !items.some((x) => x.id === o.id));
-      active = opts.length ? 0 : -1;
-      drawSug(false);
-    } catch (e) {
-      if (my !== seq) return;
-      clear(sug).appendChild(h("div", { class: "empty" }, "Errore: " + e.message));
-    }
-  }, 200);
-  input.addEventListener("input", run);
+  input.addEventListener("input", () => {
+    abortInflight();
+    run();
+  });
   input.addEventListener("focus", run);
-  input.addEventListener("blur", () => setTimeout(() => (sug.hidden = true), 120));
+  input.addEventListener("blur", () => {
+    cancelInflight();
+    setTimeout(() => (sug.hidden = true), 120);
+  });
   input.addEventListener("keydown", (e) => {
-    if (e.key === "ArrowDown") { active = Math.min(opts.length - 1, active + 1); drawSug(); e.preventDefault(); }
-    else if (e.key === "ArrowUp") { active = Math.max(0, active - 1); drawSug(); e.preventDefault(); }
+    if (e.key === "ArrowDown") { active = Math.min(opts.length - 1, active + 1); drawSug(false); e.preventDefault(); }
+    else if (e.key === "ArrowUp") { active = Math.max(0, active - 1); drawSug(false); e.preventDefault(); }
     else if (e.key === "Enter") { if (opts[active]) { pick(opts[active]); e.preventDefault(); } }
-    else if (e.key === "Escape") { sug.hidden = true; }
+    else if (e.key === "Escape") { cancelInflight(); sug.hidden = true; }
     else if (e.key === "Backspace" && !input.value && items.length) { items.pop(); draw(); onChange(items); }
   });
   box.addEventListener("click", () => input.focus());
@@ -511,18 +546,18 @@ export function renderSidebar(ctx) {
               },
             }, "Il mio gruppo")
           : null)),
-    field("Assegnato a (in carico ora)", tokenInput({ values: f.assigned, placeholder: "Operatore o gruppo…", onChange: (v) => ctx.setFilter("assigned", v), search: (q) => ctx.lookups.search("people", q) }),
+    field("Assegnato a (in carico ora)", tokenInput({ values: f.assigned, placeholder: "Operatore o gruppo…", onChange: (v) => ctx.setFilter("assigned", v), search: (q, signal) => ctx.lookups.search("people", q, { signal }) }),
       h("div", { class: "hint-row" },
         h("span", null, "Chi ha in lavorazione il ticket adesso (operatore o gruppo)."),
         me ? h("button", { type: "button", class: "linkbtn", onclick: () => ctx.setFilter("assigned", [{ id: me, label: ctx.lookups.label("users", me) || "Io" }]) }, "Solo i miei") : null)),
-    field("Owner del ticket (titolare)", tokenInput({ values: f.ownerUsers, placeholder: "Operatore owner…", onChange: (v) => ctx.setFilter("ownerUsers", v), search: (q) => ctx.lookups.search("users", q) }),
-      "L'operatore «Owner» titolare del ticket in Touch (può differire da Assegnato a se il ticket è stato girato)."),
-    field("Modificato da", tokenInput({ values: f.modifiedBy, placeholder: "Nome operatore…", onChange: (v) => ctx.setFilter("modifiedBy", v), search: (q) => ctx.lookups.search("users", q) }),
+    field("Owner del ticket (titolare)", tokenInput({ values: f.ownerUsers, placeholder: "Nome, cognome o codice operatore…", minChars: 2, onChange: (v) => ctx.setFilter("ownerUsers", v), search: (q, signal) => ctx.lookups.search("users", q, { signal }) }),
+      "Ricerca live degli operatori disponibili su Touch (titolare del ticket; può differire da Assegnato a se girato)."),
+    field("Modificato da", tokenInput({ values: f.modifiedBy, placeholder: "Nome operatore…", minChars: 2, onChange: (v) => ctx.setFilter("modifiedBy", v), search: (q, signal) => ctx.lookups.search("users", q, { signal }) }),
       uncertain(ctx, "modifiedBy") || "Operatore che ha modificato o lavorato il ticket."),
   ], ctx));
 
   el.appendChild(section("customer", "Cliente e prodotto", n("accounts", "catalog", "classCli"), ui.openSections.customer ?? true, [
-    field("Cliente", tokenInput({ values: f.accounts, placeholder: "Ragione sociale o codice…", onChange: (v) => ctx.setFilter("accounts", v), search: (q) => ctx.lookups.search("accounts", q) })),
+    field("Cliente", tokenInput({ values: f.accounts, placeholder: "Ragione sociale o codice…", minChars: 2, onChange: (v) => ctx.setFilter("accounts", v), search: (q, signal) => ctx.lookups.search("accounts", q, { signal }) })),
     field("Prodotto", tokenInput({ values: f.catalog, placeholder: "es. Paghe Infinity…", onChange: (v) => ctx.setFilter("catalog", v), search: (q) => ctx.lookups.search("catalog", q) })),
     field("Classificazione cliente", textField(ctx, "classCli", "es. Pro, Infinity Business Partner"), uncertain(ctx, "classCli")),
   ], ctx));

@@ -7,6 +7,42 @@
 import { norm, tokens, pool } from "./util.js";
 
 const DAY = 86400000;
+const NON_OPERATOR_ID = /^#|^CP$|^G\d/i;
+const USER_SEARCH_TTL = 2 * 60 * 1000;
+const USER_SEARCH_BACKOFF_MS = 30 * 1000;
+const USER_SEARCH_OPS = [
+  { key: "like:1", op: "like", wrap: true, mode: "contains" },
+  { key: "ct:0", op: "ct", wrap: false, mode: "contains" },
+  { key: "like:0", op: "like", wrap: false, mode: "contains" },
+  { key: "sw:0", op: "sw", wrap: false, mode: "prefix" },
+];
+
+function isValidOperatorId(id) {
+  const s = String(id || "").trim();
+  return Boolean(s && !NON_OPERATOR_ID.test(s) && !/[|\r\n\t]/.test(s));
+}
+
+function cleanLabel(s) {
+  return String(s || "").replace(/\s+/g, " ").trim();
+}
+
+function operatorNameKey(label) {
+  const cleaned = norm(label).replace(/['’.\-_]+/g, " ").replace(/\s+/g, " ").trim();
+  if (!cleaned) return "";
+  const parts = cleaned.split(" ").filter(Boolean);
+  return parts.length >= 2 ? [...parts].sort().join(" ") : cleaned;
+}
+
+function sanitizeQueryText(q) {
+  return String(q || "").replace(/[*%[\]]+/g, " ").replace(/\s+/g, " ").trim();
+}
+
+function parseActiveFlag(v) {
+  if (typeof v === "boolean") return v;
+  if (v === 1 || v === "1" || (typeof v === "string" && v.toLowerCase() === "true")) return true;
+  if (v === 0 || v === "0" || (typeof v === "string" && v.toLowerCase() === "false")) return false;
+  return undefined;
+}
 
 export function makeLookups(hda, { kvGet, kvSet, log = () => {} }) {
   const lists = {
@@ -18,6 +54,7 @@ export function makeLookups(hda, { kvGet, kvSet, log = () => {} }) {
     catalogItems: new Map(),
     catalogFolders: new Map(),
   };
+  const userKeyByUpper = new Map(); // UPPERCASE ID → chiave canonica in lists.users
   const loaded = { groups: false, users: false, userGroups: false, catalog: false, services: false, catalogItems: false, catalogFolders: false };
   const groupMembers = new Map(); // groupId → Set<userId>
   const GROUP_USERS_TTL = 2 * 60 * 60 * 1000; // 2 ore, persistito in IndexedDB
@@ -26,6 +63,14 @@ export function makeLookups(hda, { kvGet, kvSet, log = () => {} }) {
   const checkedGroups = new Set(); // groupId già interrogati senza descrizione nella sessione
   let relUserGroupOk = null;
   let userGroupDotOk = null; // User.DefaultUserGroup.Description in Projection("User")
+  let userDefGroupColOk = null; // DefaultUserGroupID in Projection("User")
+  let userActiveColOk = null; // Active in Projection("User")
+  let userActiveFilter = null; // null | true | "true" | false
+  let userSearchOp = null; // null | { key, op, wrap, mode }
+  const userSearchOpBad = new Set();
+  let userMultiCondOk = null; // più condizioni FullName in AND in Projection("User")
+  const userSearchCache = new Map(); // normQ → { at, ids, complete, mode, q }
+  let userSearchBackoffUntil = 0;
   let relGroupUserOk = null; // Relations.User.ID in Projection("UserGroup")
   let fullAt = 0; // quando sono stati caricati gli elenchi completi (resta valido 7 giorni)
   const inflight = {}; // un solo caricamento alla volta per elenco (si scrive mentre carica)
@@ -36,20 +81,31 @@ export function makeLookups(hda, { kvGet, kvSet, log = () => {} }) {
   function addUserGroup(userId, groupId) {
     const uid = String(userId || "").trim();
     const gid = String(groupId || "").trim();
-    if (!uid || !gid || uid === gid || /^G\d/i.test(uid)) return;
+    if (!uid || !gid || uid === gid || !isValidOperatorId(uid)) return;
     let set = groupMembers.get(gid);
     if (!set) {
       set = new Set();
       groupMembers.set(gid, set);
     }
     set.add(uid);
-    const prev = lists.users.get(uid);
+    const key = lists.users.has(uid) ? uid : userKeyByUpper.get(uid.toUpperCase());
+    const prev = key ? lists.users.get(key) : null;
     if (prev) {
       const groups = Array.isArray(prev.groups) ? prev.groups.slice() : [];
       if (!groups.includes(gid)) {
         groups.push(gid);
-        lists.users.set(uid, { ...prev, groups });
+        lists.users.set(key, { ...prev, groups });
         dirty = true;
+      }
+    }
+  }
+
+  function replaceGroupMemberKey(oldKey, newKey) {
+    if (!oldKey || oldKey === newKey) return;
+    for (const set of groupMembers.values()) {
+      if (set.has(oldKey)) {
+        set.delete(oldKey);
+        set.add(newKey);
       }
     }
   }
@@ -57,40 +113,74 @@ export function makeLookups(hda, { kvGet, kvSet, log = () => {} }) {
   function add(kind, id, label, extra = {}) {
     if (!id || !label || !lists[kind]) return;
     const sid = String(id).trim();
-    const lbl = String(label).trim();
+    const lbl = cleanLabel(label);
     if (!sid || !lbl) return;
     const m = lists[kind];
-    const prev = m.get(sid);
     if (kind === "users") {
+      if (!isValidOperatorId(sid)) return;
+      const up = sid.toUpperCase();
+      const existingKey = m.has(sid) ? sid : userKeyByUpper.get(up) || null;
+      const prev = existingKey ? m.get(existingKey) : undefined;
+      // Preferisce la grafia del server (o quella maiuscola) se una riga ha solo maiuscole/minuscole diverse
+      const sidIsUpper = sid === sid.toUpperCase();
+      const exIsUpper = existingKey ? existingKey === existingKey.toUpperCase() : false;
+      const targetId = prev && existingKey && (
+        (prev.fromServer && !extra.fromServer) ||
+        (exIsUpper && !sidIsUpper) ||
+        (prev.fromServer && extra.fromServer && !(sidIsUpper && !exIsUpper))
+      ) ? existingKey : sid;
+      const nextLbl = prev && prev.label && norm(prev.label) !== norm(targetId) && norm(lbl) === norm(targetId) ? prev.label : lbl;
       const gSet = new Set([
         ...(prev && Array.isArray(prev.groups) ? prev.groups : []),
         ...(Array.isArray(extra.groups) ? extra.groups : []),
       ]);
       const defG = String(extra.defaultGroupId || (prev && prev.defaultGroupId) || "").trim();
-      const defGName = String(extra.defaultGroupName || (prev && prev.defaultGroupName) || "").trim();
+      const defGName = cleanLabel(extra.defaultGroupName || (prev && prev.defaultGroupName) || "");
       if (defG) gSet.add(defG);
       const mergedGroups = [...gSet];
+      const nextInactive = typeof extra.inactive === "boolean"
+        ? extra.inactive
+        : (prev && typeof prev.inactive === "boolean" ? prev.inactive : undefined);
+      const nextFromTicket = Boolean(extra.fromTicket || (prev && prev.fromTicket));
+      const nextFromServer = Boolean(extra.fromServer || (prev && prev.fromServer));
       const changed =
         !prev ||
-        prev.label !== lbl ||
+        existingKey !== targetId ||
+        prev.label !== nextLbl ||
+        nextInactive !== prev.inactive ||
+        nextFromTicket !== Boolean(prev.fromTicket) ||
+        nextFromServer !== Boolean(prev.fromServer) ||
         (defG && defG !== (prev.defaultGroupId || "")) ||
         (defGName && defGName !== (prev.defaultGroupName || "")) ||
         mergedGroups.length !== ((prev.groups && prev.groups.length) || 0);
       if (changed) {
-        m.set(sid, {
-          id: sid,
+        if (existingKey && existingKey !== targetId) {
+          m.delete(existingKey);
+          replaceGroupMemberKey(existingKey, targetId);
+        }
+        const merged = {
           ...prev,
           ...extra,
-          label: lbl,
+          id: targetId,
+          label: nextLbl,
           ...(defG ? { defaultGroupId: defG } : {}),
           ...(defGName ? { defaultGroupName: defGName } : {}),
           ...(mergedGroups.length ? { groups: mergedGroups } : {}),
-        });
+        };
+        if (nextInactive !== undefined) merged.inactive = nextInactive;
+        else delete merged.inactive;
+        if (nextFromTicket) merged.fromTicket = true;
+        else delete merged.fromTicket;
+        if (nextFromServer) merged.fromServer = true;
+        else delete merged.fromServer;
+        m.set(targetId, merged);
+        userKeyByUpper.set(up, targetId);
         dirty = true;
       }
-      for (const gid of mergedGroups) addUserGroup(sid, gid);
+      for (const gid of mergedGroups) addUserGroup(targetId, gid);
       return;
     }
+    const prev = m.get(sid);
     if (!prev || prev.label !== lbl) {
       m.set(sid, { id: sid, ...prev, ...extra, label: lbl });
       dirty = true;
@@ -115,24 +205,53 @@ export function makeLookups(hda, { kvGet, kvSet, log = () => {} }) {
     }, 1500);
   }
 
+  function restoreUserScore(u) {
+    return (
+      (u.inactive === false ? 8 : u.inactive === true ? -8 : 0) +
+      (u.defaultGroupId ? 4 : 0) +
+      (u.fromServer ? 2 : 0) +
+      (u.label && norm(u.label) !== norm(u.id) ? 1 : 0)
+    );
+  }
+
   async function restore() {
     const saved = await kvGet("lookups", null);
     if (!saved) return;
     const trustedGroups = Number(saved.groupsVer) >= 2;
     for (const k of Object.keys(lists)) {
-      for (const raw of saved[k] || []) {
-        let x = raw;
-        if (k === "users" && !trustedGroups && Array.isArray(raw.groups)) {
-          const { groups: _polluted, ...clean } = raw;
-          x = raw.defaultGroupId ? { ...clean, groups: [raw.defaultGroupId] } : clean;
+      if (k === "users") {
+        for (const raw of saved[k] || []) {
+          if (!raw || !isValidOperatorId(raw.id)) continue;
+          const sid = String(raw.id).trim();
+          const lbl = cleanLabel(raw.label);
+          if (!lbl) continue;
+          let x = { ...raw, id: sid, label: lbl };
+          if (!trustedGroups && Array.isArray(raw.groups)) {
+            const { groups: _polluted, ...clean } = x;
+            x = raw.defaultGroupId ? { ...clean, groups: [raw.defaultGroupId] } : clean;
+          }
+          const up = sid.toUpperCase();
+          const prevKey = userKeyByUpper.get(up);
+          if (prevKey) {
+            const ex = lists.users.get(prevKey);
+            if (ex && restoreUserScore(x) <= restoreUserScore(ex)) continue;
+            lists.users.delete(prevKey);
+            for (const set of groupMembers.values()) set.delete(prevKey);
+          }
+          lists.users.set(sid, x);
+          userKeyByUpper.set(up, sid);
         }
-        lists[k].set(String(x.id), x);
-        if (k === "users") {
+        for (const x of lists.users.values()) {
           if (x.defaultGroupId) addUserGroup(x.id, x.defaultGroupId);
           if (trustedGroups && Array.isArray(x.groups)) {
             for (const gid of x.groups) addUserGroup(x.id, gid);
           }
         }
+        continue;
+      }
+      for (const raw of saved[k] || []) {
+        if (!raw || raw.id == null) continue;
+        lists[k].set(String(raw.id), raw);
       }
     }
     if (trustedGroups && Array.isArray(saved.groupUsers)) {
@@ -156,9 +275,10 @@ export function makeLookups(hda, { kvGet, kvSet, log = () => {} }) {
     for (const r of rows) {
       add("groups", r.ownerGroupId, r.ownerGroup);
       add("groups", r.assignedGroupId, r.assignedGroup);
-      add("users", r.ownerUserId, r.ownerUser);
+      add("users", r.ownerUserId, r.ownerUser, { fromTicket: true });
       if (r.assignedId && r.assigned) {
-        add(/^G\d/i.test(r.assignedId) ? "groups" : "users", r.assignedId, r.assigned);
+        if (/^G\d/i.test(String(r.assignedId).trim())) add("groups", r.assignedId, r.assigned);
+        else add("users", r.assignedId, r.assigned, { fromTicket: true });
       }
       if (r.accountId) add("accounts", r.accountId, r.account, { code: r.customerCode || "" });
     }
@@ -217,14 +337,14 @@ export function makeLookups(hda, { kvGet, kvSet, log = () => {} }) {
       if (rows && rows.length) {
         rows.forEach((r) => {
           const defG = String(r.DefaultUserGroupID || "").trim();
-          add("users", r.ID, r.FullName || r.ID, { inactive: r.Active === false, defaultGroupId: defG });
+          add("users", r.ID, r.FullName || r.ID, { inactive: r.Active === false, defaultGroupId: defG, fromServer: true });
         });
         loaded.userGroups = true;
         ok = true;
       } else {
         rows = await tryProjection(["User", "Users"], ["ID", "FullName", "Active"], 30000);
         if (rows && rows.length) {
-          rows.forEach((r) => add("users", r.ID, r.FullName, { inactive: r.Active === false }));
+          rows.forEach((r) => add("users", r.ID, r.FullName, { inactive: r.Active === false, fromServer: true }));
           ok = true;
         }
       }
@@ -330,7 +450,7 @@ export function makeLookups(hda, { kvGet, kvSet, log = () => {} }) {
   }
 
   let accountOp = null;
-  async function searchAccounts(q) {
+  async function searchAccounts(q, { signal } = {}) {
     const t = String(q || "").trim();
     const local = match(lists.accounts.values(), t, 15);
     if (t.length < 2) return local;
@@ -338,26 +458,465 @@ export function makeLookups(hda, { kvGet, kvSet, log = () => {} }) {
     const found = [];
     try {
       if (/^\d{3,}$/.test(t)) {
-        found.push(...(await hda.projection("Account", [{ property: "AccountCode", op: "eq", value: t }], cols, 10)));
+        found.push(...(await hda.projection("Account", [{ property: "AccountCode", op: "eq", value: t }], cols, 10, signal)));
       } else {
         for (const op of accountOp ? [accountOp] : ["sw", "like"]) {
           try {
-            const rows = await hda.projection("Account", [{ property: "CompanyName", op, value: t }], cols, 25);
+            const rows = await hda.projection("Account", [{ property: "CompanyName", op, value: t }], cols, 25, signal);
             accountOp = op;
             found.push(...rows);
             break;
           } catch (e) {
+            if (e && e.name === "AbortError") throw e;
             log(`clienti (${op}): ${e.message}`);
           }
         }
       }
     } catch (e) {
+      if (e && e.name === "AbortError") throw e;
       log("ricerca clienti: " + e.message);
     }
     for (const r of found) add("accounts", r.ID, r.CompanyName, { code: r.AccountCode || "", city: r.City || "" });
     scheduleSave();
     const ids = new Set();
     return [...found.map((r) => lists.accounts.get(String(r.ID))), ...local].filter((x) => x && !ids.has(x.id) && ids.add(x.id)).slice(0, 30);
+  }
+
+  const isUserColError = (e) => /column|property|field|expression|invalid|unknown|defaultusergroup|active/i.test(String((e && e.message) || ""));
+
+  async function projectionUsers(conds, lim, signal) {
+    const levels = [];
+    if (userGroupDotOk !== false && userDefGroupColOk !== false && userActiveColOk !== false) {
+      levels.push({ id: "full", cols: ["ID", "FullName", "Active", "DefaultUserGroupID", "DefaultUserGroup.Description"] });
+    }
+    if (userDefGroupColOk !== false && userActiveColOk !== false) {
+      levels.push({ id: "noDot", cols: ["ID", "FullName", "Active", "DefaultUserGroupID"] });
+    }
+    if (userActiveColOk !== false) {
+      levels.push({ id: "noDefG", cols: ["ID", "FullName", "Active"] });
+    }
+    levels.push({ id: "min", cols: ["ID", "FullName"] });
+
+    let lastErr = null;
+    for (let i = 0; i < levels.length; i++) {
+      const lv = levels[i];
+      try {
+        const rows = await hda.projection("User", conds, lv.cols, lim, signal);
+        if (i > 0) {
+          for (let j = 0; j < i; j++) {
+            const prevId = levels[j].id;
+            if (prevId === "full") userGroupDotOk = false;
+            else if (prevId === "noDot") userDefGroupColOk = false;
+            else if (prevId === "noDefG") userActiveColOk = false;
+          }
+        } else if (lv.id === "full") {
+          userGroupDotOk = true;
+          userDefGroupColOk = true;
+          userActiveColOk = true;
+        }
+        return Array.isArray(rows) ? rows : [];
+      } catch (e) {
+        if (e && (e.name === "AbortError" || e.name === "AuthError")) throw e;
+        lastErr = e;
+        log(`ricerca operatori (colonne ${lv.id}): ${e.message}`);
+        if (lv.id !== "full" && !isUserColError(e)) break;
+      }
+    }
+    throw lastErr;
+  }
+
+  function ingestServerUsers(rows) {
+    const activeIds = [];
+    for (const r of rows || []) {
+      if (!r || !isValidOperatorId(r.ID)) continue;
+      const defG = String(r.DefaultUserGroupID || "").trim();
+      const defGName = cleanLabel(r["DefaultUserGroup.Description"]);
+      if (defG && defGName) add("groups", defG, defGName);
+      const fullName = cleanLabel(r.FullName);
+      const activeFlag = parseActiveFlag(r.Active);
+      const extra = {
+        fromServer: true,
+        ...(activeFlag !== undefined ? { inactive: !activeFlag } : {}),
+        ...(defG ? { defaultGroupId: defG } : {}),
+        ...(defGName ? { defaultGroupName: defGName } : {}),
+      };
+      add("users", r.ID, fullName || r.ID, extra);
+      if (activeFlag !== false) {
+        const up = String(r.ID).trim().toUpperCase();
+        const key = userKeyByUpper.get(up) || String(r.ID).trim();
+        activeIds.push(key);
+      }
+    }
+    return [...new Set(activeIds)];
+  }
+
+  function dedupeAndRankUsers(items, { clean, words, isIdQuery, liveIds, limit = 30 }) {
+    const normQ = norm(clean);
+    const curId = String(hda.currentUserId || "").trim().toUpperCase();
+    const byUpper = new Map();
+
+    const makeEntry = (u) => {
+      if (!u || !isValidOperatorId(u.id) || u.inactive === true) return null;
+      const id = String(u.id).trim();
+      const label = cleanLabel(u.label);
+      if (!label || /^#/.test(label)) return null;
+      const hasRealLabel = norm(label) !== norm(id);
+      if (!hasRealLabel && !(isIdQuery && norm(id).includes(normQ))) return null;
+      const hay = norm(label + " " + id);
+      if (!words.every((w) => hay.includes(w))) return null;
+
+      const upper = id.toUpperCase();
+      const groupId = String(u.defaultGroupId || (Array.isArray(u.groups) && u.groups[0]) || "").trim();
+      const groupLabel = userGroupLabel(id) || cleanLabel(u.defaultGroupName || "");
+      const groupObj = groupId ? lists.groups.get(groupId) : null;
+      const hasGroup = Boolean(groupId || groupLabel);
+      const groupActive = hasGroup && !(groupObj && groupObj.inactive === true);
+      const fromLive = liveIds.has(upper);
+      const verifiedActive = u.inactive === false;
+      const fromTicket = Boolean(u.fromTicket);
+      const isOpIdShape = /^[PU]\d/i.test(id);
+      const isCurrentUser = Boolean(curId && upper === curId);
+      const quality =
+        (hasRealLabel ? 1000 : 0) +
+        (groupActive ? 500 : hasGroup ? 250 : 0) +
+        (verifiedActive ? 200 : 0) +
+        (fromLive ? 100 : 0) +
+        (fromTicket ? 80 : 0) +
+        (groupLabel ? 30 : 0) +
+        (isOpIdShape ? 20 : 0) +
+        (isCurrentUser ? 10 : 0);
+      return {
+        id,
+        upper,
+        label,
+        nameKey: operatorNameKey(label) || upper.toLowerCase(),
+        groupId,
+        groupLabel,
+        groupKey: (groupId || norm(groupLabel) || "").toUpperCase(),
+        hasGroup,
+        groupActive,
+        fromLive,
+        fromTicket,
+        isCurrentUser,
+        quality,
+      };
+    };
+
+    const pickBetter = (a, b) => {
+      if (b.quality !== a.quality) return b.quality > a.quality ? b : a;
+      if (b.id.length !== a.id.length) return b.id.length < a.id.length ? b : a;
+      return b.id.localeCompare(a.id) < 0 ? b : a;
+    };
+
+    for (const u of items || []) {
+      const e = makeEntry(u);
+      if (!e) continue;
+      const prev = byUpper.get(e.upper);
+      byUpper.set(e.upper, prev ? pickBetter(prev, e) : e);
+    }
+
+    const buckets = new Map();
+    for (const e of byUpper.values()) {
+      let arr = buckets.get(e.nameKey);
+      if (!arr) {
+        arr = [];
+        buckets.set(e.nameKey, arr);
+      }
+      arr.push(e);
+    }
+
+    const survivors = [];
+    for (const arr of buckets.values()) {
+      const anyActiveGroup = arr.some((x) => x.groupActive);
+      const anyGroup = arr.some((x) => x.hasGroup);
+      const filtered = anyActiveGroup
+        ? arr.filter((x) => x.groupActive)
+        : anyGroup
+          ? arr.filter((x) => x.hasGroup)
+          : arr;
+      const byGroup = new Map();
+      for (const e of filtered) {
+        const prev = byGroup.get(e.groupKey);
+        byGroup.set(e.groupKey, prev ? pickBetter(prev, e) : e);
+      }
+      survivors.push(...byGroup.values());
+    }
+
+    const nameCounts = new Map();
+    for (const e of survivors) nameCounts.set(e.nameKey, (nameCounts.get(e.nameKey) || 0) + 1);
+
+    const firstWord = words[0] || "";
+    survivors.sort((a, b) => {
+      if (isIdQuery) {
+        const aExact = norm(a.id) === normQ ? 1 : 0;
+        const bExact = norm(b.id) === normQ ? 1 : 0;
+        if (bExact !== aExact) return bExact - aExact;
+      }
+      if (normQ) {
+        const aStart = norm(a.label).startsWith(normQ) ? 1 : 0;
+        const bStart = norm(b.label).startsWith(normQ) ? 1 : 0;
+        if (bStart !== aStart) return bStart - aStart;
+      }
+      if (firstWord) {
+        const aWord = norm(a.label).split(" ").some((w) => w.startsWith(firstWord)) ? 1 : 0;
+        const bWord = norm(b.label).split(" ").some((w) => w.startsWith(firstWord)) ? 1 : 0;
+        if (bWord !== aWord) return bWord - aWord;
+      }
+      if (b.fromLive !== a.fromLive) return Number(b.fromLive) - Number(a.fromLive);
+      if (b.groupActive !== a.groupActive) return Number(b.groupActive) - Number(a.groupActive);
+      if (b.fromTicket !== a.fromTicket) return Number(b.fromTicket) - Number(a.fromTicket);
+      if (b.isCurrentUser !== a.isCurrentUser) return Number(b.isCurrentUser) - Number(a.isCurrentUser);
+      return a.label.localeCompare(b.label, "it");
+    });
+
+    return survivors.slice(0, limit).map((c) => ({
+      id: c.id,
+      label: c.label,
+      ...(c.groupLabel ? { group: c.groupLabel } : {}),
+      ...(nameCounts.get(c.nameKey) > 1 || isIdQuery ? { code: c.id } : {}),
+    }));
+  }
+
+  async function searchUsers(q, { signal, limit = 30 } = {}) {
+    const clean = sanitizeQueryText(q);
+    const normQ = norm(clean);
+    const words = tokens(clean);
+    const isGroupId = /^G\d/i.test(clean);
+    if (isGroupId) return [];
+
+    const isIdQuery = /^(?=.*\d)[A-Za-z0-9_.-]{2,20}$/.test(clean) && !isGroupId;
+    const localCandidates = [...lists.users.values()].filter((u) => {
+      if (!u || !isValidOperatorId(u.id) || u.inactive === true) return false;
+      if (!words.length) return true;
+      const hay = norm(cleanLabel(u.label) + " " + u.id);
+      return words.every((w) => hay.includes(w));
+    });
+
+    const rawWords = clean.split(/\s+/).filter((w) => w.length >= 2);
+    if (clean.length < 2 || (!isIdQuery && !rawWords.length)) {
+      return dedupeAndRankUsers(localCandidates, { clean, words, isIdQuery, liveIds: new Set(), limit });
+    }
+
+    const now = Date.now();
+    let cacheHit = null;
+    const exact = userSearchCache.get(normQ);
+    if (exact && now - exact.at < USER_SEARCH_TTL) {
+      cacheHit = exact;
+    } else if (!isIdQuery) {
+      for (const entry of userSearchCache.values()) {
+        if (!entry.complete || now - entry.at >= USER_SEARCH_TTL) continue;
+        if (entry.mode === "contains" && !entry.q.includes(" ") && words.some((w) => w.includes(entry.q))) {
+          cacheHit = entry;
+          break;
+        }
+        if (entry.mode === "prefix" && normQ.startsWith(entry.q)) {
+          cacheHit = entry;
+          break;
+        }
+      }
+    }
+    if (cacheHit) {
+      const liveIds = new Set(cacheHit.ids.map((id) => String(id).trim().toUpperCase()));
+      const cachedUsers = cacheHit.ids
+        .map((id) => lists.users.get(id) || lists.users.get(userKeyByUpper.get(String(id).toUpperCase())))
+        .filter(Boolean);
+      return dedupeAndRankUsers([...cachedUsers, ...localCandidates], { clean, words, isIdQuery, liveIds, limit });
+    }
+
+    if (typeof hda.projection !== "function" || now < userSearchBackoffUntil) {
+      return dedupeAndRankUsers(localCandidates, { clean, words, isIdQuery, liveIds: new Set(), limit });
+    }
+
+    async function runWithActive(nameConds, lim) {
+      if (userActiveFilter === true) {
+        return projectionUsers([...nameConds, { property: "Active", op: "eq", value: true }], lim, signal);
+      }
+      if (userActiveFilter === "true") {
+        return projectionUsers([...nameConds, { property: "Active", op: "eq", value: "true" }], lim, signal);
+      }
+      if (userActiveFilter === false) {
+        return projectionUsers(nameConds, lim, signal);
+      }
+      let rows;
+      try {
+        rows = await projectionUsers([...nameConds, { property: "Active", op: "eq", value: true }], lim, signal);
+      } catch (e) {
+        if (e && (e.name === "AbortError" || e.name === "AuthError")) throw e;
+        const withoutActive = await projectionUsers(nameConds, lim, signal);
+        userActiveFilter = false;
+        return withoutActive;
+      }
+      if (rows.length > 0) {
+        userActiveFilter = true;
+        return rows;
+      }
+      const allRows = await projectionUsers(nameConds, lim, signal);
+      if (allRows.length > 0) {
+        const allExplicitInactive = allRows.every((r) => parseActiveFlag(r && r.Active) === false);
+        if (allExplicitInactive) {
+          userActiveFilter = true;
+          return [];
+        }
+        userActiveFilter = false;
+        return allRows;
+      }
+      return [];
+    }
+
+    let serverRows = [];
+    let serverOk = false;
+    let usedMode = isIdQuery ? "id" : "contains";
+    let usedLim = 60;
+    let lastErr = null;
+    let isSingleWordQuery = false;
+
+    try {
+      if (isIdQuery) {
+        const upId = clean.toUpperCase();
+        usedLim = 20;
+        try {
+          serverRows = await projectionUsers([{ property: "ID", op: "eq", value: upId }], 10, signal);
+          serverOk = true;
+        } catch (e) {
+          if (e && (e.name === "AbortError" || e.name === "AuthError")) throw e;
+          lastErr = e;
+          log(`ricerca operatore per ID (${upId}): ${e.message}`);
+        }
+        if (!serverRows.length && clean.length >= 3 && typeof hda.getObject === "function") {
+          try {
+            const obj = await hda.getObject("Users", upId, signal);
+            serverOk = true;
+            if (obj && (obj.ID || obj.FullName || obj.ObjectDescription) && parseActiveFlag(obj.Active) !== false) {
+              serverRows = [{
+                ID: obj.ID || upId,
+                FullName: obj.FullName || obj.ObjectDescription || upId,
+                Active: parseActiveFlag(obj.Active),
+                DefaultUserGroupID: obj.DefaultUserGroupID || "",
+              }];
+            }
+          } catch (e) {
+            if (e && (e.name === "AbortError" || e.name === "AuthError")) throw e;
+            lastErr = lastErr || e;
+            log(`scheda operatore ${upId}: ${e.message}`);
+          }
+        }
+        if (!serverRows.length) {
+          for (const [op, val] of [["sw", upId], ["like", `%${upId}%`]]) {
+            try {
+              serverRows = await projectionUsers([{ property: "ID", op, value: val }], 20, signal);
+              serverOk = true;
+              break;
+            } catch (e) {
+              if (e && (e.name === "AbortError" || e.name === "AuthError")) throw e;
+              lastErr = e;
+              log(`ricerca parziale ID operatore (${op}): ${e.message}`);
+            }
+          }
+        }
+      } else {
+        const queryWords = rawWords.length > 3
+          ? [...new Set(rawWords)].sort((a, b) => b.length - a.length).slice(0, 3)
+          : rawWords;
+        isSingleWordQuery = queryWords.length === 1;
+        const primaryWord = [...rawWords].sort((a, b) => b.length - a.length)[0];
+        const candidates = userSearchOp
+          ? [userSearchOp]
+          : USER_SEARCH_OPS.filter((c) => !userSearchOpBad.has(c.key));
+        let jumpedToSw = false;
+
+        for (let i = 0; i < candidates.length; i++) {
+          const cand = candidates[i];
+          let lim = 60;
+          let rows = null;
+          try {
+            if (cand.op === "sw") {
+              lim = rawWords.length > 1 ? 80 : 60;
+              rows = await runWithActive([{ property: "FullName", op: "sw", value: rawWords[0] }], lim);
+              if (!rows.length && rawWords.length > 1 && norm(rawWords[1]) !== norm(rawWords[0])) {
+                rows = await runWithActive([{ property: "FullName", op: "sw", value: rawWords[1] }], lim);
+              }
+            } else if (queryWords.length === 1 || userMultiCondOk === false) {
+              lim = queryWords.length > 1 ? 80 : 60;
+              const val = cand.wrap ? `%${primaryWord}%` : primaryWord;
+              rows = await runWithActive([{ property: "FullName", op: cand.op, value: val }], lim);
+            } else {
+              const multiConds = queryWords.map((w) => ({
+                property: "FullName",
+                op: cand.op,
+                value: cand.wrap ? `%${w}%` : w,
+              }));
+              try {
+                rows = await runWithActive(multiConds, lim);
+                if (rows.length > 0) userMultiCondOk = true;
+              } catch (multiErr) {
+                if (multiErr && (multiErr.name === "AbortError" || multiErr.name === "AuthError")) throw multiErr;
+                lim = 80;
+                const val = cand.wrap ? `%${primaryWord}%` : primaryWord;
+                rows = await runWithActive([{ property: "FullName", op: cand.op, value: val }], lim);
+                userMultiCondOk = false;
+              }
+            }
+            serverOk = true;
+            usedMode = cand.mode;
+            if (rows.length > 0) {
+              userSearchOp = cand;
+              serverRows = rows;
+              usedLim = lim;
+              break;
+            }
+            if (!userSearchOp && localCandidates.length === 0) {
+              if (cand.key === "sw:0" || jumpedToSw) break;
+              const swIdx = candidates.findIndex((c) => c.key === "sw:0");
+              if (swIdx > i) {
+                jumpedToSw = true;
+                i = swIdx - 1;
+                continue;
+              }
+              break;
+            }
+          } catch (e) {
+            if (e && (e.name === "AbortError" || e.name === "AuthError")) throw e;
+            lastErr = e;
+            if (!userSearchOp) userSearchOpBad.add(cand.key);
+            log(`ricerca operatori (${cand.key}): ${e.message}`);
+          }
+        }
+      }
+    } catch (e) {
+      if (e && e.name === "AbortError") throw e;
+      if (e && e.name === "AuthError") {
+        if (!localCandidates.length) throw e;
+        log("ricerca operatori (sessione non attiva): uso cache locale");
+      } else {
+        lastErr = e;
+        log("ricerca operatori: " + e.message);
+      }
+    }
+
+    if (serverOk) {
+      userSearchBackoffUntil = 0;
+      const liveActiveIds = ingestServerUsers(serverRows);
+      scheduleSave();
+      const needsGroupLabels = serverRows.some((r) => r && r.DefaultUserGroupID && !r["DefaultUserGroup.Description"]);
+      if (needsGroupLabels && lists.groups.size === 0 && !loaded.groups) {
+        loadFull("groups").catch(() => {});
+      }
+      const complete = !isIdQuery && isSingleWordQuery && serverRows.length > 0 && serverRows.length < usedLim;
+      userSearchCache.delete(normQ);
+      userSearchCache.set(normQ, { at: Date.now(), ids: liveActiveIds, complete, mode: usedMode, q: normQ });
+      while (userSearchCache.size > 50) userSearchCache.delete(userSearchCache.keys().next().value);
+
+      const liveIds = new Set(liveActiveIds.map((id) => String(id).trim().toUpperCase()));
+      const liveResolved = liveActiveIds
+        .map((id) => lists.users.get(id) || lists.users.get(userKeyByUpper.get(String(id).toUpperCase())))
+        .filter(Boolean);
+      return dedupeAndRankUsers([...liveResolved, ...localCandidates], { clean, words, isIdQuery, liveIds, limit });
+    }
+
+    if (lastErr) {
+      userSearchBackoffUntil = Date.now() + USER_SEARCH_BACKOFF_MS;
+    }
+    return dedupeAndRankUsers(localCandidates, { clean, words, isIdQuery, liveIds: new Set(), limit });
   }
 
   async function usersOfGroups(groupIds, { currentUserId = "", defaultGroupId = "", signal, force = false } = {}) {
@@ -693,20 +1252,21 @@ export function makeLookups(hda, { kvGet, kvSet, log = () => {} }) {
     userGroupLabel,
     resolveUserGroups,
     searchAccounts,
+    searchUsers,
     all(kind) {
       return lists[kind] ? [...lists[kind].values()] : [];
     },
     label(kind, id) {
       return (lists[kind] && lists[kind].get(String(id)) || {}).label || null;
     },
-    /** kind: groups | users | people (gruppi+operatori) | catalog | services | catalogItems | catalogFolders */
-    async search(kind, q) {
-      if (kind === "accounts") return searchAccounts(q);
+    /** kind: groups | users | people (gruppi+operatori) | accounts | catalog | services | catalogItems | catalogFolders */
+    async search(kind, q, opts = {}) {
+      if (kind === "accounts") return searchAccounts(q, opts);
+      if (kind === "users") return searchUsers(q, opts);
       if (kind === "people") {
-        await Promise.all([loadFull("groups"), loadFull("users")]);
+        const [, u] = await Promise.all([loadFull("groups"), searchUsers(q, { ...opts, limit: 18 })]);
         const g = match(lists.groups.values(), q, 12).map((x) => ({ ...x, type: "Gruppo" }));
-        const u = match(lists.users.values(), q, 18).map((x) => ({ ...x, type: "Operatore" }));
-        return [...u, ...g];
+        return [...u.map((x) => ({ ...x, type: "Operatore" })), ...g];
       }
       await loadFull(kind);
       return match(lists[kind] ? lists[kind].values() : [], q);

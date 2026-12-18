@@ -577,14 +577,36 @@ class Handler(SimpleHTTPRequestHandler):
                             want = set(str(c.get("value", "")).split("|"))
                             src = [r for r in src if r.get("ID") in want]
                 elif ent == "User":
-                    src = [{"ID": i, "FullName": d, "Active": True, "DefaultUserGroupID": ug} for i, d, ug in USERS]
+                    user_rows = [(i, d, ug, True) for i, d, ug in USERS] + [
+                        ("U1_OLD", "Laura Verdi", "G100", False),
+                        ("U1_EXT", "LAURA VERDI", "", True),
+                    ]
+                    src = [
+                        {
+                            "ID": i,
+                            "FullName": d,
+                            "Active": act,
+                            "DefaultUserGroupID": ug,
+                            "DefaultUserGroup.Description": ALL_GROUPS.get(ug, ""),
+                        }
+                        for i, d, ug, act in user_rows
+                    ]
                     for c in conds:
-                        prop, val_s = c.get("property"), str(c.get("value", ""))
-                        want = set(val_s.split("|"))
+                        prop, op, val_s = c.get("property"), c.get("op"), str(c.get("value", ""))
                         if prop in ("DefaultUserGroupID", "Relations.UserGroup.ID"):
+                            want = set(val_s.split("|"))
                             src = [r for r in src if r.get("DefaultUserGroupID") in want]
+                        elif prop == "Active":
+                            want_active = str(c.get("value")).lower() in ("true", "1")
+                            src = [r for r in src if bool(r.get("Active")) == want_active]
                         elif prop == "ID":
-                            src = [r for r in src if r.get("ID") in want]
+                            if op in ("eq", "in"):
+                                want = {w.upper() for w in val_s.split("|")}
+                                src = [r for r in src if str(r.get("ID") or "").upper() in want]
+                            else:
+                                src = [r for r in src if matches(r, c)]
+                        elif prop == "FullName":
+                            src = [r for r in src if matches(r, c)]
                 elif ent == "CatalogItem":
                     src = [{"ID": i, "Description": d, "TranslatedDescription": d, "Code": i} for i, d, _ in CATALOG]
                 elif ent == "Account":

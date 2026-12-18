@@ -183,7 +183,7 @@ export function buildConditions(f, calib = {}) {
     if (isEmptyFilter(v)) continue;
     const rule = ruleFor(def, calib);
     if (def.kind === "multi" || def.kind === "objects") {
-      const ids = v.map((x) => (typeof x === "object" ? x.id : x)).filter(Boolean);
+      const ids = [...new Set(v.map((x) => String(typeof x === "object" && x ? x.id : x || "").trim()).filter(Boolean))];
       if (!ids.length) continue;
       if (ids.length === 1 && rule.op !== "in") out.push(cond(def, rule, ids[0]));
       else out.push(cond(def, { ...rule, op: "in" }, ids.join("|")));
