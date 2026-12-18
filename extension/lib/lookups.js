@@ -377,7 +377,10 @@ export function makeLookups(hda, { kvGet, kvSet, log = () => {} }) {
                       fetchedOk = true;
                       return rows;
                     })
-                    .catch(() => []),
+                    .catch((err) => {
+                      if (err && (err.name === "AbortError" || err.name === "AuthError")) throw err;
+                      return [];
+                    }),
                 ),
               );
               defRows = per.flat();

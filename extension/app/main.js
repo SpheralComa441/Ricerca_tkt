@@ -1532,7 +1532,7 @@ async function search({ more = false, fresh = false, tab = activeTab, recordHist
   } else if (deferKb) {
     if (tab.kbAbort) { try { tab.kbAbort.abort(); } catch { /* */ } tab.kbAbort = null; }
     tab.kbSeq++;
-    Object.assign(tab.kbS, { results: [], total: 0, page: 1, loading: false, error: null, notices: [] });
+    Object.assign(tab.kbS, { results: [], total: 0, page: 1, loading: false, error: null, key: "", at: 0, notices: [] });
     tab.kbDeferred = { fresh, ac };
     kbPromise = Promise.resolve([]);
   } else {
