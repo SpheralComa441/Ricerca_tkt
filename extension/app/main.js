@@ -245,7 +245,7 @@ const ctx = {
 
 const SOURCES = {
   touch: { label: "HDA Touch", short: "T", ico: "ticket", subtitle: "Ticket di HDA TOUCH", title: "Ticket di HDA TOUCH" },
-  storico: { label: "Ricerca avanzata", short: "RA", ico: "history", subtitle: "Area Riservata · archivio completo (anche pre-2024)", title: "Ricerca avanzata dell'Area Riservata (senza ricerca per parole)" },
+  storico: { label: "Ricerca avanzata", short: "RA", ico: "bookshelf", subtitle: "Area Riservata · archivio completo (anche pre-2024)", title: "Ricerca avanzata dell'Area Riservata (senza ricerca per parole)" },
   kb: { label: "Knowledge Base", short: "KB", ico: "book", subtitle: "Articoli Knowledge Base di HDA Touch", title: "Articoli Knowledge Base di HDA Touch" },
   faq: { label: "FAQ", short: "FQ", ico: "help", subtitle: "FAQ di HDA Touch (ricerca dedicata)", title: "FAQ di HDA Touch — ricerca dedicata su Domanda e Risposta" },
 };
@@ -3498,7 +3498,7 @@ function leaveSolo() {
   if (!S.solo) return;
   S.solo = false;
   document.body.classList.remove("solo");
-  document.title = "Ricerca TKT";
+  document.title = "Ricerca Ticket";
   try { history.replaceState(null, "", location.pathname + location.search); } catch { /* */ }
   renderSidebar(ctx);
   renderAll();
@@ -4127,7 +4127,7 @@ function renderUpdateChrome() {
   const hasUpd = !!(lc && lc.status === "update_available");
 
   if (verEl) {
-    const curVer = (st && st.currentVersion) || (inExtension ? chrome.runtime.getManifest().version : "5.5.2");
+    const curVer = (st && st.currentVersion) || (inExtension ? chrome.runtime.getManifest().version : "5.5.3");
     verEl.textContent = hasUpd ? `↑ ${lc.remoteVersion}` : `v${curVer}`;
   }
   if (updBtn) updBtn.classList.toggle("has-update", hasUpd);
