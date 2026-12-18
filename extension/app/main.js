@@ -1543,6 +1543,7 @@ async function search({ more = false, fresh = false, tab = activeTab, recordHist
   };
 
   const hasPartGroups = Array.isArray(f.participatingGroups) && f.participatingGroups.length > 0 && !tid;
+  const pgFetchLimit = !more && multiWord ? Math.min(fetchLimit, size * 2) : size;
   let pgMode = false;
   let pgHasMore = false;
   let touchIdle = false;
@@ -1600,7 +1601,7 @@ async function search({ more = false, fresh = false, tab = activeTab, recordHist
         searchParticipatingGroups(hda, {
           filters: f,
           size,
-          fetchLimit,
+          fetchLimit: pgFetchLimit,
           page: tab.page,
           more: false,
           fresh: !!fresh,
@@ -1814,7 +1815,8 @@ async function search({ more = false, fresh = false, tab = activeTab, recordHist
     }
 
     if (ac.signal.aborted || !isLiveTab(tab)) return;
-    if (!more && fetchLimit > size) tab.page = fetchLimit / size;
+    const usedFetchLimit = pgMode ? pgFetchLimit : fetchLimit;
+    if (!more && usedFetchLimit > size) tab.page = usedFetchLimit / size;
     tab.results = more ? sortUnifiedRows(mergeRowLists(tab.results, rows), exactNum, "touch", tab) : rows;
     if (pgMode) {
       const nTouch = touchRows(tab).length;
@@ -4127,7 +4129,7 @@ function renderUpdateChrome() {
   const hasUpd = !!(lc && lc.status === "update_available");
 
   if (verEl) {
-    const curVer = (st && st.currentVersion) || (inExtension ? chrome.runtime.getManifest().version : "5.5.3");
+    const curVer = (st && st.currentVersion) || (inExtension ? chrome.runtime.getManifest().version : "5.5.4");
     verEl.textContent = hasUpd ? `↑ ${lc.remoteVersion}` : `v${curVer}`;
   }
   if (updBtn) updBtn.classList.toggle("has-update", hasUpd);

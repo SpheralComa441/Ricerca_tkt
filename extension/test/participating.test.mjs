@@ -735,3 +735,146 @@ test("searchParticipatingGroups: gruppo inattivo da oltre 180 giorni ripete MODI
   ], "prima finestra veloce 180g, poi 1 solo fallback storico quando 0 risultati");
 });
 
+test("searchParticipatingGroups (parola + Gruppo partecipante senza date/stato, modalità single): salta Subject LIKE se FullText basta, finestra 365g, max 6 operatori e hasMore coerente", async () => {
+  const rowReader = makeRowReader(null);
+  const kv = memKv();
+  const events = [];
+  const modQueries = [];
+  let subjectLikeCalls = 0;
+
+  const users = [];
+  for (let i = 1; i <= 10; i++) {
+    users.push({ ID: `U${String(i).padStart(2, "0")}`, FullName: `Op ${i}`, Active: true, DefaultUserGroupID: "G200" });
+  }
+  const now = Date.now();
+  const ms = (daysAgo) => `/Date(${now - daysAgo * 86400000})/`;
+
+  // 18 ticket trovati via conversazioni/MODIFIEDTICKET (>= 15 → Subject LIKE saltato, >= 10 → nessun deepMod)
+  const tickets = {};
+  const convRows = [];
+  for (let i = 1; i <= 16; i++) {
+    const id = `${8100 + i}Z`;
+    tickets[id] = { c23: id, c45: `Caso malattia ${i}`, c37: "G300", c8: "G300", c9: "U99", c38: "U99" };
+    convRows.push({ TicketID: id, UserID: i <= 10 ? "U09" : "U08", FirstUpdate: ms(i) });
+  }
+  const modTickets = [];
+  for (let i = 1; i <= 15; i++) {
+    const id = `${8200 + i}Z`;
+    tickets[id] = { c23: id, c45: `Modificato malattia ${i}`, c37: "G300", c8: "G300", c9: "U99", c38: "U99" };
+    modTickets.push(tickets[id]);
+  }
+
+  const hda = {
+    currentUserId: "U01",
+    async projection(ent, conds) {
+      if (ent === "User" && conds[0] && conds[0].property === "DefaultUserGroupID") return users;
+      if (ent === "TicketConversationItem") return convRows;
+      return [];
+    },
+    async listData(_col, { conditions = [], limit = 50 }) {
+      const findP = (p) => conditions.find((c) => c.property === p);
+      const findK = (k) => conditions.find((c) => c.extKey === k);
+      if (findP("Subject")) {
+        subjectLikeCalls++;
+        return { rows: [], total: 0 };
+      }
+      if (findP("ID")) {
+        const ids = findP("ID").value.split("|");
+        events.push("conv_fetch");
+        return { rows: ids.map((id) => tickets[id]).filter(Boolean), total: ids.length };
+      }
+      if (findK("MODIFIEDTICKET")) {
+        const uid = findK("MODIFIEDTICKET").value;
+        events.push(`mod:${uid}`);
+        modQueries.push({ uid, limit, hasLastChange: Boolean(findP("LastChange")) });
+        if (uid === "U09") return { rows: modTickets.slice(0, limit), total: 80 };
+        return { rows: [], total: 0 };
+      }
+      return { rows: [], total: 0 };
+    },
+  };
+
+  const lookups = makeLookups(hda, kv);
+  const res = await searchParticipatingGroups(hda, {
+    filters: { ...emptyFilters(), text: "malattia", participatingGroups: [{ id: "G200", label: "Centro studi" }] },
+    size: 50,
+    fetchLimit: 50,
+    sort: [{ property: "c20", direction: "DESC" }],
+    readRawRows: (rows) => rows.map((r) => rowReader.read(r)),
+    verifyRows: async (rows) => rows,
+    fallbackToSubject: (f) => ({ ...f, text: "", subject: f.text }),
+    lookups,
+    caps: { modifiedByMode: "single" },
+    onPart: (k) => events.push(`part:${k}`),
+  });
+
+  assert.equal(subjectLikeCalls, 0, "salta Subject LIKE globale quando FullText ha già trovato >= 15 ticket");
+  assert.equal(modQueries.length, 6, "single pool limitato a 6 operatori");
+  assert.ok(modQueries.every((q) => q.hasLastChange), "MODIFIEDTICKET applica finestra indicizzata LastChange (365g)");
+  assert.ok(modQueries.every((q) => q.limit <= 20), "limit compatto per operatore");
+  assert.equal(modQueries[0].uid, "U01", "utente corrente al primo posto");
+  assert.ok(modQueries.slice(1, 3).map((q) => q.uid).includes("U09"), "operatore attivo nelle conversazioni prioritizzato");
+  assert.ok(events.indexOf("part:pg_conv") < events.findIndex((e) => e.startsWith("mod:")), "pg_conv emesso prima di MODIFIEDTICKET");
+  assert.equal(res.hasMore, true, "hasMore vero quando un operatore riempie perUserLim con total > perUserLim");
+  assert.equal(res.rows.length, 31);
+});
+
+test("searchParticipatingGroups (parola rara + Gruppo partecipante senza date/stato): con pochi risultati esegue Subject LIKE e fallback storico MODIFIEDTICKET", async () => {
+  const rowReader = makeRowReader(null);
+  const kv = memKv();
+  const modCalls = [];
+  const partsSeen = [];
+  const tickets = {
+    "8301Z": { c23: "8301Z", c45: "Parola rara solo in oggetto", c37: "G300", c8: "G300", c9: "U9", c38: "U9" },
+    "8302Z": { c23: "8302Z", c45: "Ticket storico 2023", c37: "G300", c8: "G300", c9: "U9", c38: "U9" },
+  };
+
+  const hda = {
+    async projection(ent, conds) {
+      if (ent === "User" && conds[0] && conds[0].property === "DefaultUserGroupID") {
+        return [{ ID: "U1", FullName: "Laura", Active: true, DefaultUserGroupID: "G200" }];
+      }
+      if (ent === "TicketConversationItem") {
+        const tidC = conds.find((c) => c.property === "TicketID");
+        if (tidC && tidC.value.includes("8301Z")) return [{ TicketID: "8301Z", UserID: "U1" }];
+      }
+      return [];
+    },
+    async listData(_col, { conditions = [] }) {
+      const findP = (p) => conditions.find((c) => c.property === p);
+      const findK = (k) => conditions.find((c) => c.extKey === k);
+      if (findP("Subject")) return { rows: [tickets["8301Z"]], total: 1 };
+      if (findK("MODIFIEDTICKET")) {
+        const hasLastChange = Boolean(findP("LastChange"));
+        modCalls.push({ uid: findK("MODIFIEDTICKET").value, hasLastChange });
+        if (hasLastChange) return { rows: [], total: 0 };
+        return { rows: [tickets["8302Z"]], total: 1 };
+      }
+      return { rows: [], total: 0 };
+    },
+  };
+
+  const lookups = makeLookups(hda, kv);
+  const res = await searchParticipatingGroups(hda, {
+    filters: { ...emptyFilters(), text: "codice_raro_xyz", participatingGroups: [{ id: "G200", label: "Centro studi" }] },
+    size: 50,
+    fetchLimit: 50,
+    sort: [{ property: "c20", direction: "DESC" }],
+    readRawRows: (rows) => rows.map((r) => rowReader.read(r)),
+    verifyRows: async (rows) => rows,
+    fallbackToSubject: (f) => ({ ...f, text: "", subject: f.text }),
+    lookups,
+    caps: { modifiedByMode: "single" },
+    onPart: (k) => partsSeen.push(k),
+  });
+
+  assert.deepEqual(res.rows.map((r) => r.id).sort(), ["8301Z", "8302Z"]);
+  assert.ok(partsSeen.includes("pg_sub"), "eseguito fallback Subject LIKE quando FullText ha < 15 risultati");
+  assert.ok(partsSeen.includes("pg_mod_deep"), "eseguito fallback storico MODIFIEDTICKET con partKey dedicato quando < 10 risultati");
+  assert.deepEqual(modCalls, [
+    { uid: "U1", hasLastChange: true },
+    { uid: "U1", hasLastChange: false },
+  ]);
+});
+
+

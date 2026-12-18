@@ -53,9 +53,12 @@ export async function searchParticipatingGroups(hda, opts = {}) {
   if (!groupIds.length) return { rows: [], total: 0, hasMore: false };
 
   const baseF = { ...filters, participatingGroups: [] };
+  const hasText = Boolean(String(baseF.text || "").trim());
   const isPgOnly = isUnconstrained(baseF);
+  const isBroadTextPg = hasText && isUnconstrained({ ...baseF, text: "" });
   const isSortDesc = !sort || !sort.length || sort[0].direction !== "ASC";
-  const useRecentModWindow = isPgOnly && !more && isSortDesc;
+  const recentModDays = !more && isSortDesc ? (isPgOnly ? 180 : isBroadTextPg ? 365 : 0) : 0;
+  const useRecentModWindow = recentModDays > 0;
   const legLimit = more ? size : fetchLimit;
   const start = (page - 1) * size;
   let timeoutNotified = false;
@@ -83,12 +86,12 @@ export async function searchParticipatingGroups(hda, opts = {}) {
     const extraIds = new Set((extraConds || []).map((c) => c && c.id).filter(Boolean));
     const userHasStatuses = Boolean(customF.statuses && customF.statuses.length);
     const userHasDate = Boolean(baseF.dateFrom || baseF.updFrom);
-    const canNarrowOnTimeout = customF.text
-      ? !userHasStatuses && !customF.dateFrom && !customF.updFrom
-      : !userHasStatuses && !userHasDate;
+    const canNarrowOnTimeout = !userHasStatuses && !userHasDate;
     let initialF = customF;
     if (useSharedFallback && sharedTimeoutFallback.mode && canNarrowOnTimeout) {
-      initialF = sharedTimeoutFallback.mode === "date" ? { ...customF, dateFrom: twoYearsAgoIso() } : { ...customF, statuses: OPEN_STATUS_IDS };
+      initialF = sharedTimeoutFallback.mode === "date" && !customF.updFrom
+        ? { ...customF, dateFrom: twoYearsAgoIso() }
+        : { ...customF, statuses: OPEN_STATUS_IDS };
     }
     const baseConds = buildConditions(initialF, calib).filter((c) => !(c.id && extraIds.has(c.id)));
     let usedF = initialF;
@@ -103,7 +106,7 @@ export async function searchParticipatingGroups(hda, opts = {}) {
       });
     } catch (e) {
       if (isFatal(e) || !isTimeout(e) || !canNarrowOnTimeout || initialF !== customF) throw e;
-      const mode = customF.text ? "date" : "open";
+      const mode = customF.text && !customF.updFrom ? "date" : "open";
       if (useSharedFallback) sharedTimeoutFallback.mode = mode;
       usedF = mode === "date" ? { ...customF, dateFrom: twoYearsAgoIso() } : { ...customF, statuses: OPEN_STATUS_IDS };
       const retryConds = buildConditions(usedF, calib).filter((c) => !(c.id && extraIds.has(c.id)));
@@ -257,7 +260,7 @@ export async function searchParticipatingGroups(hda, opts = {}) {
       const toMs = formatTouchMsDate(baseF.dateTo, true);
       if (toMs) dateConds.push({ property: "FirstUpdate", op: "le", value: toMs });
     }
-    const convLimit = isPgOnly ? 500 : 800;
+    const convLimit = !hasExplicitDates ? 500 : 800;
     let convRows = [];
     let userQueryOk = false;
     if (convUserIds.length) {
@@ -321,13 +324,17 @@ export async function searchParticipatingGroups(hda, opts = {}) {
     return { candidateTids, activeByConv };
   })();
 
-  // Dichiarati in anticipo per coordinare Ramo 3 e Ramo 4 senza mai attese circolari
-  const deferModForFastLegs = isPgOnly && !more && caps.modifiedByMode === "single";
+  // Coordinamento senza attese circolari:
+  // Livello 0: leg1P (Owner), leg2P (Assigned), convScanP (+ leg3P se pipe/1 utente)
+  // Livello 1: convFetchP (batch PK sui TicketID di convScanP — non attende mai subTaskP)
+  // Livello 2: leg3P in modalità single-user (attende solo Livello 0+1 per non saturare la sessione ASP.NET di Touch)
+  // Livello 3: subTaskP (fallback Subject LIKE solo se i rami FullText hanno trovato pochi ticket)
+  const deferModForFastLegs = !more && caps.modifiedByMode === "single";
   let leg3P = null;
-  let leg4P = null;
+  let convFetchP = null;
 
   // Helper riutilizzabile per Ramo 3 (`MODIFIEDTICKET`)
-  const runModifiedLeg = async ({ customBaseF, deferForFastLegs = false } = {}) => {
+  const runModifiedLeg = async ({ customBaseF, deferForFastLegs = false, partKey = "pg_mod" } = {}) => {
     const { allIds = [], activeIds = [] } = await usersPromise;
     if (!allIds.length || (Array.isArray(baseF.modifiedBy) && baseF.modifiedBy.length > 0)) {
       return { rows: [], rawCount: 0, total: 0, skipped: true };
@@ -335,9 +342,9 @@ export async function searchParticipatingGroups(hda, opts = {}) {
 
     const pickSingleCandidates = async () => {
       const basePool = activeIds.length ? activeIds : allIds;
-      const maxUsers = isPgOnly ? 6 : 12;
+      const maxUsers = isPgOnly || isBroadTextPg ? 6 : 10;
       if (basePool.length <= 1) return basePool.slice();
-      const convInfo = isPgOnly && !more ? await convScanP.catch(() => ({ activeByConv: new Map() })) : null;
+      const convInfo = !more ? await convScanP.catch(() => ({ activeByConv: new Map() })) : null;
       const actMap = convInfo && convInfo.activeByConv ? convInfo.activeByConv : null;
       if (!actMap || !actMap.size) return basePool.slice(0, maxUsers);
       const curId = String(hda.currentUserId || "").trim();
@@ -362,16 +369,16 @@ export async function searchParticipatingGroups(hda, opts = {}) {
 
     const runSinglePool = async () => {
       if (deferForFastLegs) {
-        // Quando Gruppo partecipante è l'unico filtro in modalità single-user, lascia prima completare i rami veloci
-        // (Owner, Assegnato, Conversazioni) così i risultati compaiono subito e Touch non resta bloccato dietro MODIFIEDTICKET
+        // In modalità single-user lascia completare prima i rami veloci (Owner, Assegnato, Conversazioni)
+        // così i risultati compaiono subito e la sessione ASP.NET di Touch non resta bloccata dietro MODIFIEDTICKET
         await Promise.all([
           leg1P.catch(() => null),
           leg2P.catch(() => null),
-          (leg4P || convScanP).catch(() => null),
+          (convFetchP || convScanP).catch(() => null),
         ]);
       }
       const candidates = await pickSingleCandidates();
-      const perUserLim = isPgOnly && !more && candidates.length > 3
+      const perUserLim = !more && candidates.length > 3
         ? Math.min(legLimit, Math.max(15, Math.ceil((legLimit * 1.5) / candidates.length)))
         : legLimit;
       const map = new Map();
@@ -396,11 +403,11 @@ export async function searchParticipatingGroups(hda, opts = {}) {
         if (added > 0) {
           const curRows = [...map.values()];
           noteRows(curRows);
-          onPart("pg_mod", curRows);
+          onPart(partKey, curRows);
         }
         return u;
       });
-      return { rows: [...map.values()], rawCount: maxRaw, total: maxTotal };
+      return { rows: [...map.values()], rawCount: maxRaw, total: maxTotal, pageCap: perUserLim };
     };
 
     const runPipe = async () => {
@@ -475,115 +482,122 @@ export async function searchParticipatingGroups(hda, opts = {}) {
       }
     }
     noteRows(out.rows);
-    onPart("pg_mod", out.rows);
+    onPart(partKey, out.rows);
     return out;
   };
 
   // Ramo 3: Ticket lavorati/modificati dagli operatori del gruppo (`MODIFIEDTICKET`)
-  // Quando Gruppo partecipante è l'unico filtro con ordinamento dal più recente, limita la scansione
-  // agli ultimi 180 giorni di LastChange (usa l'indice SQL ed evita timeout/lentezza su tutto lo storico).
-  const modInitialBaseF = useRecentModWindow ? { ...baseF, updFrom: daysAgoIso(180) } : baseF;
+  // Senza filtri data/stato (solo Gruppo partecipante o parola + Gruppo partecipante) con ordinamento dal più recente,
+  // limita la prima scansione a una finestra indicizzata su LastChange (180g / 365g) con fallback automatico sullo storico.
+  const modInitialBaseF = useRecentModWindow ? { ...baseF, updFrom: daysAgoIso(recentModDays) } : baseF;
   leg3P = runModifiedLeg({
     customBaseF: modInitialBaseF,
     deferForFastLegs: deferModForFastLegs,
   });
 
-  // Ramo 4: Partecipazione via conversazioni / note interne e parole nel solo Oggetto (solo prima pagina)
-  leg4P = (async () => {
-    if (more) return { rows: [], rawCount: 0, total: 0, skipped: true };
+  // Ramo 4a: Recupero veloce dei ticket emersi dalle conversazioni/note (indipendente dal fallback Oggetto)
+  convFetchP = (async () => {
+    if (more) return [];
+    const [{ allIds = [] }, convInfo] = await Promise.all([usersPromise, convScanP]);
+    const candidateTids = (convInfo && convInfo.candidateTids) || [];
+    if (!candidateTids.length) return [];
+    // Non blocca dietro a Ramo 3 quando Ramo 3 è in modalità single-user (multi-richiesta lenta):
+    // attende solo i rami veloci (Owner, Assegnato, e Ramo 3 solo se è una singola richiesta pipe/1-utente)
+    const waitPre = [leg1P.catch(() => null), leg2P.catch(() => null)];
+    if (!deferModForFastLegs && (allIds.length <= 1 || caps.modifiedByMode === "pipe")) waitPre.push(leg3P.catch(() => null));
+    await Promise.all(waitPre);
+    const missing = candidateTids.filter((id) => !knownIds.has(id)).slice(0, 80);
+    if (!missing.length) return [];
+    const batches = [];
+    for (let i = 0; i < missing.length; i += 40) batches.push(missing.slice(i, i + 40));
+    const resBatches = await pool(batches, 2, (batch) =>
+      queryIncidents(
+        [{ property: "ID", op: batch.length > 1 ? "in" : "eq", value: batch.join("|"), id: "ID" }],
+        baseF,
+        textCalib,
+        { pg: 1, st: 0, lim: batch.length },
+      ).catch((e) => {
+        if (isFatal(e)) throw e;
+        return { rows: [] };
+      }),
+    );
+    const fetched = resBatches.flatMap((res) => (res && res.rows) || []);
+    if (fetched.length) {
+      noteRows(fetched);
+      onPart("pg_conv", fetched);
+    }
+    return fetched;
+  })();
+
+  // Ramo 4b: Fallback parole nel solo Oggetto (Subject LIKE non indicizzato: parte solo dopo i rami FullText
+  // e viene saltato se i rami FullText hanno già prodotto risultati sufficienti)
+  const subTaskP = (async () => {
+    if (more || !hasText || typeof fallbackToSubject !== "function") return [];
+    await Promise.all([
+      leg1P.catch(() => null),
+      leg2P.catch(() => null),
+      convFetchP.catch(() => null),
+      leg3P.catch(() => null),
+    ]);
+    if (signal && signal.aborted) return [];
+    const skipThreshold = Math.min(size, 15);
+    if (knownIds.size >= skipThreshold) return [];
+
     const { allIds = [] } = await usersPromise;
     const allIdsSet = new Set(allIds);
     const groupIdsSet = new Set(groupIds);
-    const outRows = [];
-
-    // 4a) Parole cercate nel solo Oggetto + controllo appartenenza/conversazione
-    const subTask = (async () => {
-      if (!String(baseF.text || "").trim() || typeof fallbackToSubject !== "function") return [];
-      const subF = fallbackToSubject(baseF);
-      const subRes = await queryIncidents([], subF, calibForSearch, { pg: 1, st: 0, lim: fetchLimit });
-      const directKeep = [];
-      const needCheck = [];
-      for (const r of subRes.rows) {
-        if (!r || !r.id) continue;
-        if (
-          groupIdsSet.has(r.ownerGroupId) ||
-          groupIdsSet.has(r.assignedGroupId) ||
-          groupIdsSet.has(r.assignedId) ||
-          allIdsSet.has(r.ownerUserId) ||
-          allIdsSet.has(r.assignedId)
-        ) {
-          directKeep.push(r);
-        } else if (allIdsSet.size > 0 && needCheck.length < 80) {
-          needCheck.push(r);
-        }
+    const subF = fallbackToSubject(baseF);
+    const subRes = await queryIncidents([], subF, calibForSearch, { pg: 1, st: 0, lim: Math.min(legLimit, size) });
+    const directKeep = [];
+    const needCheck = [];
+    for (const r of subRes.rows) {
+      if (!r || !r.id || knownIds.has(r.id)) continue;
+      if (
+        groupIdsSet.has(r.ownerGroupId) ||
+        groupIdsSet.has(r.assignedGroupId) ||
+        groupIdsSet.has(r.assignedId) ||
+        allIdsSet.has(r.ownerUserId) ||
+        allIdsSet.has(r.assignedId)
+      ) {
+        directKeep.push(r);
+      } else if (allIdsSet.size > 0 && needCheck.length < 40) {
+        needCheck.push(r);
       }
-      if (needCheck.length) {
-        const hitIds = new Set();
-        const batches = [];
-        for (let i = 0; i < needCheck.length; i += 40) batches.push(needCheck.slice(i, i + 40).map((r) => r.id));
-        const convBatches = await pool(batches, 2, (batchIds) =>
-          hda.projection(
-            "TicketConversationItem",
-            [{ property: "TicketID", op: batchIds.length > 1 ? "in" : "eq", value: batchIds.join("|") }],
-            ["TicketID", "UserID"],
-            1500,
-            signal,
-          ).catch((e) => {
-            if (isFatal(e)) throw e;
-            return [];
-          }),
-        );
-        for (const conv of convBatches) {
-          for (const c of conv || []) {
-            if (c && c.TicketID && allIdsSet.has(String(c.UserID || "").trim())) hitIds.add(c.TicketID);
-          }
-        }
-        for (const r of needCheck) if (hitIds.has(r.id)) directKeep.push(r);
+    }
+    if (needCheck.length) {
+      const hitIds = new Set();
+      const conv = await hda.projection(
+        "TicketConversationItem",
+        [{ property: "TicketID", op: needCheck.length > 1 ? "in" : "eq", value: needCheck.map((r) => r.id).join("|") }],
+        ["TicketID", "UserID"],
+        1500,
+        signal,
+      ).catch((e) => {
+        if (isFatal(e)) throw e;
+        return [];
+      });
+      for (const c of conv || []) {
+        if (c && c.TicketID && allIdsSet.has(String(c.UserID || "").trim())) hitIds.add(c.TicketID);
       }
+      for (const r of needCheck) if (hitIds.has(r.id)) directKeep.push(r);
+    }
+    if (directKeep.length) {
       noteRows(directKeep);
       onPart("pg_sub", directKeep);
-      return directKeep;
-    })();
+    }
+    return directKeep;
+  })();
 
-    const [subKeep, convInfo] = await Promise.all([
-      subTask.catch((e) => {
+  const leg4P = (async () => {
+    if (more) return { rows: [], rawCount: 0, total: 0, skipped: true };
+    const [convRows, subRows] = await Promise.all([
+      convFetchP,
+      subTaskP.catch((e) => {
         if (isFatal(e)) throw e;
         return [];
       }),
-      convScanP,
     ]);
-    outRows.push(...subKeep);
-
-    const candidateTids = (convInfo && convInfo.candidateTids) || [];
-    if (candidateTids.length) {
-      // Non blocca Ramo 4 dietro a Ramo 3 quando Ramo 3 è in modalità single-user (multi-richiesta lenta):
-      // attende solo i rami veloci (Owner, Assegnato, e Ramo 3 solo se è una singola richiesta pipe/1-utente)
-      const waitPre = [leg1P.catch(() => null), leg2P.catch(() => null)];
-      if (!deferModForFastLegs && (allIds.length <= 1 || caps.modifiedByMode === "pipe")) waitPre.push(leg3P.catch(() => null));
-      await Promise.all(waitPre);
-      const missing = candidateTids.filter((id) => !knownIds.has(id)).slice(0, 80);
-      if (missing.length) {
-        const batches = [];
-        for (let i = 0; i < missing.length; i += 40) batches.push(missing.slice(i, i + 40));
-        const resBatches = await pool(batches, 2, (batch) =>
-          queryIncidents(
-            [{ property: "ID", op: batch.length > 1 ? "in" : "eq", value: batch.join("|"), id: "ID" }],
-            baseF,
-            textCalib,
-            { pg: 1, st: 0, lim: batch.length },
-          ).catch((e) => {
-            if (isFatal(e)) throw e;
-            return { rows: [] };
-          }),
-        );
-        const fetched = resBatches.flatMap((res) => (res && res.rows) || []);
-        if (fetched.length) {
-          noteRows(fetched);
-          onPart("pg_conv", fetched);
-          outRows.push(...fetched);
-        }
-      }
-    }
+    const outRows = [...(convRows || []), ...(subRows || [])];
     return { rows: outRows, rawCount: outRows.length, total: outRows.length };
   })();
 
@@ -609,11 +623,13 @@ export async function searchParticipatingGroups(hda, opts = {}) {
     if (idx < 3 && !v.skipped) paginatedLegs.push(v);
   }
 
-  // Gruppo inattivo da oltre 180 giorni: se la finestra veloce non ha trovato alcun ticket,
-  // ripete una sola volta Ramo 3 senza finestra temporale per non perdere vecchi ticket.
-  if (useRecentModWindow && byId.size === 0 && !(signal && signal.aborted)) {
+  // Fallback automatico sullo storico completo se la finestra veloce LastChange ha prodotto pochi/zero ticket:
+  // - solo Gruppo partecipante: solo se 0 risultati (gruppo inattivo da >180g)
+  // - parola + Gruppo partecipante senza date/stato: se < 10 risultati (parole rare o ticket datati)
+  const deepFallbackThreshold = isPgOnly ? 1 : Math.min(size, 10);
+  if (useRecentModWindow && byId.size < deepFallbackThreshold && !(signal && signal.aborted)) {
     try {
-      const deepMod = await runModifiedLeg({ customBaseF: baseF, deferForFastLegs: false });
+      const deepMod = await runModifiedLeg({ customBaseF: baseF, deferForFastLegs: false, partKey: "pg_mod_deep" });
       if (deepMod && !deepMod.skipped) {
         anySuccess = true;
         for (const r of deepMod.rows || []) {
@@ -630,7 +646,10 @@ export async function searchParticipatingGroups(hda, opts = {}) {
   if (!anySuccess && firstErr) throw firstErr;
 
   const merged = [...byId.values()];
-  const anyLegHasMore = paginatedLegs.some((l) => l.rawCount >= legLimit && l.total > start + legLimit);
+  const anyLegHasMore = paginatedLegs.some((l) => {
+    const cap = l.pageCap || legLimit;
+    return l.rawCount >= cap && l.total > start + cap;
+  });
   const maxLegTotal = Math.max(0, ...paginatedLegs.map((l) => l.total || 0));
   return {
     rows: merged,
