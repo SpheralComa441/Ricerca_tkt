@@ -119,6 +119,7 @@ function createTabState(id, sortPref = defaultSortPref, initialSource = "touch")
     draftFaqQ: null,
     searchAbort: null,
     kbAbort: null,
+    kbDeferred: null,
     faqAbort: null,
     arSeq: 0,
     arInflight: null,
@@ -608,6 +609,7 @@ function filtersChanged(immediate, tab = activeTab) {
       tab.searchAbort.abort();
       tab.searchAbort = null;
     }
+    tab.kbDeferred = null;
     tab.loading = true;
     renderIfActive(tab);
     searchSoon(tab);
@@ -848,6 +850,7 @@ function abortTabRequests(tab) {
   if (!tab) return;
   if (tab.searchAbort) { try { tab.searchAbort.abort(); } catch { /* */ } tab.searchAbort = null; }
   if (tab.kbAbort) { try { tab.kbAbort.abort(); } catch { /* */ } tab.kbAbort = null; }
+  tab.kbDeferred = null;
   if (tab.faqAbort) { try { tab.faqAbort.abort(); } catch { /* */ } tab.faqAbort = null; }
   tab.arSeq++;
   tab.arInflight = null;
@@ -1297,7 +1300,7 @@ function mergeRowLists(...lists) {
       const idx = byKey.get(key);
       if (idx === undefined) {
         byKey.set(key, out.length);
-        out.push({ ...r });
+        out.push(r);
         continue;
       }
       const prev = out[idx];
@@ -1335,7 +1338,7 @@ function sortUnifiedRows(rows, exactNum = "", source = activeTab.source, tab = a
   });
 }
 
-async function verifyTouchRowsAllWords(rows, f) {
+async function verifyTouchRowsAllWords(rows, f, signal) {
   if (!rows || !rows.length) return [];
   const subjWords = queryTerms(f.subject || "");
   let candidates = rows;
@@ -1358,8 +1361,9 @@ async function verifyTouchRowsAllWords(rows, f) {
     await pool(batches, 2, async (batch) => {
       let convRows;
       try {
-        convRows = await hda.projection("TicketConversationItem", [{ property: "TicketID", op: "in", value: batch.map((r) => r.id).join("|") }], ["TicketID", "Text"], CONV_CHECK_LIMIT);
+        convRows = await hda.projection("TicketConversationItem", [{ property: "TicketID", op: "in", value: batch.map((r) => r.id).join("|") }], ["TicketID", "Text"], CONV_CHECK_LIMIT, signal);
       } catch (e) {
+        if (e && (e.name === "AbortError" || e.name === "AuthError")) throw e;
         log(`verifica parole conversazione: ${e.message}`);
         batch.forEach((r) => confirmedIds.add(r.id));
         return;
@@ -1515,7 +1519,26 @@ async function search({ more = false, fresh = false, tab = activeTab, recordHist
   // NON cerca mai nelle FAQ (che hanno la propria ricerca dedicata nella scheda FAQ).
   const storicoPromise = more ? Promise.resolve(tab.storico.results) : runStorico({ fresh, tab, recordHistory: false });
   const arPromise = more ? Promise.resolve(tab.arS.results) : runAr({ fresh, tab, recordHistory: false });
-  const kbPromise = more ? Promise.resolve(tab.kbS.results) : runKb({ fresh, tab, recordHistory: false });
+  // Se l'utente è su HDA Touch e non ha scritto un codice KB, la ricerca KB parte subito dopo HDA Touch
+  // così non occupa il portale/sessione di Touch prima dei ticket (risultati e auto-switch invariati).
+  const willQueryTouch = !more && !isUnconstrained(f) && !(kbRef && !hasNarrowingFilter(f));
+  const kbQ = !more ? kbQuery(tab) : null;
+  const kbKey = kbQ ? JSON.stringify([kbQ, tab.kbS.sort, S.settings.autoWildcard !== false]) : "";
+  const kbFreshCached = !fresh && !!kbKey && kbKey === tab.kbS.key && !tab.kbS.error && Date.now() - tab.kbS.at < KB_RESULT_TTL;
+  const deferKb = willQueryTouch && !!kbQ && !kbFreshCached && tab.source !== "kb" && !kbRef;
+  let kbPromise;
+  if (more) {
+    kbPromise = Promise.resolve(tab.kbS.results);
+  } else if (deferKb) {
+    if (tab.kbAbort) { try { tab.kbAbort.abort(); } catch { /* */ } tab.kbAbort = null; }
+    tab.kbSeq++;
+    Object.assign(tab.kbS, { results: [], total: 0, page: 1, loading: false, error: null, notices: [] });
+    tab.kbDeferred = { fresh, ac };
+    kbPromise = Promise.resolve([]);
+  } else {
+    tab.kbDeferred = null;
+    kbPromise = runKb({ fresh, tab, recordHistory: false });
+  }
 
   if (!more) {
     tab.page = 1;
@@ -1600,7 +1623,7 @@ async function search({ more = false, fresh = false, tab = activeTab, recordHist
           calibForSearch,
           textCalib,
           readRawRows,
-          verifyRows: (r, cf) => verifyTouchRowsAllWords(r, checkF(cf)),
+          verifyRows: (r, cf) => verifyTouchRowsAllWords(r, checkF(cf), ac.signal),
           fallbackToSubject,
           lookups,
           caps: S.caps,
@@ -1619,7 +1642,7 @@ async function search({ more = false, fresh = false, tab = activeTab, recordHist
     } else if (more && tab.activeEffectiveFilters) {
       const res = await run(tab.activeEffectiveFilters, size, ac.signal, textCalib);
       if (ac.signal.aborted || !isLiveTab(tab)) return;
-      rows = await verifyTouchRowsAllWords(readRawRows(res.rows), checkF(f));
+      rows = await verifyTouchRowsAllWords(readRawRows(res.rows), checkF(f), ac.signal);
       total = res.total;
       touchTotal = res.total || 0;
     } else if (isUnconstrained(f) || (kbRef && !hasNarrowingFilter(f))) {
@@ -1638,12 +1661,13 @@ async function search({ more = false, fresh = false, tab = activeTab, recordHist
           fetchLimit,
           page: tab.page,
           more: false,
+          fresh: !!fresh,
           sort: sortSpec(tab),
           signal: ac.signal,
           calibForSearch,
           textCalib,
           readRawRows,
-          verifyRows: (r, cf) => verifyTouchRowsAllWords(r, checkF(cf)),
+          verifyRows: (r, cf) => verifyTouchRowsAllWords(r, checkF(cf), ac.signal),
           fallbackToSubject,
           lookups,
           caps: S.caps,
@@ -1668,27 +1692,15 @@ async function search({ more = false, fresh = false, tab = activeTab, recordHist
       const subAc = new AbortController();
       ac.signal.addEventListener("abort", () => subAc.abort(), { once: true });
       let subErr = null;
-      const subPromise = track(
-        "oggetti di Touch",
-        run(subF, fetchLimit, subAc.signal)
-          .then((r) => verifyTouchRowsAllWords(readRawRows(r.rows), subF))
-          .catch((e) => {
-            if (e.name !== "AbortError") {
-              subErr = e;
-              log(`ricerca sull'oggetto: ${e.message}`);
-            }
-            return [];
-          }),
-      );
-      subPromise.then((r) => show("sub", r));
 
+      // FullText parte per prima così non finisce in coda dietro alla scansione LIKE sull'oggetto
       const ftPromise = track(
         "messaggi di Touch",
         (async () => {
           try {
             const r = await run(f, fetchLimit, ac.signal, textCalib);
             tab.activeEffectiveFilters = f;
-            return { rows: await verifyTouchRowsAllWords(readRawRows(r.rows), checkF(f)), total: r.total, read: r.rows.length, complete: true };
+            return { rows: await verifyTouchRowsAllWords(readRawRows(r.rows), checkF(f), ac.signal), total: r.total, read: r.rows.length, complete: true };
           } catch (e) {
             if (e instanceof AuthError || e.name === "AbortError") throw e;
             log(`FullText su tutto lo storico (${e.message}): riprovo sugli ultimi 24 mesi / aperti`);
@@ -1701,7 +1713,7 @@ async function search({ more = false, fresh = false, tab = activeTab, recordHist
                   ? "La ricerca nei messaggi su tutto lo storico ha superato i 25 secondi: i messaggi sono cercati negli ultimi 24 mesi."
                   : "La ricerca nei messaggi ha superato i 25 secondi: i messaggi sono cercati nei ticket aperti.",
               );
-              return { rows: await verifyTouchRowsAllWords(readRawRows(r2.rows), checkF(f)), total: r2.total, read: r2.rows.length };
+              return { rows: await verifyTouchRowsAllWords(readRawRows(r2.rows), checkF(f), ac.signal), total: r2.total, read: r2.rows.length };
             } catch (e2) {
               if (e2 instanceof AuthError || e2.name === "AbortError") throw e2;
               log(`FullText ridotto fallito: ${e2.message}`);
@@ -1712,6 +1724,20 @@ async function search({ more = false, fresh = false, tab = activeTab, recordHist
         })(),
       );
       ftPromise.then((r) => show("ft", r.rows), () => {});
+
+      const subPromise = track(
+        "oggetti di Touch",
+        run(subF, fetchLimit, subAc.signal)
+          .then((r) => verifyTouchRowsAllWords(readRawRows(r.rows), subF, subAc.signal))
+          .catch((e) => {
+            if (e.name !== "AbortError") {
+              subErr = e;
+              log(`ricerca sull'oggetto: ${e.message}`);
+            }
+            return [];
+          }),
+      );
+      subPromise.then((r) => show("sub", r));
 
       const ftRes = await ftPromise;
       if (ftRes.complete) subAc.abort();
@@ -1734,11 +1760,26 @@ async function search({ more = false, fresh = false, tab = activeTab, recordHist
       parts.set("id", []);
       parts.set("ref", []);
       const variants = ticketIdVariants(f.text);
+      let openedId = null;
+      const foundIdRows = [];
+      const tryOpenEarly = (row) => {
+        if (openedId || !row || ac.signal.aborted || !isLiveTab(tab)) return;
+        openedId = row.id;
+        openFound(row, tab);
+      };
+      const onVariantFound = (list) => {
+        if (!list || !list.length || ac.signal.aborted || !isLiveTab(tab)) return list || [];
+        foundIdRows.push(...list);
+        show("id", [...foundIdRows]);
+        const exactPrimary = list.find((r) => r && r.source !== "ar" && String(r.id || "").toUpperCase() === tid.toUpperCase());
+        if (exactPrimary) tryOpenEarly(exactPrimary);
+        return list;
+      };
       const findOneVariant = async (v) => {
         try {
           const r = await listIncidents({ conditions: conditionsForId(v), page: 1, start: 0, limit: 5, signal: ac.signal }, tab);
           const parsed = readRawRows(r.rows);
-          if (parsed.length) return parsed;
+          if (parsed.length) return onVariantFound(parsed);
         } catch (e) {
           if (e instanceof AuthError || e.name === "AbortError") throw e;
           log(`ticket ${v} su Touch: ${e.message}`);
@@ -1747,14 +1788,14 @@ async function search({ more = false, fresh = false, tab = activeTab, recordHist
         try {
           const r2 = await listIncidents({ conditions: [{ property: "ID", value: v, op: "eq", id: "ID" }], page: 1, start: 0, limit: 5, signal: ac.signal }, tab);
           const parsed2 = readRawRows(r2.rows);
-          if (parsed2.length) return parsed2;
+          if (parsed2.length) return onVariantFound(parsed2);
         } catch (e2) {
           if (e2 instanceof AuthError || e2.name === "AbortError") throw e2;
           log(`ticket ${v} su Touch (senza dominio): ${e2.message}`);
         }
         // Fallback 2: lettura diretta dell'entità Incident (WSC/Projection → WSC/Get) senza filtri della vista elenco
         const directRow = await fetchIncidentRow(hda, v, { lookups, signal: ac.signal, log });
-        return directRow ? [directRow] : [];
+        return directRow ? onVariantFound([directRow]) : [];
       };
       const idPromise = track(
         "HDA TOUCH",
@@ -1767,14 +1808,13 @@ async function search({ more = false, fresh = false, tab = activeTab, recordHist
       refPromise.then((r) => show("ref", r));
 
       const idRows = await idPromise;
-      const arEarly = await Promise.race([arPromise, sleep(3000).then(() => null)]);
-      if (ac.signal.aborted || !isLiveTab(tab)) return;
-      const early = pickExactTicket(mergeRowLists(idRows, arEarly || []), f.text);
-      let openedId = null;
-      if (early && ticketNumber(early.id) === exactNum) {
-        openedId = early.id;
-        openFound(early, tab);
+      if (!openedId) {
+        const arEarly = await Promise.race([arPromise, sleep(3000).then(() => null)]);
+        if (ac.signal.aborted || !isLiveTab(tab)) return;
+        const early = pickExactTicket(mergeRowLists(idRows, arEarly || []), f.text);
+        if (early && ticketNumber(early.id) === exactNum) tryOpenEarly(early);
       }
+      if (ac.signal.aborted || !isLiveTab(tab)) return;
 
       const [arFound, refRows] = await Promise.all([arPromise, refPromise]);
       if (ac.signal.aborted || !isLiveTab(tab)) return;
@@ -1827,7 +1867,7 @@ async function search({ more = false, fresh = false, tab = activeTab, recordHist
         tab.notices.push("La ricerca su tutto lo storico ha superato i 25 secondi: mostro i ticket aperti. Aggiungi un filtro più specifico per includere i chiusi.");
       }
       if (ac.signal.aborted || !isLiveTab(tab)) return;
-      const found = await verifyTouchRowsAllWords(readRawRows(res.rows), f);
+      const found = await verifyTouchRowsAllWords(readRawRows(res.rows), f, ac.signal);
       show("touch", found);
       if (ac.signal.aborted || !isLiveTab(tab)) return;
       rows = sortUnifiedRows(found, "", "touch", tab);
@@ -1872,7 +1912,12 @@ async function search({ more = false, fresh = false, tab = activeTab, recordHist
   } finally {
     if (tab.searchAbort === ac) {
       tab.loading = false;
+      const defKb = tab.kbDeferred && tab.kbDeferred.ac === ac ? tab.kbDeferred : null;
+      if (defKb) tab.kbDeferred = null;
       if (isLiveTab(tab)) {
+        if (defKb && !ac.signal.aborted && !(tab.error instanceof AuthError)) {
+          runKb({ fresh: defKb.fresh, tab, recordHistory: false });
+        }
         autoPickSource(tab);
         renderIfActive(tab);
       }
@@ -1909,7 +1954,7 @@ async function scanTouchRest() {
       if (!live()) return;
       if (!res.rows.length) { scan.total = scan.examined; break; }
       checkReader(res.rows);
-      const ok = await verifyTouchRowsAllWords(res.rows.map((r) => rowReader.read(r)), scan.filters);
+      const ok = await verifyTouchRowsAllWords(res.rows.map((r) => rowReader.read(r)), scan.filters, ac.signal);
       if (!live()) return;
       scan.examined += res.rows.length;
       scan.total = Math.max(res.total || 0, scan.examined);
@@ -2304,6 +2349,7 @@ const KB_RESULT_TTL = 2 * 60 * 1000;
 
 async function runKb({ more = false, fresh = false, tab = activeTab, recordHistory = false } = {}) {
   if (!isLiveTab(tab)) return [];
+  tab.kbDeferred = null;
   const st = tab.kbS;
   if (!kb) return [];
   const q = kbQuery(tab);
@@ -2451,7 +2497,7 @@ async function runFaq({ fresh = false, tab = activeTab, recordHistory = false } 
   Object.assign(st, { loading: true, error: null, notices: [], loadedOnce: true });
   renderIfActive(tab);
   try {
-    const res = await faq.search({ filters: f, sort: st.sort, limit: 200, signal: ac.signal });
+    const res = await faq.search({ filters: f, sort: st.sort, limit: 200, force: fresh, signal: ac.signal });
     if (my !== tab.faqSeq || ac.signal.aborted || !isLiveTab(tab)) return [];
     st.results = res.rows || [];
     st.total = Math.max(res.total || 0, st.results.length);
@@ -2726,6 +2772,10 @@ function pickSource(src) {
   if (activeTab.resultsTextDirty) {
     activeTab.resultsTextDirty = false;
     search({ tab: activeTab });
+  } else if (src === "kb" && activeTab.kbDeferred) {
+    const def = activeTab.kbDeferred;
+    activeTab.kbDeferred = null;
+    runKb({ fresh: def.fresh, tab: activeTab, recordHistory: false });
   }
   // Prima visita alla scheda FAQ: carica automaticamente le FAQ di Touch (1 richiesta rapida)
   if (src === "faq" && !S.faqS.loadedOnce && S.connected !== false) {
@@ -4375,7 +4425,7 @@ function renderUpdateChrome() {
   const hasUpd = !!(lc && lc.status === "update_available");
 
   if (verEl) {
-    const curVer = (st && st.currentVersion) || (inExtension ? chrome.runtime.getManifest().version : "5.4.1");
+    const curVer = (st && st.currentVersion) || (inExtension ? chrome.runtime.getManifest().version : "5.4.2");
     verEl.textContent = hasUpd ? `↑ ${lc.remoteVersion}` : `v${curVer}`;
   }
   if (updBtn) updBtn.classList.toggle("has-update", hasUpd);

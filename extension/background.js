@@ -142,17 +142,39 @@ async function arTab() {
   return tabs[0] || null;
 }
 
+const proxyTabs = new Map(); // reqId → tabId
+
 async function proxyFetch(req) {
   const tab = await touchTab();
   if (!tab) return { error: "no-tab" };
+  const reqId = req && req.reqId ? String(req.reqId) : "";
+  if (reqId) proxyTabs.set(reqId, tab.id);
   const send = () => chrome.tabs.sendMessage(tab.id, { type: "hda-fetch", req });
   try {
-    return await send();
-  } catch {
-    // scheda aperta prima dell'installazione: si inietta il ponte e si riprova
-    await chrome.scripting.executeScript({ target: { tabId: tab.id }, files: ["content/bridge.js"] });
-    return await send();
+    try {
+      return await send();
+    } catch {
+      // scheda aperta prima dell'installazione: si inietta il ponte e si riprova
+      await chrome.scripting.executeScript({ target: { tabId: tab.id }, files: ["content/bridge.js"] });
+      return await send();
+    }
+  } finally {
+    if (reqId) proxyTabs.delete(reqId);
   }
+}
+
+async function abortProxyFetch(reqId) {
+  const id = String(reqId || "");
+  if (!id) return { ok: false };
+  const tabId = proxyTabs.get(id);
+  if (tabId != null) {
+    proxyTabs.delete(id);
+    await chrome.tabs.sendMessage(tabId, { type: "hda-abort", reqId: id }).catch(() => {});
+    return { ok: true };
+  }
+  const tab = await touchTab();
+  if (tab) await chrome.tabs.sendMessage(tab.id, { type: "hda-abort", reqId: id }).catch(() => {});
+  return { ok: true };
 }
 
 function readArVarsInMainWorld() {
@@ -302,6 +324,10 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (!msg) return;
   if (msg.type === "hda-proxy") {
     proxyFetch(msg.req).then(sendResponse, (e) => sendResponse({ error: String(e && e.message) }));
+    return true;
+  }
+  if (msg.type === "hda-abort") {
+    abortProxyFetch(msg.reqId).then(sendResponse, () => sendResponse({ ok: false }));
     return true;
   }
   if (msg.type === "ar-proxy") {

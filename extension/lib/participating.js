@@ -33,6 +33,7 @@ export async function searchParticipatingGroups(hda, opts = {}) {
     fetchLimit = 50,
     page = 1,
     more = false,
+    fresh = false,
     sort = [],
     signal,
     calibForSearch = {},
@@ -111,7 +112,7 @@ export async function searchParticipatingGroups(hda, opts = {}) {
   }
 
   const usersPromise = lookups && typeof lookups.usersOfGroups === "function"
-    ? lookups.usersOfGroups(groupIds, { currentUserId: hda.currentUserId || "", defaultGroupId: caps.defaultGroupId || "", signal }).catch((e) => {
+    ? lookups.usersOfGroups(groupIds, { currentUserId: hda.currentUserId || "", defaultGroupId: caps.defaultGroupId || "", signal, force: !!fresh }).catch((e) => {
         if (isFatal(e)) throw e;
         return { allIds: [], activeIds: [] };
       })
@@ -331,15 +332,21 @@ export async function searchParticipatingGroups(hda, opts = {}) {
       }
       if (needCheck.length) {
         const hitIds = new Set();
-        for (let i = 0; i < needCheck.length; i += 40) {
-          const batchIds = needCheck.slice(i, i + 40).map((r) => r.id);
-          const conv = await hda.projection(
+        const batches = [];
+        for (let i = 0; i < needCheck.length; i += 40) batches.push(needCheck.slice(i, i + 40).map((r) => r.id));
+        const convBatches = await pool(batches, 2, (batchIds) =>
+          hda.projection(
             "TicketConversationItem",
             [{ property: "TicketID", op: batchIds.length > 1 ? "in" : "eq", value: batchIds.join("|") }],
             ["TicketID", "UserID"],
             1500,
             signal,
-          ).catch(() => []);
+          ).catch((e) => {
+            if (isFatal(e)) throw e;
+            return [];
+          }),
+        );
+        for (const conv of convBatches) {
           for (const c of conv || []) {
             if (c && c.TicketID && allIdsSet.has(String(c.UserID || "").trim())) hitIds.add(c.TicketID);
           }
@@ -416,10 +423,10 @@ export async function searchParticipatingGroups(hda, opts = {}) {
       }
       const missing = candidateTids.filter((id) => !known.has(id)).slice(0, 80);
       if (missing.length) {
-        const fetched = [];
-        for (let i = 0; i < missing.length; i += 40) {
-          const batch = missing.slice(i, i + 40);
-          const res = await queryIncidents(
+        const batches = [];
+        for (let i = 0; i < missing.length; i += 40) batches.push(missing.slice(i, i + 40));
+        const resBatches = await pool(batches, 2, (batch) =>
+          queryIncidents(
             [{ property: "ID", op: batch.length > 1 ? "in" : "eq", value: batch.join("|"), id: "ID" }],
             baseF,
             textCalib,
@@ -427,9 +434,9 @@ export async function searchParticipatingGroups(hda, opts = {}) {
           ).catch((e) => {
             if (isFatal(e)) throw e;
             return { rows: [] };
-          });
-          fetched.push(...(res.rows || []));
-        }
+          }),
+        );
+        const fetched = resBatches.flatMap((res) => (res && res.rows) || []);
         if (fetched.length) {
           onPart("pg_conv", fetched);
           outRows.push(...fetched);

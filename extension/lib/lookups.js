@@ -343,67 +343,96 @@ export function makeLookups(hda, { kvGet, kvSet, log = () => {} }) {
     return [...found.map((r) => lists.accounts.get(String(r.ID))), ...local].filter((x) => x && !ids.has(x.id) && ids.add(x.id)).slice(0, 30);
   }
 
-  async function usersOfGroups(groupIds, { currentUserId = "", defaultGroupId = "", signal } = {}) {
+  const GROUP_USERS_TTL = 15 * 60 * 1000;
+  const groupUsersCache = new Map(); // cacheKey → { at, ids }
+
+  async function usersOfGroups(groupIds, { currentUserId = "", defaultGroupId = "", signal, force = false } = {}) {
     const want = [...new Set((groupIds || []).map((g) => String((g && typeof g === "object" ? g.id : g) || "").trim()).filter(Boolean))];
     if (!want.length) return { allIds: [], activeIds: [] };
+    const cacheKey = [...want].sort().join("|");
+    const cached = !force ? groupUsersCache.get(cacheKey) : null;
     const directHits = new Set();
 
-    if (typeof hda.projection === "function") {
-      try {
-        const cond = want.length > 1
-          ? [{ property: "DefaultUserGroupID", op: "in", value: want.join("|") }]
-          : [{ property: "DefaultUserGroupID", op: "eq", value: want[0] }];
-        let defRows = null;
+    if (cached && Date.now() - cached.at < GROUP_USERS_TTL) {
+      for (const uid of cached.ids) directHits.add(uid);
+    } else if (typeof hda.projection === "function") {
+      let fetchedOk = false;
+      const defTask = (async () => {
         try {
-          defRows = await hda.projection("User", cond, ["ID", "FullName", "Active", "DefaultUserGroupID"], 2000, signal);
-        } catch (e) {
-          if (e && (e.name === "AbortError" || e.name === "AuthError")) throw e;
-          if (want.length > 1) {
-            const per = await Promise.all(
-              want.map((gid) => hda.projection("User", [{ property: "DefaultUserGroupID", op: "eq", value: gid }], ["ID", "FullName", "Active", "DefaultUserGroupID"], 1000, signal).catch(() => [])),
-            );
-            defRows = per.flat();
+          const cond = want.length > 1
+            ? [{ property: "DefaultUserGroupID", op: "in", value: want.join("|") }]
+            : [{ property: "DefaultUserGroupID", op: "eq", value: want[0] }];
+          let defRows = null;
+          try {
+            defRows = await hda.projection("User", cond, ["ID", "FullName", "Active", "DefaultUserGroupID"], 2000, signal);
+            fetchedOk = true;
+          } catch (e) {
+            if (e && (e.name === "AbortError" || e.name === "AuthError")) throw e;
+            if (want.length > 1) {
+              const per = await Promise.all(
+                want.map((gid) =>
+                  hda
+                    .projection("User", [{ property: "DefaultUserGroupID", op: "eq", value: gid }], ["ID", "FullName", "Active", "DefaultUserGroupID"], 1000, signal)
+                    .then((rows) => {
+                      fetchedOk = true;
+                      return rows;
+                    })
+                    .catch(() => []),
+                ),
+              );
+              defRows = per.flat();
+            }
           }
-        }
-        if (Array.isArray(defRows)) {
-          for (const r of defRows) {
-            const uid = String((r && r.ID) || "").trim();
-            if (uid && !/^G\d/i.test(uid)) directHits.add(uid);
-            const defG = String(r.DefaultUserGroupID || "").trim();
-            add("users", r.ID, r.FullName || r.ID, { inactive: r.Active === false, defaultGroupId: defG });
-            if (defG) addUserGroup(r.ID, defG);
-          }
-        }
-      } catch (e) {
-        if (e && (e.name === "AbortError" || e.name === "AuthError")) throw e;
-        log(`operatori del gruppo (DefaultUserGroupID): ${e.message}`);
-      }
-
-      if (relUserGroupOk !== false) {
-        try {
-          const relCond = want.length === 1
-            ? [{ property: "Relations.UserGroup.ID", op: "eq", value: want[0] }]
-            : [{ property: "Relations.UserGroup.ID", op: "in", value: want.join("|") }];
-          const relRows = await hda.projection("User", relCond, ["ID", "FullName", "Active", "DefaultUserGroupID"], 2000, signal);
-          relUserGroupOk = true;
-          if (Array.isArray(relRows)) {
-            for (const r of relRows) {
+          if (Array.isArray(defRows)) {
+            for (const r of defRows) {
               const uid = String((r && r.ID) || "").trim();
               if (uid && !/^G\d/i.test(uid)) directHits.add(uid);
               const defG = String(r.DefaultUserGroupID || "").trim();
-              add("users", r.ID, r.FullName || r.ID, {
-                inactive: r.Active === false,
-                defaultGroupId: defG,
-                groups: want.length === 1 ? [want[0]] : [],
-              });
-              if (want.length === 1) addUserGroup(r.ID, want[0]);
+              add("users", r.ID, r.FullName || r.ID, { inactive: r.Active === false, defaultGroupId: defG });
+              if (defG) addUserGroup(r.ID, defG);
             }
           }
         } catch (e) {
           if (e && (e.name === "AbortError" || e.name === "AuthError")) throw e;
-          relUserGroupOk = false;
-          log(`relazione gruppi utente: ${e.message}`);
+          log(`operatori del gruppo (DefaultUserGroupID): ${e.message}`);
         }
+      })();
+
+      const relTask = relUserGroupOk !== false
+        ? (async () => {
+            try {
+              const relCond = want.length === 1
+                ? [{ property: "Relations.UserGroup.ID", op: "eq", value: want[0] }]
+                : [{ property: "Relations.UserGroup.ID", op: "in", value: want.join("|") }];
+              const relRows = await hda.projection("User", relCond, ["ID", "FullName", "Active", "DefaultUserGroupID"], 2000, signal);
+              relUserGroupOk = true;
+              fetchedOk = true;
+              if (Array.isArray(relRows)) {
+                for (const r of relRows) {
+                  const uid = String((r && r.ID) || "").trim();
+                  if (uid && !/^G\d/i.test(uid)) directHits.add(uid);
+                  const defG = String(r.DefaultUserGroupID || "").trim();
+                  add("users", r.ID, r.FullName || r.ID, {
+                    inactive: r.Active === false,
+                    defaultGroupId: defG,
+                    groups: want.length === 1 ? [want[0]] : [],
+                  });
+                  if (want.length === 1) addUserGroup(r.ID, want[0]);
+                }
+              }
+            } catch (e) {
+              if (e && (e.name === "AbortError" || e.name === "AuthError")) throw e;
+              relUserGroupOk = false;
+              log(`relazione gruppi utente: ${e.message}`);
+            }
+          })()
+        : Promise.resolve();
+
+      await Promise.all([defTask, relTask]);
+      if (fetchedOk) {
+        groupUsersCache.delete(cacheKey);
+        groupUsersCache.set(cacheKey, { at: Date.now(), ids: [...directHits] });
+        while (groupUsersCache.size > 60) groupUsersCache.delete(groupUsersCache.keys().next().value);
       }
     }
 

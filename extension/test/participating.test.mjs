@@ -423,5 +423,72 @@ test("searchParticipatingGroups: se il portale rifiuta la colonna di ordinamento
   assert.ok(sortsTried.some((s) => s.length === 0));
 });
 
+test("lookups.usersOfGroups: riusa la cache in memoria per lo stesso gruppo e aggiorna con force: true", async () => {
+  const kv = memKv();
+  let calls = 0;
+  const hda = {
+    async projection(ent, conds) {
+      assert.equal(ent, "User");
+      calls++;
+      const p = conds[0] && conds[0].property;
+      if (p === "DefaultUserGroupID") return [{ ID: "U1", FullName: "Laura Verdi", Active: true, DefaultUserGroupID: "G100" }];
+      if (p === "Relations.UserGroup.ID") return [{ ID: "U2", FullName: "Marco Sec", Active: true, DefaultUserGroupID: "G999" }];
+      return [];
+    },
+  };
+  const lookups = makeLookups(hda, kv);
+  const r1 = await lookups.usersOfGroups(["G100"]);
+  assert.deepEqual(r1.allIds, ["U1", "U2"]);
+  assert.equal(calls, 2);
 
+  // Seconda chiamata sullo stesso gruppo: 0 nuove chiamate di rete
+  const r2 = await lookups.usersOfGroups(["G100"]);
+  assert.deepEqual(r2.allIds, ["U1", "U2"]);
+  assert.equal(calls, 2, "nessuna chiamata di rete entro il TTL della cache");
 
+  // Con force: true aggiorna dal portale
+  const r3 = await lookups.usersOfGroups(["G100"], { force: true });
+  assert.deepEqual(r3.allIds, ["U1", "U2"]);
+  assert.equal(calls, 4, "force: true ricarica gli operatori dal portale");
+});
+
+test("searchParticipatingGroups: recupera in parallelo più batch da 40 ID dalle conversazioni senza perdere risultati", async () => {
+  const rowReader = makeRowReader(null);
+  const kv = memKv();
+  const tickets = {};
+  const convRows = [];
+  for (let i = 1; i <= 55; i++) {
+    const id = `${7000 + i}Z`;
+    tickets[id] = { c23: id, c45: `Ticket conv ${i}`, c37: "G300", c8: "G300", c9: "U9", c38: "U9" };
+    convRows.push({ TicketID: id });
+  }
+  const idBatchSizes = [];
+  const hda = {
+    async projection(ent) {
+      if (ent === "User") return [{ ID: "U1", FullName: "Laura", Active: true, DefaultUserGroupID: "G100" }];
+      if (ent === "TicketConversationItem") return convRows;
+      return [];
+    },
+    async listData(_col, { conditions = [] }) {
+      const idC = conditions.find((c) => c.property === "ID");
+      if (idC) {
+        const ids = idC.value.split("|");
+        idBatchSizes.push(ids.length);
+        return { rows: ids.map((id) => tickets[id]).filter(Boolean), total: ids.length };
+      }
+      return { rows: [], total: 0 };
+    },
+  };
+  const lookups = makeLookups(hda, kv);
+  const res = await searchParticipatingGroups(hda, {
+    filters: { ...emptyFilters(), participatingGroups: [{ id: "G100", label: "Paghe" }] },
+    size: 50,
+    fetchLimit: 50,
+    readRawRows: (rows) => rows.map((r) => rowReader.read(r)),
+    verifyRows: async (rows) => rows,
+    lookups,
+    caps: {},
+  });
+  assert.equal(res.rows.length, 55);
+  assert.deepEqual(idBatchSizes.sort((a, b) => b - a), [40, 15]);
+});

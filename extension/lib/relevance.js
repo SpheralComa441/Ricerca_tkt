@@ -250,10 +250,10 @@ export function scoreRow(row, termsOrQuery) {
  * per riga e ricerca: riordinare lo stesso elenco non ricalcola.
  */
 const SCORES = new WeakMap();
-export function rowScore(row, query) {
+export function rowScore(row, query, parsedTerms = null) {
   const hit = SCORES.get(row);
   if (hit && hit.q === query) return hit.s;
-  const s = scoreRow(row, query);
+  const s = scoreRow(row, parsedTerms || query);
   SCORES.set(row, { q: query, s });
   return s;
 }
@@ -262,7 +262,10 @@ export function sortByRelevance(rows, query) {
   const terms = searchTerms(query);
   if (!terms.length) return rows;
   const t = (r) => (r.date instanceof Date ? r.date.getTime() : 0);
-  return [...rows].sort((a, b) => rowScore(b, query) - rowScore(a, query) || t(b) - t(a));
+  return [...rows]
+    .map((r) => ({ r, s: rowScore(r, query, terms), t: t(r) }))
+    .sort((a, b) => b.s - a.s || b.t - a.t)
+    .map((x) => x.r);
 }
 
 /**

@@ -729,15 +729,47 @@ test("transport: 'errore durante il caricamento dei dati' dopo che la strada ha 
   assert.equal(proxied, 0);
 });
 
-test("transport: una richiesta dalla scheda di Touch si può annullare (non si aspetta la risposta)", async () => {
+test("transport: una richiesta dalla scheda di Touch si può annullare (invia hda-abort con reqId e non aspetta la risposta)", async () => {
   let release;
   const slow = new Promise((r) => (release = r));
-  const t = makeTransport({ base: "https://x/HDAPortal", mode: "proxy", fetch: fakeFetch(() => ({ body: OK })), sendMessage: () => slow.then(() => ({ status: 200, contentType: "application/json", text: OK })) });
+  const sent = [];
+  const t = makeTransport({
+    base: "https://x/HDAPortal",
+    mode: "proxy",
+    fetch: fakeFetch(() => ({ body: OK })),
+    sendMessage: (m) => {
+      sent.push(m);
+      if (m.type === "hda-abort") return Promise.resolve({ ok: true });
+      return slow.then(() => ({ status: 200, contentType: "application/json", text: OK }));
+    },
+  });
   const ac = new AbortController();
   const p = t.request({ path: "/WSCView/ListData/Incidents", method: "POST", body: "a=1", expect: "json", signal: ac.signal });
   ac.abort();
   await assert.rejects(p, (e) => e.name === "AbortError");
   release();
+  const proxyMsg = sent.find((m) => m.type === "hda-proxy");
+  const abortMsg = sent.find((m) => m.type === "hda-abort");
+  assert.ok(proxyMsg && proxyMsg.req && proxyMsg.req.reqId, "hda-proxy include reqId");
+  assert.deepEqual(abortMsg, { type: "hda-abort", reqId: proxyMsg.req.reqId }, "hda-abort notifica lo stesso reqId");
+
+  // Risposta { aborted: true } dal ponte → AbortError senza inviare abort su richiesta completata
+  const sentOk = [];
+  const t2 = makeTransport({
+    base: "https://x/HDAPortal",
+    mode: "proxy",
+    fetch: fakeFetch(() => ({ body: OK })),
+    sendMessage: async (m) => {
+      sentOk.push(m);
+      return m.req && m.req.path === "/aborted" ? { aborted: true } : { status: 200, contentType: "application/json", text: OK };
+    },
+  });
+  const acOk = new AbortController();
+  await t2.request({ path: "/ok", expect: "json", signal: acOk.signal });
+  acOk.abort(); // annullato dopo il completamento: non deve inviare hda-abort
+  assert.equal(sentOk.some((m) => m.type === "hda-abort"), false);
+  await assert.rejects(t2.request({ path: "/aborted", expect: "json" }), (e) => e.name === "AbortError");
+
   // abortable: senza segnale resta la promessa; già annullato → rifiuta subito; risultato normale passa
   assert.equal(await abortable(Promise.resolve(7)), 7);
   assert.equal(await abortable(Promise.resolve(8), new AbortController().signal), 8);

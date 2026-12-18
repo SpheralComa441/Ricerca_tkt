@@ -148,3 +148,36 @@ test("faq touch: HTMLPreview con HTML escapato (&lt;p&gt;) e client makeFaq con 
   assert.equal(res.rows.length, 1);
   assert.equal(res.rows[0].faqId, "7001");
 });
+
+test("faq touch: cache del pool in memoria scaldata dal caricamento iniziale e aggiornata con force: true", async () => {
+  let listCalls = 0;
+  const rowsData = [
+    rawFaqRow({ c6: 8001, c1: "FAQ8001", c9: "Calcolo TFR prima assunzione", c0: "Dettaglio istituti TFR" }),
+    rawFaqRow({ c6: 8002, c1: "FAQ8002", c9: "Tracciato SEPA Unicredit", c0: "Adeguamento file pain SEPA" }),
+  ];
+  const fakeHda = {
+    async listData() {
+      listCalls++;
+      return { rows: rowsData, total: rowsData.length };
+    },
+    async projection() { return []; },
+  };
+  const faq = makeFaq({ hda: fakeHda });
+
+  // Caricamento iniziale completo (senza query): 1 richiesta che scalda la cache del pool
+  const init = await faq.search({ filters: emptyFaqFilters(), limit: 200 });
+  assert.equal(init.rows.length, 2);
+  assert.equal(listCalls, 1);
+
+  // Due ricerche combinate con parole diverse: 0 nuove chiamate ListData/Faqs
+  const r1 = await faq.search({ filters: { ...emptyFaqFilters(), query: "TFR" } });
+  assert.deepEqual(r1.rows.map((r) => r.faqId), ["8001"]);
+  const r2 = await faq.search({ filters: { ...emptyFaqFilters(), query: "SEPA" } });
+  assert.deepEqual(r2.rows.map((r) => r.faqId), ["8002"]);
+  assert.equal(listCalls, 1, "le ricerche combinate riusano il pool in cache");
+
+  // force: true (pulsante Aggiorna) rilegge sempre dal portale
+  const r3 = await faq.search({ filters: { ...emptyFaqFilters(), query: "SEPA" }, force: true });
+  assert.deepEqual(r3.rows.map((r) => r.faqId), ["8002"]);
+  assert.equal(listCalls, 2, "force: true forza la rilettura dal portale");
+});

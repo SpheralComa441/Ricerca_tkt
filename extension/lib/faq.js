@@ -424,8 +424,32 @@ export function makeFaq({ hda, log = () => {} } = {}) {
     return (rawRows || []).map((r) => reader.read(r)).filter(Boolean);
   }
 
+  const FAQ_POOL_TTL = 2 * 60 * 1000;
+  const poolCache = new Map(); // JSON(conds) → { at, rows, total }
+
+  function putPoolCache(key, entry) {
+    poolCache.delete(key);
+    poolCache.set(key, { ...entry, at: Date.now() });
+    while (poolCache.size > 10) poolCache.delete(poolCache.keys().next().value);
+  }
+
+  function getPoolCache(key) {
+    const hit = poolCache.get(key);
+    if (!hit) return null;
+    if (Date.now() - hit.at > FAQ_POOL_TTL) {
+      poolCache.delete(key);
+      return null;
+    }
+    return hit;
+  }
+
   /** Legge tutte le pagine fino a maxRows (con ~168 FAQ totali basta 1 sola richiesta). */
-  async function fetchPool(conditions, sort, { maxRows = 600, pageSize = 200, signal } = {}) {
+  async function fetchPool(conditions, sort, { maxRows = 600, pageSize = 200, force = false, signal } = {}) {
+    const key = JSON.stringify(conditions || []);
+    if (!force) {
+      const hit = getPoolCache(key);
+      if (hit) return { rows: hit.rows, total: hit.total, cached: true };
+    }
     const out = [];
     let total = 0;
     const sSpec = sortSpec(sort);
@@ -437,7 +461,9 @@ export function makeFaq({ hda, log = () => {} } = {}) {
       out.push(...batch);
       if (!batch.length || out.length >= total || batch.length < pageSize) break;
     }
-    return { rows: out, total: Math.max(total, out.length) };
+    const entry = { rows: out, total: Math.max(total, out.length) };
+    putPoolCache(key, entry);
+    return entry;
   }
 
   /** Prova a leggere il testo completo delle risposte via Projection (per non perdere testo oltre i 500 caratteri). */
@@ -474,24 +500,34 @@ export function makeFaq({ hda, log = () => {} } = {}) {
    *    con più parole, singolare/plurale e ordinamento per attinenza (controllando anche
    *    le risposte lunghe oltre i 500 caratteri).
    */
-  async function search({ filters = null, sort = { key: "relevance", dir: "DESC" }, page = 1, limit = 200, signal } = {}, info = {}) {
+  async function search({ filters = null, sort = { key: "relevance", dir: "DESC" }, page = 1, limit = 200, force = false, signal } = {}, info = {}) {
     const f = { ...emptyFaqFilters(), ...(filters || {}) };
     const q = String(f.query || "").trim();
     const conds = buildFaqConditions(f, { includeSeparateText: true });
     info.conditions = conds;
 
+    if (force) {
+      poolCache.clear();
+      fullAnswers.clear();
+    }
+
     if (!q) {
       const res = await hda.listData("Faqs", { conditions: conds, page, start: (page - 1) * limit, limit, sort: sortSpec(sort), signal });
       let rows = readRows(res.rows);
+      const total = Math.max(Number(res.total) || 0, rows.length);
+      // Se la prima pagina contiene l'intero elenco per questi filtri, scalda la cache del pool per ricerche combinate istantanee
+      if (page === 1 && rows.length < limit && rows.length >= (Number(res.total) || 0)) {
+        putPoolCache(JSON.stringify(conds), { rows, total });
+      }
       // Se ci sono parole in Domanda o Risposta separata, ordina per attinenza se richiesto
       const sepQuery = [f.question, f.answer].filter(Boolean).join(" ").trim();
       if (sepQuery && sort && sort.key === "relevance") rows = filterAndRankFaqs(rows, "", { sort: { key: "date", dir: "DESC" } });
       log(`FAQ Touch: ${rows.length} di ${res.total} FAQ`);
-      return { rows, total: Math.max(res.total || 0, rows.length) };
+      return { rows, total };
     }
 
-    // Ricerca combinata: prendiamo tutte le FAQ compatibili coi filtri di Touch (es. 168 totali → 1 richiesta)
-    const poolRes = await fetchPool(conds, { key: "date", dir: "DESC" }, { maxRows: 600, pageSize: 200, signal });
+    // Ricerca combinata: prendiamo tutte le FAQ compatibili coi filtri di Touch (es. 168 totali → 1 richiesta, poi in cache)
+    const poolRes = await fetchPool(conds, { key: "date", dir: "DESC" }, { maxRows: 600, pageSize: 200, force, signal });
     const rows = poolRes.rows;
 
     // Arricchiamo le risposte troncate a 500 caratteri (via Projection oppure controllo server su Answer)
@@ -515,7 +551,7 @@ export function makeFaq({ hda, log = () => {} } = {}) {
     }
 
     const ranked = filterAndRankFaqs(rows, q, { sort, deepMatchedIds });
-    log(`FAQ Touch (combinata «${q}»): ${ranked.length} su ${rows.length} FAQ`);
+    log(`FAQ Touch (combinata «${q}»): ${ranked.length} su ${rows.length} FAQ${poolRes.cached ? " (cache)" : ""}`);
     return { rows: ranked, total: ranked.length, scannedTotal: poolRes.total };
   }
 

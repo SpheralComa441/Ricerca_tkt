@@ -97,11 +97,35 @@ export function makeTransport(opts = {}) {
     return { status: res.status, url: res.url, redirected: res.redirected, contentType: res.headers.get("content-type") || "", bytes };
   }
 
+  const proxyClientId = Math.random().toString(36).slice(2, 8);
+  let proxyReqSeq = 0;
+
   async function viaProxy(req) {
     if (!inExtension() && !opts.sendMessage) throw new AuthError();
-    // la scheda di Touch completa comunque la sua richiesta, ma chi l'ha chiesta smette di aspettarla
-    const out = await abortable(sendMessage({ type: "hda-proxy", req: { path: req.path, method: req.method, body: req.body, binary: !!req.binary } }), req.signal);
+    if (req.signal && req.signal.aborted) throw abortError();
+    const reqId = `${proxyClientId}-${++proxyReqSeq}`;
+    let onAbort = null;
+    if (req.signal) {
+      onAbort = () => {
+        try {
+          Promise.resolve(sendMessage({ type: "hda-abort", reqId })).catch(() => {});
+        } catch {
+          /* */
+        }
+      };
+      req.signal.addEventListener("abort", onAbort, { once: true });
+    }
+    let out;
+    try {
+      out = await abortable(
+        sendMessage({ type: "hda-proxy", req: { reqId, path: req.path, method: req.method, body: req.body, binary: !!req.binary } }),
+        req.signal,
+      );
+    } finally {
+      if (req.signal && onAbort) req.signal.removeEventListener("abort", onAbort);
+    }
     if (!out || out.error === "no-tab") throw new AuthError("Nessuna scheda HDA TOUCH aperta: aprila, accedi e riprova.");
+    if (out.aborted) throw abortError();
     if (out.error) throw new HdaError(out.error);
     if (req.binary) {
       return {
