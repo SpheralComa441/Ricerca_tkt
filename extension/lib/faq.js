@@ -13,11 +13,12 @@
 //  - una casella combinata che cerca in Domanda + Risposta (più parole, singolare/plurale, attinenza);
 //  - le due caselle separate Domanda e Risposta come nel cruscotto di Touch, più tutti i filtri di Touch.
 
-import { parseMsDate, queryTerms } from "./util.js";
+import { parseMsDate, queryTerms, pool } from "./util.js";
 import { htmlToText, cleanText, isProbablyHtml, unescapeIfEscapedHtml } from "./richtext.js";
 import { matchesAllTerms, sortByRelevance, searchTerms } from "./relevance.js";
 import { normalizePreviewAttachment } from "./hda.js";
 import { formatTouchMsDate } from "./kb.js";
+import { abortable } from "./transport.js";
 
 /** Mappa colonne di riserva verificata da WSCView/List?Entity=Faqs. */
 export const FAQ_FALLBACK_MAPPING = {
@@ -227,6 +228,9 @@ export function makeFaqRowReader(mapping = null) {
       source: "faq",
       subject: qRaw || (code ? `FAQ ${code}` : `FAQ #${faqId}`),
       problem: answerText,
+      // lunghezza della risposta così come arriva dall'elenco (Touch la taglia a 500 caratteri): il testo pulito
+      // (senza tag HTML, a capo e entità) può essere molto più corto anche quando la risposta è troncata
+      answerRawLen: ansRaw.length,
       date: created || pub,
       lastChange: created || pub,
       publishDate: pub,
@@ -378,8 +382,12 @@ export function makeFaq({ hda, log = () => {} } = {}) {
   let reader = makeFaqRowReader(null);
   let statuses = Object.values(FAQ_STATUSES);
   let metaLoaded = false;
-  let projectionWorks = null; // null = non provato, true/false = esito
+  let projectionWorks = null; // null = non provato (o da riprovare), true = funziona, false = rifiutata dal portale
   const fullAnswers = new Map(); // faqId → testo completo della risposta (se Projection è disponibile)
+  // Projection delle risposte complete in corso, condivisa tra le ricerche ({ key, gen, promise }): mentre
+  // l'operatore affina la parola, la ricerca annullata non butta via la stessa richiesta della successiva
+  let answersInflight = null;
+  let answersGen = 0; // cresce a ogni Aggiorna (force): una Projection partita prima non riempie più la mappa
 
   async function loadConfig() {
     try {
@@ -466,31 +474,109 @@ export function makeFaq({ hda, log = () => {} } = {}) {
     return entry;
   }
 
-  /** Prova a leggere il testo completo delle risposte via Projection (per non perdere testo oltre i 500 caratteri). */
-  async function enrichFullAnswers(rows, signal) {
-    if (projectionWorks === false || !hda || typeof hda.projection !== "function") return;
-    const missing = rows.filter((r) => r.faqId && !fullAnswers.has(r.faqId) && String(r.problem || "").length >= 480);
-    if (!missing.length) {
-      for (const r of rows) if (fullAnswers.has(r.faqId)) r.fullAnswer = fullAnswers.get(r.faqId);
-      return;
-    }
-    try {
-      const ids = missing.slice(0, 250).map((r) => r.faqId);
-      const res = await hda.projection("Faq", [{ property: "ID", op: "in", value: ids.join("|") }], ["ID", "Answer"], 300, signal);
-      projectionWorks = true;
-      for (const p of res || []) {
-        const fid = String(p.ID || "").trim();
-        if (!fid) continue;
-        const raw = String(p.Answer || "");
-        const txt = isProbablyHtml(unescapeIfEscapedHtml(raw)) ? htmlToText(raw) : cleanText(raw);
-        if (txt) fullAnswers.set(fid, txt);
+  const FAQ_LIST_MAX = 600; // come il pool della ricerca combinata
+
+  /**
+   * Elenco senza parole: dopo la prima pagina (già letta) legge le successive, nello stesso ordine e senza doppioni,
+   * fino a `max` FAQ. Se una pagina successiva non risponde si tiene quanto già letto.
+   */
+  async function readMorePages(conditions, sSpec, firstRows, { limit, max, signal }) {
+    const out = [...firstRows];
+    const seen = new Set(out.map((r) => r.faqId));
+    for (let page = 2; out.length < max; page++) {
+      let res;
+      try {
+        res = await hda.listData("Faqs", { conditions, page, start: (page - 1) * limit, limit, sort: sSpec, signal });
+      } catch (e) {
+        if (e && (e.name === "AuthError" || e.name === "AbortError")) throw e;
+        log(`FAQ Touch, pagina ${page}: ${e.message}`);
+        break;
       }
-      for (const r of rows) if (fullAnswers.has(r.faqId)) r.fullAnswer = fullAnswers.get(r.faqId);
+      const raw = res.rows || [];
+      let added = 0;
+      for (const r of readRows(raw)) {
+        if (seen.has(r.faqId)) continue;
+        seen.add(r.faqId);
+        out.push(r);
+        added++;
+      }
+      if (!added || raw.length < limit) break;
+    }
+    return out;
+  }
+
+  /** La risposta dell'elenco può essere troncata (Touch la taglia a 500 caratteri): conta il testo grezzo e quello pulito. */
+  const maybeTruncated = (r) => Math.max(Number(r.answerRawLen) || 0, String(r.problem || "").length) >= 480;
+
+  /** Rifiuto "definitivo" della Projection (il portale la rifiuta o risponde 4xx): non si riprova fino ad Aggiorna. */
+  const projectionRefused = (e) => !!(e && e.info && ("result" in e.info || (e.info.status >= 400 && e.info.status < 500)));
+
+  /**
+   * Prova a leggere il testo completo delle risposte via Projection (per non perdere testo oltre i 500 caratteri).
+   * → true se le risposte complete ci sono (o non servono), false se non si sono potute leggere: allora si usa
+   * il controllo server su Answer. La Projection in corso è condivisa tra le ricerche con le stesse FAQ e non
+   * segue l'annullamento della singola ricerca (chi la aspetta smette di aspettarla, la richiesta prosegue).
+   */
+  async function enrichFullAnswers(rows, signal) {
+    if (projectionWorks === false || !hda || typeof hda.projection !== "function") return false;
+    const apply = (got) => {
+      for (const r of rows) {
+        const txt = fullAnswers.get(r.faqId) || (got && got.get(r.faqId));
+        if (txt) r.fullAnswer = txt;
+      }
+    };
+    const missing = rows.filter((r) => r.faqId && !fullAnswers.has(r.faqId) && maybeTruncated(r));
+    if (!missing.length) {
+      apply(null);
+      return true;
+    }
+    const ids = missing.slice(0, 250).map((r) => r.faqId);
+    const key = ids.join("|");
+    if (!answersInflight || answersInflight.key !== key) {
+      const gen = answersGen;
+      const promise = Promise.resolve()
+        .then(() => hda.projection("Faq", [{ property: "ID", op: "in", value: key }], ["ID", "Answer"], 300))
+        .then(
+          (res) => {
+            const got = new Map();
+            for (const p of res || []) {
+              const fid = String(p.ID || "").trim();
+              if (!fid) continue;
+              const raw = String(p.Answer || "");
+              const txt = isProbablyHtml(unescapeIfEscapedHtml(raw)) ? htmlToText(raw) : cleanText(raw);
+              if (txt) got.set(fid, txt);
+            }
+            // dopo un Aggiorna i dati di una Projection partita prima non entrano nella mappa
+            if (gen === answersGen) {
+              projectionWorks = true;
+              for (const [fid, txt] of got) fullAnswers.set(fid, txt);
+            }
+            return got;
+          },
+          (e) => {
+            if (gen === answersGen && !(e && e.name === "AuthError")) {
+              const refused = projectionRefused(e);
+              if (refused) projectionWorks = false;
+              log(`FAQ risposte complete (Projection): ${e && e.message} (uso ricerca server su Answer${refused ? "" : "; riprovo alla prossima ricerca"})`);
+            }
+            throw e;
+          },
+        )
+        .finally(() => {
+          if (answersInflight && answersInflight.promise === promise) answersInflight = null;
+        });
+      promise.catch(() => {}); // l'errore arriva comunque a ogni ricerca che la aspetta
+      answersInflight = { key, gen, promise };
+    }
+    let got;
+    try {
+      got = await abortable(answersInflight.promise, signal);
     } catch (e) {
       if (e && (e.name === "AuthError" || e.name === "AbortError")) throw e;
-      projectionWorks = false;
-      log(`FAQ risposte complete (Projection): ${e.message} (uso ricerca server su Answer)`);
+      return false;
     }
+    apply(got);
+    return true;
   }
 
   /**
@@ -509,19 +595,32 @@ export function makeFaq({ hda, log = () => {} } = {}) {
     if (force) {
       poolCache.clear();
       fullAnswers.clear();
+      answersGen++;
+      answersInflight = null;
+      if (projectionWorks === false) projectionWorks = null; // Aggiorna riprova anche la Projection
     }
 
     if (!q) {
-      const res = await hda.listData("Faqs", { conditions: conds, page, start: (page - 1) * limit, limit, sort: sortSpec(sort), signal });
+      const sSpec = sortSpec(sort);
+      const res = await hda.listData("Faqs", { conditions: conds, page, start: (page - 1) * limit, limit, sort: sSpec, signal });
       let rows = readRows(res.rows);
-      const total = Math.max(Number(res.total) || 0, rows.length);
+      const portalTotal = Number(res.total) || 0;
+      let total = Math.max(portalTotal, rows.length);
       // Se la prima pagina contiene l'intero elenco per questi filtri, scalda la cache del pool per ricerche combinate istantanee
-      if (page === 1 && rows.length < limit && rows.length >= (Number(res.total) || 0)) {
+      if (page === 1 && rows.length < limit && rows.length >= portalTotal) {
         putPoolCache(JSON.stringify(conds), { rows, total });
       }
-      // Se ci sono parole in Domanda o Risposta separata, ordina per attinenza se richiesto
+      // Prima pagina piena e Touch ne conta di più: leggiamo le pagine successive (stesso ordine) fino al totale
+      // o a FAQ_LIST_MAX, così l'elenco non si ferma alle prime `limit` (con ~168 FAQ non parte nessuna richiesta in più)
+      const firstLen = (res.rows || []).length;
+      if (page === 1 && limit > 0 && firstLen >= limit && portalTotal > firstLen) {
+        rows = await readMorePages(conds, sSpec, rows, { limit, max: Math.min(portalTotal, FAQ_LIST_MAX), signal });
+        total = Math.max(portalTotal, rows.length);
+      }
+      // Se ci sono parole in Domanda o Risposta separata, ordina per attinenza se richiesto (senza filtrare:
+      // il server le ha già trovate, anche oltre i 500 caratteri dell'estratto)
       const sepQuery = [f.question, f.answer].filter(Boolean).join(" ").trim();
-      if (sepQuery && sort && sort.key === "relevance") rows = filterAndRankFaqs(rows, "", { sort: { key: "date", dir: "DESC" } });
+      if (sepQuery && sort && sort.key === "relevance") rows = sortByRelevance(rows, sepQuery);
       log(`FAQ Touch: ${rows.length} di ${res.total} FAQ`);
       return { rows, total };
     }
@@ -531,21 +630,31 @@ export function makeFaq({ hda, log = () => {} } = {}) {
     const rows = poolRes.rows;
 
     // Arricchiamo le risposte troncate a 500 caratteri (via Projection oppure controllo server su Answer)
-    await enrichFullAnswers(rows, signal);
+    const gotFull = await enrichFullAnswers(rows, signal);
 
     let deepMatchedIds = null;
     const terms = searchTerms(q);
-    if (projectionWorks === false && terms.length && rows.some((r) => String(r.problem || "").length >= 480)) {
-      // Fallback se Projection non è disponibile: chiediamo al server le FAQ che hanno la radice di ogni parola in Answer
+    const truncated = gotFull ? [] : rows.filter((r) => r.faqId && !r.fullAnswer && maybeTruncated(r));
+    if (terms.length && truncated.length) {
+      // Fallback se Projection non è disponibile: chiediamo al server, una parola alla volta, le FAQ che hanno la sua
+      // radice in Answer. Una FAQ troncata vale se ogni parola è nel testo visibile oppure il server la trova in Answer
+      // (così vale anche una parola nella Domanda e l'altra solo oltre i 500 caratteri della Risposta)
       try {
-        const answerConds = [
-          ...conds,
-          ...terms.map((t) => ({ property: "Answer", value: t.phrase ? t.text : t.stem || t.text, op: "in", id: "filterAnswer" })),
-        ];
-        const deep = await hda.listData("Faqs", { conditions: answerConds, page: 1, start: 0, limit: 200, sort: sortSpec({ key: "date", dir: "DESC" }), signal });
-        deepMatchedIds = new Set(readRows(deep.rows).map((r) => r.faqId));
+        const sSpec = sortSpec({ key: "date", dir: "DESC" });
+        const deepByTerm = await pool(terms, 3, async (t) => {
+          const cond = { property: "Answer", value: t.phrase ? t.text : t.stem || t.text, op: "in", id: "filterAnswer" };
+          const deep = await hda.listData("Faqs", { conditions: [...conds, cond], page: 1, start: 0, limit: 200, sort: sSpec, signal });
+          return new Set(readRows(deep.rows).map((r) => r.faqId));
+        });
+        deepMatchedIds = new Set();
+        for (const r of truncated) {
+          const hay = `${r.subject || ""} ${r.problem || ""} ${r.code || ""}`;
+          const ok = terms.every((t, i) => deepByTerm[i].has(r.faqId) || matchesAllTerms(hay, [t.prefix ? `${t.text}*` : t.text]));
+          if (ok) deepMatchedIds.add(r.faqId);
+        }
       } catch (e) {
         if (e && (e.name === "AuthError" || e.name === "AbortError")) throw e;
+        deepMatchedIds = null;
         log(`FAQ controllo risposte lunghe: ${e.message}`);
       }
     }

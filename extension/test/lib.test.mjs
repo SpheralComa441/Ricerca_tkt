@@ -527,6 +527,96 @@ test("stati sconosciuti: 'In attesa di chiusura' è in attesa, non chiuso", asyn
   assert.equal(statusInfo("S5").group, "closed");
 });
 
+test("stati aperti per i ripieghi 'ticket aperti': aperti e in attesa, mai chiusi; nuovi stati del portale inclusi", async () => {
+  const { openStatusIds, OPEN_STATUS_IDS } = await import("../lib/filters.js");
+  const { mergePortalStatuses, statusInfo } = await import("../lib/statuses.js");
+  for (const id of ["S1", "S2", "S3", "S7", "Z5C", "Z4C", "S8", "S10", "Z6C"]) assert.ok(OPEN_STATUS_IDS.includes(id), id);
+  for (const id of ["S4", "S5", "S6", "Z7C", "S13"]) {
+    assert.ok(!OPEN_STATUS_IDS.includes(id), `${id} è chiuso`);
+    assert.ok(!openStatusIds().includes(id), `${id} è chiuso`);
+  }
+  assert.ok(OPEN_STATUS_IDS.every((id) => openStatusIds().includes(id)));
+  // calcolato al momento: gli stati arrivati dopo dal portale contano (gli aperti e quelli in attesa, non i chiusi)
+  mergePortalStatuses([{ ID: "X93", Description: "Preso in carico" }, { ID: "X94", Description: "In attesa di ricambio" }, { ID: "X95", Description: "Chiuso d'ufficio" }]);
+  const now = openStatusIds();
+  assert.ok(now.includes("X93") && now.includes("X94") && !now.includes("X95"));
+  assert.ok(now.every((id) => statusInfo(id).group !== "closed"));
+  assert.notEqual(openStatusIds(), openStatusIds(), "ogni chiamata dà un elenco nuovo (modificabile senza toccare gli altri)");
+});
+
+test("splitQuoted: una riga di soli trattini non nasconde il resto, i separatori di Outlook sì", () => {
+  // separatori del testo (tabelle, note): niente testo citato
+  for (const t of ["Ciao\n-----\nTabella:\nA | B\n-----\nfine", "Analisi:\n----------\ndiagnosi del problema", "Grazie\n-- \nMario Rossi\nUfficio paghe"]) {
+    assert.deepEqual(splitQuoted(t), { main: t.trim(), quoted: "" }, JSON.stringify(t));
+  }
+  // separatori con l'etichetta: come prima
+  assert.deepEqual(splitQuoted("Ok, risolto.\n-----Messaggio originale-----\nDa: Assistenza\nvecchio testo"), { main: "Ok, risolto.", quoted: "-----Messaggio originale-----\nDa: Assistenza\nvecchio testo" });
+  assert.equal(splitQuoted("Thanks\n-----Original Message-----\nold").main, "Thanks");
+  assert.equal(splitQuoted("Vedi sotto\n---------- Forwarded message ---------\nFrom: a").main, "Vedi sotto");
+  assert.equal(splitQuoted("Inoltro\n----- Messaggio inoltrato -----\ntesto").main, "Inoltro");
+  // trattini seguiti a breve dall'intestazione del messaggio citato (entro 4 righe): testo citato
+  assert.deepEqual(splitQuoted("Risposta\n\n--------\nDa: Mario\ncorpo vecchio"), { main: "Risposta", quoted: "--------\nDa: Mario\ncorpo vecchio" });
+  assert.equal(splitQuoted("Risposta\n-----\n\n\n\nSent: Monday\nold").main, "Risposta");
+  assert.equal(splitQuoted("Risposta\n-----\nData: 3 marzo\nold").main, "Risposta");
+  // intestazione troppo lontana (5ª riga): la riga di trattini resta testo
+  assert.equal(splitQuoted("Risposta\n-----\na\nb\nc\nd\nInviato: lunedì").quoted, "");
+});
+
+test("sanitizeHtml: form, button, select e textarea si tolgono tenendo il testo; script, input e simili no", async () => {
+  const { sanitizeHtml } = await import("../lib/richtext.js");
+  // DOM minimo (parser per HTML semplice e ben chiuso): sanitizeHtml usa solo childNodes, tagName, getAttribute e la creazione di nodi
+  const VOID = new Set(["br", "hr", "img", "input", "meta", "link"]);
+  class FakeNode {
+    constructor(nodeType, tag = "", value = "") {
+      Object.assign(this, { nodeType, tagName: tag.toUpperCase(), nodeValue: value, childNodes: [], attrs: {}, dataset: {} });
+    }
+    getAttribute(k) { return k in this.attrs ? this.attrs[k] : null; }
+    setAttribute(k, v) { this.attrs[k] = String(v); }
+    appendChild(c) { this.childNodes.push(c); return c; }
+    removeChild(c) { this.childNodes.splice(this.childNodes.indexOf(c), 1); return c; }
+    get firstChild() { return this.childNodes[0] || null; }
+    get lastChild() { return this.childNodes[this.childNodes.length - 1] || null; }
+    get textContent() { return this.nodeType === 3 ? this.nodeValue : this.childNodes.map((c) => c.textContent).join(""); }
+    set textContent(v) { this.childNodes = [new FakeNode(3, "", String(v))]; }
+    querySelector(sel) {
+      const tags = sel.split(",").map((x) => x.trim().toUpperCase());
+      const find = (n) => { for (const c of n.childNodes) { if (c.nodeType === 1 && tags.includes(c.tagName)) return c; const f = find(c); if (f) return f; } return null; };
+      return find(this);
+    }
+  }
+  const parse = (html) => {
+    const root = new FakeNode(1, "html");
+    const stack = [root];
+    for (const m of html.matchAll(/<\/([a-z0-9]+)\s*>|<([a-z0-9]+)((?:\s+[a-z-]+(?:="[^"]*")?)*)\s*\/?>|([^<]+)/gi)) {
+      const top = stack[stack.length - 1];
+      if (m[1]) {
+        const at = stack.map((n) => n.tagName).lastIndexOf(m[1].toUpperCase());
+        if (at > 0) stack.length = at;
+      } else if (m[2]) {
+        const el = top.appendChild(new FakeNode(1, m[2]));
+        for (const a of (m[3] || "").matchAll(/([a-z-]+)(?:="([^"]*)")?/gi)) el.attrs[a[1].toLowerCase()] = a[2] ?? "";
+        if (!VOID.has(m[2].toLowerCase())) stack.push(el);
+      } else top.appendChild(new FakeNode(3, "", m[4]));
+    }
+    return { body: root.childNodes[0] };
+  };
+  const doc = { createDocumentFragment: () => new FakeNode(11), createElement: (t) => new FakeNode(1, t), createTextNode: (v) => new FakeNode(3, "", v) };
+  const ser = (n) => (n.nodeType === 3 ? n.nodeValue : n.nodeType === 11 ? n.childNodes.map(ser).join("") : `<${n.tagName.toLowerCase()}${Object.keys(n.attrs).map((k) => ` ${k}`).join("")}>${n.childNodes.map(ser).join("")}</${n.tagName.toLowerCase()}>`);
+  const had = "DOMParser" in globalThis;
+  const prev = globalThis.DOMParser;
+  globalThis.DOMParser = class { parseFromString(s) { return parse(s); } };
+  try {
+    const clean = (html) => ser(sanitizeHtml(html, doc));
+    assert.equal(clean('<form action="https://evil"><input name="a"><button>go</button></form>'), "go");
+    assert.equal(clean('<body><form id="form1"><h1>Report</h1><table><tr><td>A</td></tr></table></form></body>'), "<h1>Report</h1><table><tr><td>A</td></tr></table>");
+    assert.equal(clean("<p>Scelta: <select><option>Uno</option> <option>Due</option></select></p><textarea>nota libera</textarea>"), "<p>Scelta: Uno Due</p>nota libera");
+    assert.equal(clean("<script>alert(1)</script><style>p{}</style><iframe>x</iframe><noscript>n</noscript><p>ok</p>"), "<p>ok</p>");
+  } finally {
+    if (had) globalThis.DOMParser = prev;
+    else delete globalThis.DOMParser;
+  }
+});
+
 test("lookups: un solo caricamento dell'elenco completo alla volta e segno 'completo' salvato", async () => {
   const { makeLookups } = await import("../lib/lookups.js");
   const kv = {};

@@ -188,3 +188,57 @@ test("kb touch: client makeKb cerca in parallelo FullText + Title e carica il do
   assert.equal(doc.complete, true);
   assert.match(doc.timeline[0].text, /Corpo completo KB 4335/);
 });
+
+test("kb touch: se FullText e Title falliscono entrambe la ricerca lancia l'errore (niente elenco vuoto in cache); se ne fallisce una è parziale", async () => {
+  const { HdaError, AuthError } = await import("../lib/transport.js");
+  const makeHda = (fail) => ({
+    async listData(col, opts) {
+      const kind = opts.conditions.some((c) => c.property === "Title") ? "title" : "fulltext";
+      const err = fail[kind];
+      if (err) {
+        await new Promise((r) => setTimeout(r, kind === "title" ? 5 : 1));
+        throw err;
+      }
+      return { rows: [rawKbRow(kind === "title" ? { c3: 1102, c1: "KB12051HR", c15: "Lentezza cedolino" } : {})], total: kind === "title" ? 1 : 3 };
+    },
+  });
+  const logs = [];
+  const log = (m) => logs.push(m);
+
+  // Entrambe ok: partial null
+  const ok = await makeKb({ hda: makeHda({}), log }).search({ text: "cedolino" });
+  assert.equal(ok.partial, null);
+  assert.deepEqual(ok.rows.map((r) => r.id).sort(), ["KB1102", "KB4335"]);
+
+  // Entrambe falliscono con un errore del portale: si lancia l'errore di FullText
+  const ftErr = new HdaError("HDA TOUCH ha risposto «errore» anche dalla sua scheda", { infra: true });
+  const tiErr = new HdaError("Portale non raggiungibile");
+  await assert.rejects(makeKb({ hda: makeHda({ fulltext: ftErr, title: tiErr }), log }).search({ text: "cedolino" }), (e) => e === ftErr);
+
+  // Solo FullText fallisce: restano gli articoli trovati nel titolo, con partial "fulltext"
+  const onlyTitle = await makeKb({ hda: makeHda({ fulltext: ftErr }), log }).search({ text: "cedolino" });
+  assert.equal(onlyTitle.partial, "fulltext");
+  assert.deepEqual(onlyTitle.rows.map((r) => r.id), ["KB1102"]);
+  assert.equal(onlyTitle.total, 1);
+
+  // Solo Title fallisce: partial "title"
+  const onlyFt = await makeKb({ hda: makeHda({ title: tiErr }), log }).search({ text: "cedolino" });
+  assert.equal(onlyFt.partial, "title");
+  assert.deepEqual(onlyFt.rows.map((r) => r.id), ["KB4335"]);
+  assert.equal(onlyFt.total, 3);
+  assert.ok(logs.some((m) => /^KB FullText: /.test(m)) && logs.some((m) => /^KB Title: /.test(m)));
+
+  // Accesso scaduto su una delle due: si propaga sempre (anche se l'altra fallisce con un errore del portale)
+  const auth = new AuthError();
+  await assert.rejects(makeKb({ hda: makeHda({ title: auth }), log }).search({ text: "cedolino" }), (e) => e === auth);
+  await assert.rejects(makeKb({ hda: makeHda({ fulltext: ftErr, title: auth }), log }).search({ text: "cedolino" }), (e) => e === auth);
+  const abort = Object.assign(new Error("Richiesta annullata"), { name: "AbortError" });
+  await assert.rejects(makeKb({ hda: makeHda({ fulltext: abort }), log }).search({ text: "cedolino" }), (e) => e === abort);
+
+  // Le altre ricerche (codice articolo, solo filtri) restano con partial null
+  const empty = await makeKb({ hda: makeHda({}), log }).search({ text: "" });
+  assert.deepEqual(empty, { rows: [], total: 0, partial: null });
+  const browse = await makeKb({ hda: makeHda({}), log }).search({ text: "", browseAll: true });
+  assert.equal(browse.partial, null);
+  assert.equal(browse.rows.length, 1);
+});

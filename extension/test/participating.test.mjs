@@ -1,10 +1,13 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { emptyFilters, isUnconstrained, hasNarrowingFilter, buildConditions, describeFilters } from "../lib/filters.js";
+import { emptyFilters, isUnconstrained, hasNarrowingFilter, buildConditions, describeFilters, openStatusIds } from "../lib/filters.js";
+import { formatTouchMsDate } from "../lib/kb.js";
 import { makeLookups } from "../lib/lookups.js";
 import { searchParticipatingGroups } from "../lib/participating.js";
 import { makeRowReader } from "../lib/rows.js";
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 function memKv() {
   const m = new Map();
@@ -877,4 +880,747 @@ test("searchParticipatingGroups (parola rara + Gruppo partecipante senza date/st
   ]);
 });
 
+// ---------------------------------------------------------------------------------------------------------------
+// Paginazione "Mostra altri" (cursore pgCursor), errori per operatore, caps, fallback aperti, attese del Ramo 4a
+// ---------------------------------------------------------------------------------------------------------------
 
+const groupUsers = (ids, groupId = "G100") => ids.map((id) => ({ ID: id, FullName: `Op ${id}`, Active: true, DefaultUserGroupID: groupId }));
+const plainTicket = (id) => ({ c23: id, c45: `Ticket ${id}`, c37: "G300", c8: "G300", c9: "U99", c38: "U99" });
+
+/** Legge tutte le pagine come main.js / fetchAllRows: il cursore passa da una pagina all'altra (anche via JSON, come in cache). */
+async function readAllPages(hda, baseOpts, maxPages = 6) {
+  const pages = [];
+  let pgCursor = null;
+  for (let page = 1; page <= maxPages; page++) {
+    const res = await searchParticipatingGroups(hda, { ...baseOpts, page, more: page > 1, pgCursor });
+    pages.push(res);
+    pgCursor = JSON.parse(JSON.stringify(res.pgCursor));
+    if (!res.hasMore) break;
+  }
+  return pages;
+}
+
+function countSeen(pages) {
+  const seen = new Set();
+  let dup = 0;
+  for (const p of pages) {
+    for (const r of p.rows) {
+      if (seen.has(r.id)) dup++;
+      seen.add(r.id);
+    }
+  }
+  return { seen, dup };
+}
+
+test("searchParticipatingGroups (modalità single): 'Mostra altri' prosegue ogni operatore da dove si era fermato (240 ticket tutti raggiungibili, nessun doppione)", async () => {
+  const rowReader = makeRowReader(null);
+  const kv = memKv();
+  const users = groupUsers(["U1", "U2", "U3", "U4", "U5", "U6"]);
+  const byUser = {};
+  for (const u of users) byUser[u.ID] = Array.from({ length: 40 }, (_, i) => plainTicket(`${u.ID}-${String(i).padStart(2, "0")}Z`));
+  const modCalls = [];
+  const hda = {
+    async projection(ent, conds) {
+      if (ent === "User" && conds[0] && conds[0].property === "DefaultUserGroupID") return users;
+      return [];
+    },
+    async listData(_col, { conditions = [], start = 0, limit = 50 }) {
+      const mod = conditions.find((c) => c.extKey === "MODIFIEDTICKET");
+      if (!mod) return { rows: [], total: 0 };
+      modCalls.push(`${mod.value} start=${start} limit=${limit}`);
+      const all = byUser[mod.value] || [];
+      return { rows: all.slice(start, start + limit), total: all.length };
+    },
+  };
+  const lookups = makeLookups(hda, kv);
+  const caps = { modifiedByMode: "single" };
+  const pages = await readAllPages(hda, {
+    filters: { ...emptyFilters(), statuses: ["S5"], participatingGroups: [{ id: "G100", label: "Paghe" }] },
+    size: 50,
+    fetchLimit: 50,
+    sort: [{ property: "c20", direction: "DESC" }],
+    readRawRows: (rows) => rows.map((r) => rowReader.read(r)),
+    verifyRows: async (rows) => rows,
+    lookups,
+    caps,
+  });
+
+  assert.equal(pages[0].rows.length, 90, "pagina 1: 15 ticket per ognuno dei 6 operatori");
+  assert.equal(pages[0].hasMore, true);
+  assert.deepEqual(pages[0].pgCursor.mod.map((m) => m.next), [15, 15, 15, 15, 15, 15]);
+  const { seen, dup } = countSeen(pages);
+  assert.equal(seen.size, 240, "tutti i ticket modificati dagli operatori sono raggiungibili con 'Mostra altri'");
+  assert.equal(dup, 0, "nessun ticket ripetuto tra le pagine");
+  assert.equal(pages.length, 2);
+  assert.equal(pages[1].hasMore, false);
+  assert.equal(pages[1].pgCursor, null, "nessun cursore quando non c'è altro da leggere");
+  assert.deepEqual(modCalls.filter((c) => c.startsWith("U1 ")), ["U1 start=0 limit=15", "U1 start=15 limit=50"]);
+  assert.equal(caps.modifiedByMode, "single");
+});
+
+test("searchParticipatingGroups (solo Gruppo partecipante, modalità single): 'Mostra altri' interroga gli stessi operatori della pagina 1, nella stessa finestra LastChange", async () => {
+  const rowReader = makeRowReader(null);
+  const kv = memKv();
+  const ids = ["U01", "U02", "U03", "U04", "U05", "U06", "U07", "U08"];
+  const users = groupUsers(ids);
+  const byUser = {};
+  for (const id of ids) byUser[id] = Array.from({ length: 30 }, (_, i) => plainTicket(`${id}-${String(i).padStart(2, "0")}Z`));
+  const now = Date.now();
+  const ms = (daysAgo) => `/Date(${now - daysAgo * 86400000})/`;
+  const modCalls = [];
+  const hda = {
+    currentUserId: "U01",
+    async projection(ent, conds) {
+      if (ent === "User") return conds[0] && conds[0].property === "DefaultUserGroupID" ? users : [];
+      if (ent === "TicketConversationItem") {
+        return [
+          { TicketID: "X1Z", UserID: "U07", FirstUpdate: ms(1) },
+          { TicketID: "X2Z", UserID: "U08", FirstUpdate: ms(2) },
+        ];
+      }
+      return [];
+    },
+    async listData(_col, { conditions = [], start = 0, limit = 50 }) {
+      const mod = conditions.find((c) => c.extKey === "MODIFIEDTICKET");
+      if (!mod) return { rows: [], total: 0 };
+      const lc = conditions.find((c) => c.property === "LastChange");
+      modCalls.push({ uid: mod.value, start, limit, lastChange: lc ? lc.value : null });
+      const all = byUser[mod.value] || [];
+      return { rows: all.slice(start, start + limit), total: all.length };
+    },
+  };
+  const lookups = makeLookups(hda, kv);
+  const pages = await readAllPages(hda, {
+    filters: { ...emptyFilters(), participatingGroups: [{ id: "G100", label: "Paghe" }] },
+    size: 50,
+    fetchLimit: 50,
+    sort: [{ property: "c20", direction: "DESC" }],
+    readRawRows: (rows) => rows.map((r) => rowReader.read(r)),
+    verifyRows: async (rows) => rows,
+    lookups,
+    caps: { modifiedByMode: "single" },
+  });
+
+  assert.equal(pages.length, 2);
+  assert.match(pages[0].pgCursor.updFrom, /^\d{4}-\d{2}-\d{2}$/, "il cursore porta la data esatta della finestra della pagina 1");
+  const page1 = modCalls.filter((c) => c.start === 0);
+  const page2 = modCalls.filter((c) => c.start > 0);
+  const expectedUids = ["U01", "U02", "U03", "U04", "U07", "U08"];
+  assert.deepEqual(page1.map((c) => c.uid).sort(), expectedUids, "pagina 1: utente corrente + attivi nelle conversazioni (max 6)");
+  assert.equal(page1[0].uid, "U01");
+  assert.deepEqual(page2.map((c) => c.uid).sort(), expectedUids, "pagina 2: gli stessi operatori, non i primi 6 dell'elenco");
+  assert.ok(page2.every((c) => c.start === 15 && c.limit === 50), JSON.stringify(page2));
+  const windows = new Set(modCalls.map((c) => c.lastChange));
+  assert.equal(windows.size, 1, "stessa finestra LastChange su tutte le pagine");
+  assert.ok([...windows][0], "finestra LastChange presente anche con 'Mostra altri'");
+  const { seen, dup } = countSeen(pages);
+  assert.equal(seen.size, 6 * 30);
+  assert.equal(dup, 0);
+});
+
+test("searchParticipatingGroups (solo Gruppo partecipante, MODIFIEDTICKET pipe): 'Mostra altri' resta nella finestra LastChange della pagina 1", async () => {
+  const rowReader = makeRowReader(null);
+  const kv = memKv();
+  const users = groupUsers(["U1", "U2"]);
+  const owned = Array.from({ length: 200 }, (_, i) => ({ ...plainTicket(`O${String(i).padStart(3, "0")}Z`), c37: "G100" }));
+  const windowed = Array.from({ length: 30 }, (_, i) => plainTicket(`W${String(i).padStart(2, "0")}Z`));
+  const fullHistory = Array.from({ length: 300 }, (_, i) => plainTicket(`F${String(i).padStart(3, "0")}Z`));
+  const modCalls = [];
+  const hda = {
+    async projection(ent, conds) {
+      if (ent === "User" && conds[0] && conds[0].property === "DefaultUserGroupID") return users;
+      return [];
+    },
+    async listData(_col, { conditions = [], start = 0, limit = 50 }) {
+      if (conditions.find((c) => c.property === "OwnerUserGroupID")) return { rows: owned.slice(start, start + limit), total: owned.length };
+      const mod = conditions.find((c) => c.extKey === "MODIFIEDTICKET");
+      if (!mod) return { rows: [], total: 0 };
+      const lc = conditions.find((c) => c.property === "LastChange");
+      modCalls.push({ value: mod.value, start, limit, lastChange: lc ? lc.value : null });
+      const src = lc ? windowed : fullHistory;
+      return { rows: src.slice(start, start + limit), total: src.length };
+    },
+  };
+  const lookups = makeLookups(hda, kv);
+  const caps = { modifiedByMode: "pipe" };
+  const baseOpts = {
+    filters: { ...emptyFilters(), participatingGroups: [{ id: "G100", label: "Paghe" }] },
+    size: 50,
+    fetchLimit: 50,
+    readRawRows: (rows) => rows.map((r) => rowReader.read(r)),
+    verifyRows: async (rows) => rows,
+    lookups,
+    caps,
+  };
+  const p1 = await searchParticipatingGroups(hda, { ...baseOpts, page: 1, more: false });
+  assert.equal(p1.hasMore, true);
+  assert.match(p1.pgCursor.updFrom, /^\d{4}-\d{2}-\d{2}$/);
+  assert.equal(p1.pgCursor.mod, null, "Ramo 3 in modalità pipe: paginazione normale");
+  const p2 = await searchParticipatingGroups(hda, { ...baseOpts, page: 2, more: true, pgCursor: JSON.parse(JSON.stringify(p1.pgCursor)) });
+
+  assert.equal(modCalls.length, 2);
+  assert.ok(modCalls[0].lastChange && modCalls[0].lastChange === modCalls[1].lastChange, `stessa finestra: ${JSON.stringify(modCalls)}`);
+  assert.deepEqual(modCalls.map((c) => c.start), [0, 50]);
+  const ids1 = new Set(p1.rows.map((r) => r.id));
+  assert.ok(p2.rows.every((r) => !ids1.has(r.id)), "nessun doppione tra pagina 1 e 2");
+  assert.ok(!p2.rows.some((r) => r.id.startsWith("F")), "la pagina 2 non salta allo storico completo");
+  assert.equal(p2.rows.length, 50);
+  assert.equal(p2.pgCursor.updFrom, p1.pgCursor.updFrom, "la finestra resta la stessa anche per la pagina 3");
+});
+
+test("searchParticipatingGroups: dopo il fallback sullo storico completo 'Mostra altri' prosegue sullo storico (cursore senza finestra)", async () => {
+  const rowReader = makeRowReader(null);
+  const kv = memKv();
+  const fullHistory = Array.from({ length: 120 }, (_, i) => plainTicket(`H${String(i).padStart(3, "0")}Z`));
+  const modCalls = [];
+  const hda = {
+    async projection(ent, conds) {
+      if (ent === "User" && conds[0] && conds[0].property === "DefaultUserGroupID") return groupUsers(["U1"]);
+      return [];
+    },
+    async listData(_col, { conditions = [], start = 0, limit = 50 }) {
+      const mod = conditions.find((c) => c.extKey === "MODIFIEDTICKET");
+      if (!mod) return { rows: [], total: 0 };
+      const hasLastChange = conditions.some((c) => c.property === "LastChange");
+      modCalls.push({ start, hasLastChange });
+      if (hasLastChange) return { rows: [], total: 0 };
+      return { rows: fullHistory.slice(start, start + limit), total: fullHistory.length };
+    },
+  };
+  const lookups = makeLookups(hda, kv);
+  const pages = await readAllPages(hda, {
+    filters: { ...emptyFilters(), participatingGroups: [{ id: "G100", label: "Gruppo storico" }] },
+    size: 50,
+    fetchLimit: 50,
+    readRawRows: (rows) => rows.map((r) => rowReader.read(r)),
+    verifyRows: async (rows) => rows,
+    lookups,
+    caps: {},
+  });
+  assert.deepEqual(pages[0].pgCursor, { updFrom: "", mod: null });
+  assert.deepEqual(modCalls, [
+    { start: 0, hasLastChange: true },
+    { start: 0, hasLastChange: false },
+    { start: 50, hasLastChange: false },
+    { start: 100, hasLastChange: false },
+  ]);
+  const { seen, dup } = countSeen(pages);
+  assert.equal(seen.size, 120);
+  assert.equal(dup, 0);
+});
+
+test("searchParticipatingGroups (modalità single): un operatore in errore non fa sparire i ticket degli altri, avvisa una volta e viene riprovato con 'Mostra altri'", async () => {
+  const rowReader = makeRowReader(null);
+  const kv = memKv();
+  const users = groupUsers(["U1", "U2", "U3", "U4"]);
+  const owned = Array.from({ length: 200 }, (_, i) => ({ ...plainTicket(`O${String(i).padStart(3, "0")}Z`), c37: "G100" }));
+  const byUser = {};
+  for (const u of users) byUser[u.ID] = Array.from({ length: 5 }, (_, i) => plainTicket(`${u.ID}-M${i}Z`));
+  let u2Fails = true;
+  const modCalls = [];
+  const parts = [];
+  const notices = [];
+  const hda = {
+    async projection(ent, conds) {
+      if (ent === "User" && conds[0] && conds[0].property === "DefaultUserGroupID") return users;
+      return [];
+    },
+    async listData(_col, { conditions = [], start = 0, limit = 50 }) {
+      if (conditions.find((c) => c.property === "OwnerUserGroupID")) return { rows: owned.slice(start, start + limit), total: owned.length };
+      const mod = conditions.find((c) => c.extKey === "MODIFIEDTICKET");
+      if (!mod) return { rows: [], total: 0 };
+      modCalls.push(`${mod.value}@${start}`);
+      if (mod.value === "U2" && u2Fails) {
+        u2Fails = false;
+        throw new Error("Il portale ha rifiutato la richiesta: Timeout expired. The timeout period elapsed prior to completion of the operation.");
+      }
+      const all = byUser[mod.value] || [];
+      return { rows: all.slice(start, start + limit), total: all.length };
+    },
+  };
+  const lookups = makeLookups(hda, kv);
+  const baseOpts = {
+    filters: { ...emptyFilters(), statuses: ["S5"], participatingGroups: [{ id: "G100", label: "Paghe" }] },
+    size: 50,
+    fetchLimit: 50,
+    readRawRows: (rows) => rows.map((r) => rowReader.read(r)),
+    verifyRows: async (rows) => rows,
+    lookups,
+    caps: { modifiedByMode: "single" },
+    onPart: (k, rows) => parts.push({ k, n: rows.length }),
+    onNotice: (m) => notices.push(m),
+  };
+  const p1 = await searchParticipatingGroups(hda, { ...baseOpts, page: 1, more: false });
+  const modIds1 = p1.rows.map((r) => r.id).filter((id) => /-M\dZ$/.test(id)).sort();
+  assert.deepEqual(modIds1, [...byUser.U1, ...byUser.U3, ...byUser.U4].map((t) => t.c23).sort(), "restano i ticket di U1, U3, U4");
+  assert.equal(notices.length, 1, "un solo avviso");
+  assert.match(notices[0], /1 operatore del gruppo su 4/);
+  assert.equal(parts.filter((p) => p.k === "pg_mod").pop().n, 15, "l'ultimo parziale pg_mod non azzera le righe già mostrate");
+  assert.deepEqual(p1.pgCursor.mod, [{ uid: "U2", next: 0 }], "l'operatore in errore resta nel cursore per riprovarlo");
+
+  const p2 = await searchParticipatingGroups(hda, { ...baseOpts, page: 2, more: true, pgCursor: p1.pgCursor });
+  const modIds2 = p2.rows.map((r) => r.id).filter((id) => /-M\dZ$/.test(id)).sort();
+  assert.deepEqual(modIds2, byUser.U2.map((t) => t.c23).sort(), "'Mostra altri' recupera i ticket di U2");
+  assert.deepEqual(modCalls.filter((c) => c.startsWith("U2")), ["U2@0", "U2@0"]);
+  assert.equal(modCalls.filter((c) => c.startsWith("U1")).length, 1, "U1 esaurito alla pagina 1: non viene richiesto di nuovo");
+});
+
+test("searchParticipatingGroups: se tutti gli operatori del pool single falliscono restano gli altri rami, con un avviso e senza ripetere il pool", async () => {
+  const rowReader = makeRowReader(null);
+  const kv = memKv();
+  const users = groupUsers(["U1", "U2", "U3"]);
+  const owner = [{ ...plainTicket("O1Z"), c37: "G100" }, { ...plainTicket("O2Z"), c37: "G100" }];
+  const singleCalls = [];
+  const notices = [];
+  const hda = {
+    async projection(ent, conds) {
+      if (ent === "User" && conds[0] && conds[0].property === "DefaultUserGroupID") return users;
+      return [];
+    },
+    async listData(_col, { conditions = [], limit = 50 }) {
+      if (conditions.find((c) => c.property === "OwnerUserGroupID")) return { rows: owner, total: owner.length };
+      const mod = conditions.find((c) => c.extKey === "MODIFIEDTICKET");
+      if (!mod) return { rows: [], total: 0 };
+      const v = String(mod.value);
+      if (v.includes("|")) return { rows: [], total: 0 }; // la lista u1|u2 non trova niente (sonda compresa)
+      if (limit === 1) return { rows: [], total: 3 }; // sonda sul singolo operatore: ha ticket
+      singleCalls.push(v);
+      throw new Error("Il portale ha risposto 500");
+    },
+  };
+  const lookups = makeLookups(hda, kv);
+  const caps = {};
+  const res = await searchParticipatingGroups(hda, {
+    filters: { ...emptyFilters(), statuses: ["S5"], participatingGroups: [{ id: "G100", label: "Paghe" }] },
+    size: 50,
+    fetchLimit: 50,
+    readRawRows: (rows) => rows.map((r) => rowReader.read(r)),
+    verifyRows: async (rows) => rows,
+    lookups,
+    caps,
+    onNotice: (m) => notices.push(m),
+  });
+  assert.deepEqual(res.rows.map((r) => r.id), ["O1Z", "O2Z"]);
+  assert.equal(notices.length, 1);
+  assert.match(notices[0], /3 operatori del gruppo su 3/);
+  assert.deepEqual(singleCalls.sort(), ["U1", "U2", "U3"], "ogni operatore interrogato una sola volta (il pool non viene ripetuto)");
+  assert.equal(caps.modifiedByMode, "single", "autocalibrazione riuscita (sonde senza errori): single salvato");
+});
+
+test("searchParticipatingGroups: dopo un errore fatale le richieste MODIFIEDTICKET ancora in volo non aggiornano più i risultati parziali", async () => {
+  const rowReader = makeRowReader(null);
+  const kv = memKv();
+  const users = groupUsers(["U1", "U2", "U3", "U4", "U5"]);
+  const hda = {
+    async projection(ent, conds) {
+      if (ent === "User" && conds[0] && conds[0].property === "DefaultUserGroupID") return users;
+      return [];
+    },
+    async listData(_col, { conditions = [] }) {
+      const mod = conditions.find((c) => c.extKey === "MODIFIEDTICKET");
+      if (!mod) return { rows: [], total: 0 };
+      if (mod.value === "U1") {
+        const e = new Error("Sessione di HDA TOUCH scaduta");
+        e.name = "AuthError";
+        throw e;
+      }
+      await sleep(50);
+      return { rows: [plainTicket(`${mod.value}-1Z`), plainTicket(`${mod.value}-2Z`)], total: 2 };
+    },
+  };
+  const lookups = makeLookups(hda, kv);
+  let done = false;
+  const late = [];
+  await assert.rejects(
+    searchParticipatingGroups(hda, {
+      filters: { ...emptyFilters(), statuses: ["S5"], participatingGroups: [{ id: "G100", label: "Paghe" }] },
+      size: 50,
+      fetchLimit: 50,
+      readRawRows: (rows) => rows.map((r) => rowReader.read(r)),
+      verifyRows: async (rows) => rows,
+      lookups,
+      caps: { modifiedByMode: "single" },
+      onPart: (k) => {
+        if (done) late.push(k);
+      },
+      onNotice: (m) => {
+        if (done) late.push(m);
+      },
+    }),
+    (e) => e.name === "AuthError",
+  );
+  done = true;
+  await sleep(120);
+  assert.deepEqual(late, [], "nessun onPart/onNotice dopo la fine della ricerca");
+});
+
+test("searchParticipatingGroups: un timeout su AssignedUserGroupID / AssignedUserOrGroupID non spegne per sempre le proprietà in caps (un errore di proprietà sì)", async () => {
+  const rowReader = makeRowReader(null);
+  const kv = memKv();
+  const tickets = {
+    "401Z": { c23: "401Z", c45: "Assegnato via gruppo", c37: "G300", c8: "G100", c9: "U2", c38: "U4" },
+    "402Z": { c23: "402Z", c45: "In coda gruppo", c37: "G300", c8: "", c9: "G100", c38: "U4" },
+  };
+  const fail = { group: "", orGroup: "" };
+  const errFor = (kind) =>
+    kind === "timeout"
+      ? new Error("Il portale ha rifiutato la richiesta: Timeout expired. The timeout period elapsed prior to completion of the operation.")
+      : new Error("Il portale ha rifiutato la richiesta: Invalid column name 'AssignedUserGroupID'.");
+  const hda = {
+    async projection() { return []; },
+    async listData(_col, { conditions = [] }) {
+      const agC = conditions.find((c) => c.property === "AssignedUserGroupID");
+      const orC = conditions.find((c) => c.property === "AssignedUserOrGroupID" && c.id === "AssignedUserOrGroupFilter" && c.value === "G100");
+      let rows = Object.values(tickets);
+      if (agC) {
+        if (fail.group) throw errFor(fail.group);
+        rows = rows.filter((t) => agC.value.split("|").includes(t.c8));
+      } else if (orC) {
+        if (fail.orGroup) throw errFor(fail.orGroup);
+        rows = rows.filter((t) => t.c9 === "G100");
+      } else {
+        return { rows: [], total: 0 };
+      }
+      return { rows, total: rows.length };
+    },
+  };
+  const lookups = makeLookups(hda, kv);
+  const opts = (caps, extra = {}) => ({
+    filters: { ...emptyFilters(), statuses: ["S5"], participatingGroups: [{ id: "G100", label: "Paghe" }], ...extra },
+    size: 50,
+    fetchLimit: 50,
+    readRawRows: (rows) => rows.map((r) => rowReader.read(r)),
+    verifyRows: async (rows) => rows,
+    lookups,
+    caps,
+  });
+
+  const caps = {};
+  fail.group = "timeout";
+  const r1 = await searchParticipatingGroups(hda, opts(caps));
+  assert.deepEqual(r1.rows.map((r) => r.id), ["402Z"]);
+  assert.equal(caps.assignedGroupProp, undefined, "timeout: AssignedUserGroupID non viene spento");
+  fail.group = "";
+  const r2 = await searchParticipatingGroups(hda, opts(caps));
+  assert.deepEqual(r2.rows.map((r) => r.id).sort(), ["401Z", "402Z"], "con il portale di nuovo veloce 401Z torna a essere trovato");
+  assert.equal(caps.assignedGroupProp, "group");
+
+  const capsOr = {};
+  fail.orGroup = "timeout";
+  const r3 = await searchParticipatingGroups(hda, opts(capsOr));
+  assert.deepEqual(r3.rows.map((r) => r.id), ["401Z"]);
+  assert.equal(capsOr.assignedOrGroupOk, undefined, "timeout: AssignedUserOrGroupID non viene spento");
+  fail.orGroup = "";
+
+  const capsAssigned = {};
+  fail.group = "timeout";
+  await searchParticipatingGroups(hda, opts(capsAssigned, { assigned: [{ id: "U2", label: "Paolo" }] }));
+  assert.equal(capsAssigned.assignedGroupProp, undefined, "timeout con 'Assegnato a': nessuna modifica a caps");
+
+  const capsBad = {};
+  fail.group = "invalid";
+  fail.orGroup = "invalid";
+  await searchParticipatingGroups(hda, opts(capsBad)).catch(() => null);
+  assert.equal(capsBad.assignedGroupProp, "orGroup", "proprietà rifiutata dal portale: si passa ad AssignedUserOrGroupID");
+  assert.equal(capsBad.assignedOrGroupOk, false);
+});
+
+test("searchParticipatingGroups: un timeout su MODIFIEDTICKET multi-utente usa i singoli operatori solo per quella ricerca, senza salvare 'single' in caps", async () => {
+  const rowReader = makeRowReader(null);
+  const kv = memKv();
+  const users = groupUsers(["U1", "U2"]);
+  let pipeError = "timeout";
+  let probeError = false;
+  const hda = {
+    async projection(ent, conds) {
+      if (ent === "User" && conds[0] && conds[0].property === "DefaultUserGroupID") return users;
+      return [];
+    },
+    async listData(_col, { conditions = [], limit = 50 }) {
+      const mod = conditions.find((c) => c.extKey === "MODIFIEDTICKET");
+      if (!mod) return { rows: [], total: 0 };
+      const v = String(mod.value);
+      if (v.includes("|")) {
+        if (limit === 1) {
+          if (probeError) throw new Error("Il portale ha rifiutato la richiesta: Timeout expired.");
+          return { rows: [], total: 0 };
+        }
+        if (pipeError === "timeout") throw new Error("Il portale ha rifiutato la richiesta: Timeout expired.");
+        if (pipeError === "invalid") throw new Error("Il portale ha rifiutato la richiesta: valore non valido per MODIFIEDTICKET");
+        return { rows: [], total: 0 };
+      }
+      if (limit === 1) return { rows: [], total: 1 };
+      return { rows: [plainTicket(`${v}-1Z`)], total: 1 };
+    },
+  };
+  const lookups = makeLookups(hda, kv);
+  const opts = (caps) => ({
+    filters: { ...emptyFilters(), statuses: ["S5"], participatingGroups: [{ id: "G100", label: "Paghe" }] },
+    size: 50,
+    fetchLimit: 50,
+    readRawRows: (rows) => rows.map((r) => rowReader.read(r)),
+    verifyRows: async (rows) => rows,
+    lookups,
+    caps,
+  });
+
+  const capsPipe = { modifiedByMode: "pipe" };
+  const r1 = await searchParticipatingGroups(hda, opts(capsPipe));
+  assert.deepEqual(r1.rows.map((r) => r.id).sort(), ["U1-1Z", "U2-1Z"], "i ticket arrivano dai singoli operatori");
+  assert.equal(capsPipe.modifiedByMode, "pipe", "timeout: la calibrazione pipe resta");
+
+  pipeError = "invalid";
+  const capsNew = {};
+  await searchParticipatingGroups(hda, opts(capsNew));
+  assert.equal(capsNew.modifiedByMode, "single", "lista rifiutata dal portale: single salvato");
+
+  pipeError = "";
+  probeError = true;
+  const capsProbe = {};
+  const r3 = await searchParticipatingGroups(hda, opts(capsProbe));
+  assert.deepEqual(r3.rows.map((r) => r.id).sort(), ["U1-1Z", "U2-1Z"]);
+  assert.equal(capsProbe.modifiedByMode, undefined, "sonda u1|u2 in timeout: single solo per questa ricerca");
+});
+
+test("searchParticipatingGroups: un timeout sulle conversazioni per gruppo (User.DefaultUserGroupID) non spegne caps.convUserGroupRel", async () => {
+  const rowReader = makeRowReader(null);
+  const kv = memKv();
+  let convError = "timeout";
+  const hda = {
+    async projection(ent, conds) {
+      if (ent === "TicketConversationItem" && conds.some((c) => c.property === "User.DefaultUserGroupID")) {
+        throw new Error(convError === "timeout" ? "Il portale ha rifiutato la richiesta: Timeout expired." : "Il portale ha rifiutato la richiesta: Invalid column User.DefaultUserGroupID");
+      }
+      return [];
+    },
+    async listData() {
+      return { rows: [], total: 0 };
+    },
+  };
+  const lookups = makeLookups(hda, kv);
+  const opts = (caps) => ({
+    filters: { ...emptyFilters(), participatingGroups: [{ id: "G100", label: "Paghe" }] },
+    size: 50,
+    fetchLimit: 50,
+    readRawRows: (rows) => rows.map((r) => rowReader.read(r)),
+    verifyRows: async (rows) => rows,
+    lookups,
+    caps,
+  });
+  const caps = {};
+  await searchParticipatingGroups(hda, opts(caps));
+  assert.equal(caps.convUserGroupRel, undefined);
+  convError = "invalid";
+  await searchParticipatingGroups(hda, opts(caps));
+  assert.equal(caps.convUserGroupRel, false);
+});
+
+test("searchParticipatingGroups: il ripiego per timeout 'ticket aperti' usa gli stati aperti/in attesa (niente Chiuso, Risolto, Scartato)", async () => {
+  const rowReader = makeRowReader(null);
+  const kv = memKv();
+  const statusValues = [];
+  const hda = {
+    async projection(ent, conds) {
+      if (ent === "User" && conds[0] && conds[0].property === "DefaultUserGroupID") return groupUsers(["U1"]);
+      return [];
+    },
+    async listData(_col, { conditions = [] }) {
+      const mod = conditions.find((c) => c.extKey === "MODIFIEDTICKET");
+      if (!mod) return { rows: [], total: 0 };
+      const st = conditions.find((c) => c.property === "TicketStatusID");
+      if (!st) throw new Error("Si è verificato un errore durante il caricamento dei dati (timeout)");
+      statusValues.push(st.value);
+      return { rows: [plainTicket("A1Z")], total: 1 };
+    },
+  };
+  const lookups = makeLookups(hda, kv);
+  const notices = [];
+  const res = await searchParticipatingGroups(hda, {
+    filters: { ...emptyFilters(), participatingGroups: [{ id: "G100", label: "Paghe" }] },
+    size: 50,
+    fetchLimit: 50,
+    sort: [{ property: "c20", direction: "ASC" }],
+    readRawRows: (rows) => rows.map((r) => rowReader.read(r)),
+    verifyRows: async (rows) => rows,
+    lookups,
+    caps: {},
+    onNotice: (m) => notices.push(m),
+  });
+  assert.deepEqual(res.rows.map((r) => r.id), ["A1Z"]);
+  assert.equal(statusValues.length, 1);
+  const sent = statusValues[0].split("|");
+  assert.deepEqual(sent, openStatusIds());
+  for (const closed of ["S4", "S5", "S6"]) assert.ok(!sent.includes(closed), `${closed} non è uno stato aperto`);
+  assert.ok(sent.includes("Z4C") && sent.includes("Z5C"), "Riaperto e Assegnato sono tra gli aperti");
+  assert.match(notices[0], /ticket aperti/);
+});
+
+test("searchParticipatingGroups: con il solo 'Aperto fino al' le conversazioni sono cercate nella finestra che finisce a quella data", async () => {
+  const rowReader = makeRowReader(null);
+  const kv = memKv();
+  let convConds = null;
+  const inWindow = `/Date(${new Date(2023, 2, 10).getTime()})/`;
+  const parseMs = (v) => Number(/\d+/.exec(v)[0]);
+  const hda = {
+    async projection(ent, conds) {
+      if (ent === "User" && conds[0] && conds[0].property === "DefaultUserGroupID") return groupUsers(["U1"]);
+      if (ent === "TicketConversationItem") {
+        convConds = conds;
+        const gt = conds.find((c) => c.property === "FirstUpdate" && c.op === "gt");
+        const le = conds.find((c) => c.property === "FirstUpdate" && c.op === "le");
+        const t = parseMs(inWindow);
+        if ((!gt || t > parseMs(gt.value)) && (!le || t <= parseMs(le.value))) return [{ TicketID: "C1Z", UserID: "U1", FirstUpdate: inWindow }];
+        return [];
+      }
+      return [];
+    },
+    async listData(_col, { conditions = [] }) {
+      const idC = conditions.find((c) => c.property === "ID");
+      if (idC && idC.value === "C1Z") return { rows: [plainTicket("C1Z")], total: 1 };
+      return { rows: [], total: 0 };
+    },
+  };
+  const lookups = makeLookups(hda, kv);
+  const res = await searchParticipatingGroups(hda, {
+    filters: { ...emptyFilters(), dateTo: "2023-03-31", participatingGroups: [{ id: "G100", label: "Paghe" }] },
+    size: 50,
+    fetchLimit: 50,
+    readRawRows: (rows) => rows.map((r) => rowReader.read(r)),
+    verifyRows: async (rows) => rows,
+    lookups,
+    caps: {},
+  });
+  const gt = convConds.find((c) => c.property === "FirstUpdate" && c.op === "gt");
+  const le = convConds.find((c) => c.property === "FirstUpdate" && c.op === "le");
+  assert.equal(gt.value, formatTouchMsDate("2022-12-01", false), "inizio finestra: 120 giorni prima di 'Aperto fino al'");
+  assert.equal(le.value, formatTouchMsDate("2023-03-31", true));
+  assert.deepEqual(res.rows.map((r) => r.id), ["C1Z"]);
+});
+
+test("searchParticipatingGroups: il controllo conversazioni del fallback Oggetto riconosce anche i TicketID con spazi", async () => {
+  const rowReader = makeRowReader(null);
+  const kv = memKv();
+  const hda = {
+    async projection(ent, conds) {
+      if (ent === "User" && conds[0] && conds[0].property === "DefaultUserGroupID") return groupUsers(["U1"], "G200");
+      if (ent === "TicketConversationItem") {
+        const tidC = conds.find((c) => c.property === "TicketID");
+        if (tidC && tidC.value.includes("8401Z")) return [{ TicketID: "8401Z  ", UserID: "U1" }];
+      }
+      return [];
+    },
+    async listData(_col, { conditions = [] }) {
+      if (conditions.find((c) => c.property === "Subject")) return { rows: [plainTicket("8401Z")], total: 1 };
+      return { rows: [], total: 0 };
+    },
+  };
+  const lookups = makeLookups(hda, kv);
+  const res = await searchParticipatingGroups(hda, {
+    filters: { ...emptyFilters(), text: "codice_raro_abc", participatingGroups: [{ id: "G200", label: "Centro studi" }] },
+    size: 50,
+    fetchLimit: 50,
+    readRawRows: (rows) => rows.map((r) => rowReader.read(r)),
+    verifyRows: async (rows) => rows,
+    fallbackToSubject: (f) => ({ ...f, text: "", subject: f.text }),
+    lookups,
+    caps: { modifiedByMode: "single" },
+  });
+  assert.deepEqual(res.rows.map((r) => r.id), ["8401Z"]);
+});
+
+// Ramo 4a (ticket dalle conversazioni): non attende MODIFIEDTICKET quando non può cambiare il risultato
+function convFetchScenario({ text = "", users = ["U1", "U2"], modDelay = 0, modFail = false, extraConv = 0 } = {}) {
+  const events = [];
+  const now = Date.now();
+  const ms = (daysAgo) => `/Date(${now - daysAgo * 86400000})/`;
+  const owned = Array.from({ length: 50 }, (_, i) => ({ ...plainTicket(`O${String(i).padStart(2, "0")}Z`), c37: "G100" }));
+  const tickets = Object.fromEntries(owned.map((t) => [t.c23, t]));
+  for (const id of ["A1Z", "M1Z", "C1Z", "C2Z", "C3Z"]) tickets[id] = tickets[id] || plainTicket(id);
+  tickets["A1Z"] = { ...tickets["A1Z"], c8: "G100" };
+  const conv = [
+    { TicketID: "C1Z", UserID: users[0], FirstUpdate: ms(1) },
+    { TicketID: "C2Z", UserID: users[0], FirstUpdate: ms(2) },
+    { TicketID: "O01Z", UserID: users[0], FirstUpdate: ms(3) },
+    { TicketID: "C3Z", UserID: users[0], FirstUpdate: ms(4) },
+  ];
+  for (let i = 0; i < extraConv; i++) {
+    const id = `E${String(i).padStart(3, "0")}Z`;
+    tickets[id] = plainTicket(id);
+    conv.push({ TicketID: id, UserID: users[0], FirstUpdate: ms(5 + i) });
+  }
+  const hda = {
+    async projection(ent, conds) {
+      if (ent === "User") return conds[0] && conds[0].property === "DefaultUserGroupID" ? groupUsers(users) : [];
+      if (ent === "TicketConversationItem") return conv;
+      return [];
+    },
+    async listData(_col, { conditions = [], start = 0, limit = 50 }) {
+      const findP = (p) => conditions.find((c) => c.property === p);
+      if (findP("OwnerUserGroupID")) return { rows: owned.slice(start, start + limit), total: 120 };
+      if (findP("AssignedUserGroupID")) return { rows: [tickets["A1Z"]], total: 1 };
+      if (findP("AssignedUserOrGroupID")) return { rows: [], total: 0 };
+      if (conditions.find((c) => c.extKey === "MODIFIEDTICKET")) {
+        events.push("mod_start");
+        if (modDelay) await sleep(modDelay);
+        events.push("mod_end");
+        if (modFail) throw new Error("Il portale ha rifiutato la richiesta: errore interno");
+        return { rows: [tickets["M1Z"], tickets["C2Z"]], total: 2 };
+      }
+      if (findP("ID")) {
+        events.push("id_batch");
+        const ids = findP("ID").value.split("|");
+        return { rows: ids.map((id) => tickets[id]).filter(Boolean), total: ids.length };
+      }
+      return { rows: [], total: 0 };
+    },
+  };
+  const rowReader = makeRowReader(null);
+  const run = () =>
+    searchParticipatingGroups(hda, {
+      filters: { ...emptyFilters(), text, participatingGroups: [{ id: "G100", label: "Paghe" }] },
+      size: 50,
+      fetchLimit: 50,
+      readRawRows: (rows) => rows.map((r) => rowReader.read(r)),
+      verifyRows: async (rows) => rows,
+      lookups: makeLookups(hda, memKv()),
+      caps: { modifiedByMode: "pipe" },
+    });
+  return { events, run };
+}
+
+const summary = (res) => ({ ids: res.rows.map((r) => r.id), total: res.total, hasMore: res.hasMore });
+const ownedIds = Array.from({ length: 50 }, (_, i) => `O${String(i).padStart(2, "0")}Z`);
+
+for (const text of ["", "cedolino"]) {
+  test(`searchParticipatingGroups (${text ? "parola + " : "solo "}Gruppo partecipante, pipe): i ticket delle conversazioni non aspettano MODIFIEDTICKET e il risultato non cambia`, async () => {
+    const slow = convFetchScenario({ text, modDelay: 120 });
+    const slowRes = await slow.run();
+    assert.ok(slow.events.indexOf("id_batch") !== -1 && slow.events.indexOf("id_batch") < slow.events.indexOf("mod_end"), `batch ID prima della fine di MODIFIEDTICKET: ${JSON.stringify(slow.events)}`);
+    const fast = convFetchScenario({ text, modDelay: 0 });
+    const fastRes = await fast.run();
+    const expected = { ids: [...ownedIds, "A1Z", "M1Z", "C2Z", "C1Z", "C3Z"], total: 120, hasMore: true };
+    assert.deepStrictEqual(summary(slowRes), expected);
+    assert.deepStrictEqual(summary(fastRes), expected);
+  });
+}
+
+test("searchParticipatingGroups (pipe): con più parole o più di 80 ID da recuperare i ticket delle conversazioni aspettano ancora MODIFIEDTICKET", async () => {
+  const twoWords = convFetchScenario({ text: "cedolino paghe", modDelay: 40 });
+  const twoRes = await twoWords.run();
+  assert.ok(twoWords.events.indexOf("id_batch") > twoWords.events.indexOf("mod_end"), `più parole: ${JSON.stringify(twoWords.events)}`);
+  assert.deepStrictEqual(summary(twoRes), { ids: [...ownedIds, "A1Z", "M1Z", "C2Z", "C1Z", "C3Z"], total: 120, hasMore: true });
+
+  const many = convFetchScenario({ modDelay: 40, extraConv: 100 });
+  const manyRes = await many.run();
+  const firstBatch = many.events.indexOf("id_batch");
+  assert.ok(firstBatch > many.events.indexOf("mod_end"), `oltre 80 ID: ${JSON.stringify(many.events)}`);
+  assert.equal(many.events.filter((e) => e === "id_batch").length, 2, "80 ID in 2 blocchi da 40");
+  // C2Z (già da MODIFIEDTICKET) non occupa uno degli 80 posti: arrivano C1Z, C3Z e i primi 78 extra
+  assert.deepStrictEqual(manyRes.rows.slice(51).map((r) => r.id), ["M1Z", "C2Z", "C1Z", "C3Z", ...Array.from({ length: 78 }, (_, i) => `E${String(i).padStart(3, "0")}Z`)]);
+});
+
+test("searchParticipatingGroups: se MODIFIEDTICKET fallisce (errore non fatale) i ticket delle conversazioni arrivano comunque, come prima", async () => {
+  const sc = convFetchScenario({ users: ["U1"], modDelay: 40, modFail: true });
+  const res = await sc.run();
+  assert.deepStrictEqual(summary(res), { ids: [...ownedIds, "A1Z", "C1Z", "C2Z", "C3Z"], total: 120, hasMore: true });
+});

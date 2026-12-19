@@ -14,8 +14,17 @@ import { statusInfo, STATUS_GROUPS, statusesOfGroup } from "./statuses.js";
 
 export const DOMAIN_CONDITION = { property: "id", value: "1", op: "eq", extKey: "TICKETDOMAIN", id: "Domain" };
 
-/** I 7 stati "aperti / in lavorazione" che Touch preimposta quando non ci sono altri filtri. */
-export const OPEN_STATUS_IDS = ["S1", "S2", "S3", "S4", "S5", "S6", "S7"];
+/**
+ * Stati "aperti" (gruppi Aperti e In attesa di statuses.js, senza i chiusi: Chiuso, Risolto, Scartato…),
+ * usati quando una ricerca troppo larga va ristretta ai ticket aperti.
+ * Si calcola al momento della chiamata: statuses.js aggiunge gli stati del portale quando arrivano.
+ */
+export function openStatusIds() {
+  return [...statusesOfGroup("open"), ...statusesOfGroup("waiting")];
+}
+
+/** Gli stessi stati di openStatusIds(), letti all'avvio (senza gli stati arrivati dopo dal portale): meglio openStatusIds(). */
+export const OPEN_STATUS_IDS = openStatusIds();
 
 // key: chiave nello stato dell'interfaccia; touchId: itemId del filtro nell'elenco Touch
 export const FILTER_DEFS = [

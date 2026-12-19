@@ -10,6 +10,9 @@ const DAY = 86400000;
 const NON_OPERATOR_ID = /^#|^CP$|^G\d/i;
 const USER_SEARCH_TTL = 2 * 60 * 1000;
 const USER_SEARCH_BACKOFF_MS = 30 * 1000;
+// volte in cui un operatore di confronto, una colonna o un filtro fallisce per un errore passeggero mentre il
+// ripiego subito dopo risponde: alla terza si considera rifiutato dal portale (un rifiuto esplicito vale subito)
+const USER_SEARCH_TRANSIENT_STRIKES = 3;
 const USER_SEARCH_OPS = [
   { key: "like:1", op: "like", wrap: true, mode: "contains" },
   { key: "ct:0", op: "ct", wrap: false, mode: "contains" },
@@ -44,6 +47,28 @@ function parseActiveFlag(v) {
   return undefined;
 }
 
+/** { inactive } solo se il portale ha restituito un valore Active riconoscibile: un valore mancante non cancella quello noto. */
+function activeExtra(v) {
+  const flag = parseActiveFlag(v);
+  return flag === undefined ? {} : { inactive: !flag };
+}
+
+/**
+ * Errore passeggero (portale o rete non disponibili, timeout, HTTP 5xx/408/429, collegamento del portale):
+ * non dice nulla su colonne, filtri o operatori accettati, quindi non va memorizzato come "non supportato".
+ */
+function isTransientError(e) {
+  const info = (e && e.info) || {};
+  const status = Number(info.status) || 0;
+  return Boolean(
+    info.infra ||
+      status >= 500 ||
+      status === 408 ||
+      status === 429 ||
+      /raggiungibile|timeout|tempo limite|scaduto|failed to fetch|networkerror|could not establish connection|message port closed/i.test(String((e && e.message) || "")),
+  );
+}
+
 export function makeLookups(hda, { kvGet, kvSet, log = () => {} }) {
   const lists = {
     groups: new Map(),
@@ -67,16 +92,37 @@ export function makeLookups(hda, { kvGet, kvSet, log = () => {} }) {
   let userActiveColOk = null; // Active in Projection("User")
   let userActiveFilter = null; // null | true | "true" | false
   let userSearchOp = null; // null | { key, op, wrap, mode }
-  const userSearchOpBad = new Set();
+  const userSearchOpBad = new Set(); // operatori di confronto rifiutati dal portale
+  const transientStrikes = new Map(); // capacità → errori passeggeri seguiti da un ripiego riuscito
   let userMultiCondOk = null; // più condizioni FullName in AND in Projection("User")
   const userSearchCache = new Map(); // normQ → { at, ids, complete, mode, q }
   let userSearchBackoffUntil = 0;
   let relGroupUserOk = null; // Relations.User.ID in Projection("UserGroup")
-  let fullAt = 0; // quando sono stati caricati gli elenchi completi (resta valido 7 giorni)
+  const loadedAt = {}; // elenco → quando è stato caricato completo (ciascuno resta valido 7 giorni)
   const inflight = {}; // un solo caricamento alla volta per elenco (si scrive mentre carica)
   const failed = {}; // elenchi non disponibili: non si riprova a ogni tasto
   let dirty = false;
   let saveTimer = null;
+
+  /**
+   * Una capacità (operatore, colonna, filtro) è fallita per un errore passeggero mentre il ripiego ha risposto:
+   * vero alla USER_SEARCH_TRANSIENT_STRIKES-esima volta (allora la si tratta come rifiutata dal portale).
+   */
+  function transientStrike(key) {
+    const n = (transientStrikes.get(key) || 0) + 1;
+    if (n < USER_SEARCH_TRANSIENT_STRIKES) {
+      transientStrikes.set(key, n);
+      return false;
+    }
+    transientStrikes.delete(key);
+    return true;
+  }
+
+  /** Chiave con cui l'operatore è in lists.users (grafia canonica), anche se l'ID arriva con maiuscole/minuscole diverse. */
+  function userKey(id) {
+    const s = String(id == null ? "" : id).trim();
+    return lists.users.has(s) ? s : userKeyByUpper.get(s.toUpperCase()) || s;
+  }
 
   function addUserGroup(userId, groupId) {
     const uid = String(userId || "").trim();
@@ -192,16 +238,23 @@ export function makeLookups(hda, { kvGet, kvSet, log = () => {} }) {
     saveTimer = setTimeout(async () => {
       saveTimer = null;
       dirty = false;
-      const o = {};
-      for (const [k, m] of Object.entries(lists)) o[k] = [...m.values()].slice(0, 30000);
-      // il segno "elenco completo" va salvato insieme, altrimenti al riavvio si riscaricherebbe tutto
-      const full = fullAt ? { at: fullAt, loaded: { ...loaded } } : undefined;
-      const now = Date.now();
-      const groupUsers = [];
-      for (const [k, v] of groupUsersCache.entries()) {
-        if (v && now - v.at < GROUP_USERS_TTL) groupUsers.push([k, v]);
+      try {
+        const o = {};
+        for (const [k, m] of Object.entries(lists)) o[k] = [...m.values()].slice(0, 30000);
+        // il segno "elenco completo" va salvato insieme (con l'istante di ciascun elenco), altrimenti al riavvio si riscaricherebbe tutto;
+        // at/loaded restano nel formato precedente (con l'istante più vecchio) per le versioni che leggono solo quelli
+        const times = Object.values(loadedAt);
+        const full = times.length ? { loadedAt: { ...loadedAt }, at: Math.min(...times), loaded: { ...loaded } } : undefined;
+        const now = Date.now();
+        const groupUsers = [];
+        for (const [k, v] of groupUsersCache.entries()) {
+          if (v && now - v.at < GROUP_USERS_TTL) groupUsers.push([k, v]);
+        }
+        await kvSet("lookups", { at: now, groupsVer: 2, ...o, full, ...(groupUsers.length ? { groupUsers } : {}) });
+      } catch (e) {
+        dirty = true; // si riprova al prossimo salvataggio
+        log(`salvataggio elenchi: ${(e && e.message) || e}`);
       }
-      await kvSet("lookups", { at: now, groupsVer: 2, ...o, full, ...(groupUsers.length ? { groupUsers } : {}) });
     }, 1500);
   }
 
@@ -264,9 +317,25 @@ export function makeLookups(hda, { kvGet, kvSet, log = () => {} }) {
         }
       }
     }
-    if (saved.full && Date.now() - (saved.full.at || 0) < 7 * DAY) {
-      Object.assign(loaded, saved.full.loaded || {});
-      fullAt = saved.full.at;
+    if (saved.full) {
+      const now = Date.now();
+      const fresh = (t) => Number.isFinite(t) && t > 0 && now - t < 7 * DAY;
+      if (saved.full.loadedAt && typeof saved.full.loadedAt === "object") {
+        for (const [k, t] of Object.entries(saved.full.loadedAt)) {
+          if (k in loaded && fresh(t)) {
+            loaded[k] = true;
+            loadedAt[k] = t;
+          }
+        }
+      } else if (fresh(saved.full.at)) {
+        // formato precedente: un solo istante per tutti gli elenchi
+        for (const [k, v] of Object.entries(saved.full.loaded || {})) {
+          if (k in loaded && v === true) {
+            loaded[k] = true;
+            loadedAt[k] = saved.full.at;
+          }
+        }
+      }
     }
   }
 
@@ -329,7 +398,7 @@ export function makeLookups(hda, { kvGet, kvSet, log = () => {} }) {
     if (kind === "groups") {
       const rows = await tryProjection(["UserGroup", "UserGroups"], ["ID", "Description", "Active"], 5000);
       if (rows && rows.length) {
-        rows.forEach((r) => add("groups", r.ID, r.Description, { inactive: r.Active === false }));
+        rows.forEach((r) => add("groups", r.ID, r.Description, activeExtra(r.Active)));
         ok = true;
       }
     } else if (kind === "users") {
@@ -337,14 +406,15 @@ export function makeLookups(hda, { kvGet, kvSet, log = () => {} }) {
       if (rows && rows.length) {
         rows.forEach((r) => {
           const defG = String(r.DefaultUserGroupID || "").trim();
-          add("users", r.ID, r.FullName || r.ID, { inactive: r.Active === false, defaultGroupId: defG, fromServer: true });
+          add("users", r.ID, r.FullName || r.ID, { ...activeExtra(r.Active), defaultGroupId: defG, fromServer: true });
         });
         loaded.userGroups = true;
+        loadedAt.userGroups = Date.now();
         ok = true;
       } else {
         rows = await tryProjection(["User", "Users"], ["ID", "FullName", "Active"], 30000);
         if (rows && rows.length) {
-          rows.forEach((r) => add("users", r.ID, r.FullName, { inactive: r.Active === false, fromServer: true }));
+          rows.forEach((r) => add("users", r.ID, r.FullName, { ...activeExtra(r.Active), fromServer: true }));
           ok = true;
         }
       }
@@ -430,9 +500,11 @@ export function makeLookups(hda, { kvGet, kvSet, log = () => {} }) {
     }
     loaded[kind] = ok;
     if (ok) {
-      fullAt = Date.now();
+      loadedAt[kind] = Date.now();
       dirty = true;
       scheduleSave();
+    } else {
+      delete loadedAt[kind];
     }
     return ok;
   }
@@ -498,12 +570,18 @@ export function makeLookups(hda, { kvGet, kvSet, log = () => {} }) {
     levels.push({ id: "min", cols: ["ID", "FullName"] });
 
     let lastErr = null;
+    const levelErrs = [];
     for (let i = 0; i < levels.length; i++) {
       const lv = levels[i];
       try {
         const rows = await hda.projection("User", conds, lv.cols, lim, signal);
+        transientStrikes.delete(`col:${lv.id}`);
         if (i > 0) {
           for (let j = 0; j < i; j++) {
+            // si rinuncia a una colonna solo se il portale l'ha rifiutata (un errore passeggero conta solo se si ripete)
+            const err = levelErrs[j];
+            const refused = isTransientError(err) ? transientStrike(`col:${levels[j].id}`) : isUserColError(err);
+            if (!refused) continue;
             const prevId = levels[j].id;
             if (prevId === "full") userGroupDotOk = false;
             else if (prevId === "noDot") userDefGroupColOk = false;
@@ -518,6 +596,7 @@ export function makeLookups(hda, { kvGet, kvSet, log = () => {} }) {
       } catch (e) {
         if (e && (e.name === "AbortError" || e.name === "AuthError")) throw e;
         lastErr = e;
+        levelErrs[i] = e;
         log(`ricerca operatori (colonne ${lv.id}): ${e.message}`);
         if (lv.id !== "full" && !isUserColError(e)) break;
       }
@@ -743,7 +822,7 @@ export function makeLookups(hda, { kvGet, kvSet, log = () => {} }) {
       } catch (e) {
         if (e && (e.name === "AbortError" || e.name === "AuthError")) throw e;
         const withoutActive = await projectionUsers(nameConds, lim, signal);
-        userActiveFilter = false;
+        if (!isTransientError(e) || transientStrike("activeFilter")) userActiveFilter = false;
         return withoutActive;
       }
       if (rows.length > 0) {
@@ -819,9 +898,16 @@ export function makeLookups(hda, { kvGet, kvSet, log = () => {} }) {
           : rawWords;
         isSingleWordQuery = queryWords.length === 1;
         const primaryWord = [...rawWords].sort((a, b) => b.length - a.length)[0];
-        const candidates = userSearchOp
+        let candidates = userSearchOp
           ? [userSearchOp]
           : USER_SEARCH_OPS.filter((c) => !userSearchOpBad.has(c.key));
+        if (!candidates.length) {
+          // tutti scartati: si riprova da capo (il backoff di 30 s limita già i tentativi)
+          userSearchOpBad.clear();
+          candidates = USER_SEARCH_OPS.slice();
+        }
+        const rejectedNow = []; // rifiutati dal portale in questa ricerca: scartati solo se un altro operatore risponde
+        const transientNow = []; // falliti per un errore passeggero: la scelta dell'operatore non si fissa
         let jumpedToSw = false;
 
         for (let i = 0; i < candidates.length; i++) {
@@ -853,13 +939,15 @@ export function makeLookups(hda, { kvGet, kvSet, log = () => {} }) {
                 lim = 80;
                 const val = cand.wrap ? `%${primaryWord}%` : primaryWord;
                 rows = await runWithActive([{ property: "FullName", op: cand.op, value: val }], lim);
-                userMultiCondOk = false;
+                if (!isTransientError(multiErr) || transientStrike("multiCond")) userMultiCondOk = false;
               }
             }
             serverOk = true;
             usedMode = cand.mode;
+            transientStrikes.delete(`op:${cand.key}`);
             if (rows.length > 0) {
-              userSearchOp = cand;
+              // se un operatore preferito è fallito solo per un errore passeggero, alla prossima ricerca si riprova
+              if (!transientNow.length) userSearchOp = cand;
               serverRows = rows;
               usedLim = lim;
               break;
@@ -877,8 +965,15 @@ export function makeLookups(hda, { kvGet, kvSet, log = () => {} }) {
           } catch (e) {
             if (e && (e.name === "AbortError" || e.name === "AuthError")) throw e;
             lastErr = e;
-            if (!userSearchOp) userSearchOpBad.add(cand.key);
+            if (!userSearchOp) (isTransientError(e) ? transientNow : rejectedNow).push(cand.key);
             log(`ricerca operatori (${cand.key}): ${e.message}`);
+          }
+        }
+        if (serverOk) {
+          // il portale ha risposto: gli errori degli altri operatori riguardano l'operatore, non la rete
+          for (const k of rejectedNow) userSearchOpBad.add(k);
+          for (const k of transientNow) {
+            if (transientStrike(`op:${k}`)) userSearchOpBad.add(k);
           }
         }
       }
@@ -927,9 +1022,10 @@ export function makeLookups(hda, { kvGet, kvSet, log = () => {} }) {
     const directHits = new Set();
 
     if (cached && Date.now() - cached.at < GROUP_USERS_TTL) {
-      for (const uid of cached.ids) directHits.add(uid);
+      for (const uid of cached.ids) directHits.add(userKey(uid));
     } else if (typeof hda.projection === "function") {
       let fetchedOk = false;
+      let partial = false; // un'interrogazione non ha risposto: il risultato parziale non va in cache
       const defTask = (async () => {
         try {
           const cond = want.length > 1
@@ -952,24 +1048,29 @@ export function makeLookups(hda, { kvGet, kvSet, log = () => {} }) {
                     })
                     .catch((err) => {
                       if (err && (err.name === "AbortError" || err.name === "AuthError")) throw err;
+                      partial = true;
                       return [];
                     }),
                 ),
               );
               defRows = per.flat();
+            } else {
+              partial = true;
             }
           }
           if (Array.isArray(defRows)) {
             for (const r of defRows) {
               const uid = String((r && r.ID) || "").trim();
-              if (uid && !/^G\d/i.test(uid)) directHits.add(uid);
               const defG = String(r.DefaultUserGroupID || "").trim();
-              add("users", r.ID, r.FullName || r.ID, { inactive: r.Active === false, defaultGroupId: defG });
-              if (defG) addUserGroup(r.ID, defG);
+              add("users", r.ID, r.FullName || r.ID, { ...activeExtra(r.Active), defaultGroupId: defG });
+              // dopo add(): si usa la grafia canonica dell'ID (non due voci per lo stesso operatore)
+              if (uid && !/^G\d/i.test(uid)) directHits.add(userKey(uid));
+              if (defG) addUserGroup(userKey(uid), defG);
             }
           }
         } catch (e) {
           if (e && (e.name === "AbortError" || e.name === "AuthError")) throw e;
+          partial = true;
           log(`operatori del gruppo (DefaultUserGroupID): ${e.message}`);
         }
       })();
@@ -986,26 +1087,28 @@ export function makeLookups(hda, { kvGet, kvSet, log = () => {} }) {
               if (Array.isArray(relRows)) {
                 for (const r of relRows) {
                   const uid = String((r && r.ID) || "").trim();
-                  if (uid && !/^G\d/i.test(uid)) directHits.add(uid);
                   const defG = String(r.DefaultUserGroupID || "").trim();
                   add("users", r.ID, r.FullName || r.ID, {
-                    inactive: r.Active === false,
+                    ...activeExtra(r.Active),
                     defaultGroupId: defG,
                     groups: want.length === 1 ? [want[0]] : [],
                   });
-                  if (want.length === 1) addUserGroup(r.ID, want[0]);
+                  if (uid && !/^G\d/i.test(uid)) directHits.add(userKey(uid));
+                  if (want.length === 1) addUserGroup(userKey(uid), want[0]);
                 }
               }
             } catch (e) {
               if (e && (e.name === "AbortError" || e.name === "AuthError")) throw e;
-              relUserGroupOk = false;
+              // errore passeggero: si riproverà (risultato parziale, non in cache); altrimenti il portale non la supporta
+              if (isTransientError(e)) partial = true;
+              else relUserGroupOk = false;
               log(`relazione gruppi utente: ${e.message}`);
             }
           })()
         : Promise.resolve();
 
       await Promise.all([defTask, relTask]);
-      if (fetchedOk) {
+      if (fetchedOk && !partial) {
         groupUsersCache.delete(cacheKey);
         groupUsersCache.set(cacheKey, { at: Date.now(), ids: [...directHits] });
         while (groupUsersCache.size > 60) groupUsersCache.delete(groupUsersCache.keys().next().value);
@@ -1027,7 +1130,13 @@ export function makeLookups(hda, { kvGet, kvSet, log = () => {} }) {
       const cur = String(currentUserId || "").trim();
       const curG = String(defaultGroupId || "").trim();
       if (cur && curG && want.includes(curG) && !/^G\d/i.test(cur)) ids.add(cur);
-      return [...ids];
+      // una sola voce per operatore, nella grafia canonica (gli ID possono arrivare con maiuscole/minuscole diverse)
+      const byUpper = new Map();
+      for (const id of ids) {
+        const k = userKey(id);
+        if (!byUpper.has(k.toUpperCase())) byUpper.set(k.toUpperCase(), k);
+      }
+      return [...byUpper.values()];
     };
 
     let matched = collect();
@@ -1036,13 +1145,13 @@ export function makeLookups(hda, { kvGet, kvSet, log = () => {} }) {
       matched = collect();
     }
 
-    const curId = String(currentUserId || "").trim();
+    const curUp = String(currentUserId || "").trim().toUpperCase();
     matched.sort((a, b) => {
-      const aMe = curId && a === curId ? 0 : 1;
-      const bMe = curId && b === curId ? 0 : 1;
+      const aMe = curUp && a.toUpperCase() === curUp ? 0 : 1;
+      const bMe = curUp && b.toUpperCase() === curUp ? 0 : 1;
       if (aMe !== bMe) return aMe - bMe;
-      const ua = lists.users.get(a);
-      const ub = lists.users.get(b);
+      const ua = lists.users.get(userKey(a));
+      const ub = lists.users.get(userKey(b));
       const ia = ua && ua.inactive ? 1 : 0;
       const ib = ub && ub.inactive ? 1 : 0;
       if (ia !== ib) return ia - ib;
@@ -1050,7 +1159,7 @@ export function makeLookups(hda, { kvGet, kvSet, log = () => {} }) {
     });
 
     const activeIds = matched.filter((id) => {
-      const u = lists.users.get(id);
+      const u = lists.users.get(userKey(id));
       return !(u && u.inactive);
     });
     scheduleSave();
@@ -1060,7 +1169,7 @@ export function makeLookups(hda, { kvGet, kvSet, log = () => {} }) {
   function userGroupLabel(userId) {
     const uid = String(userId || "").trim();
     if (!uid || /^#|^CP$|^G\d/i.test(uid)) return "";
-    const u = lists.users.get(uid);
+    const u = lists.users.get(userKey(uid));
     if (!u) return "";
     if (u.defaultGroupName) return String(u.defaultGroupName).trim();
     if (u.defaultGroupId) {
@@ -1086,6 +1195,7 @@ export function makeLookups(hda, { kvGet, kvSet, log = () => {} }) {
     if (!uids.length) return {};
 
     const missingUids = uids.filter((uid) => !userGroupLabel(uid) && !checkedUsers.has(uid));
+    let hadTransient = false; // una richiesta è fallita per un errore passeggero (rete, timeout, 5xx)
 
     if (missingUids.length) {
       // 1. Tentativo veloce in blocco via Projection("User", ID in ...)
@@ -1100,7 +1210,8 @@ export function makeLookups(hda, { kvGet, kvSet, log = () => {} }) {
             userGroupDotOk = true;
           } catch (e) {
             if (e && (e.name === "AbortError" || e.name === "AuthError")) throw e;
-            if (/column|property|field|expression|invalid|unknown|defaultusergroup/i.test(String(e.message || ""))) {
+            // si rinuncia alla colonna solo se il portale l'ha rifiutata (si ripiega comunque sotto senza)
+            if (!isTransientError(e) && /column|property|field|expression|invalid|unknown|defaultusergroup/i.test(String(e.message || ""))) {
               userGroupDotOk = false;
             }
             log(`reparto operatori (User.DefaultUserGroup.Description): ${e.message}`);
@@ -1111,6 +1222,7 @@ export function makeLookups(hda, { kvGet, kvSet, log = () => {} }) {
             rows = await hda.projection("User", cond, ["ID", "FullName", "Active", "DefaultUserGroupID"], 200, signal);
           } catch (e) {
             if (e && (e.name === "AbortError" || e.name === "AuthError")) throw e;
+            if (isTransientError(e)) hadTransient = true;
             log(`reparto operatori (Projection User): ${e.message}`);
           }
         }
@@ -1121,7 +1233,7 @@ export function makeLookups(hda, { kvGet, kvSet, log = () => {} }) {
             const defGName = String(r["DefaultUserGroup.Description"] || "").trim();
             if (defG && defGName) add("groups", defG, defGName);
             add("users", r.ID, r.FullName || r.ID, {
-              inactive: r.Active === false,
+              ...activeExtra(r.Active),
               ...(defG ? { defaultGroupId: defG } : {}),
               ...(defGName ? { defaultGroupName: defGName } : {}),
             });
@@ -1132,7 +1244,7 @@ export function makeLookups(hda, { kvGet, kvSet, log = () => {} }) {
       // 2. Per gli operatori non restituiti da Projection (es. altri reparti / 2° livello),
       // legge la scheda diretta GetObjectAndDescription/<uid>?entity=Users (stesso endpoint usato da Touch).
       const stillNoGroupId = missingUids.filter((uid) => {
-        const u = lists.users.get(uid);
+        const u = lists.users.get(userKey(uid));
         return !(u && (u.defaultGroupName || u.defaultGroupId));
       });
       if (stillNoGroupId.length && typeof hda.getObject === "function") {
@@ -1142,12 +1254,13 @@ export function makeLookups(hda, { kvGet, kvSet, log = () => {} }) {
             if (obj && (obj.ID || obj.FullName || obj.ObjectDescription)) {
               const defG = String(obj.DefaultUserGroupID || "").trim();
               add("users", obj.ID || uid, obj.FullName || obj.ObjectDescription || uid, {
-                inactive: obj.Active === false,
+                ...activeExtra(obj.Active),
                 ...(defG ? { defaultGroupId: defG } : {}),
               });
             }
           } catch (e) {
             if (e && (e.name === "AbortError" || e.name === "AuthError")) throw e;
+            if (isTransientError(e)) hadTransient = true;
             log(`scheda operatore ${uid}: ${e.message}`);
           }
         });
@@ -1155,7 +1268,7 @@ export function makeLookups(hda, { kvGet, kvSet, log = () => {} }) {
 
       // 3. Se un operatore non ha DefaultUserGroupID valorizzato, prova la relazione inversa UserGroup(Relations.User.ID)
       const stillEmpty = missingUids.filter((uid) => {
-        const u = lists.users.get(uid);
+        const u = lists.users.get(userKey(uid));
         return !(u && (u.defaultGroupName || u.defaultGroupId || (Array.isArray(u.groups) && u.groups.length)));
       });
       if (stillEmpty.length && relGroupUserOk !== false && typeof hda.projection === "function") {
@@ -1166,8 +1279,8 @@ export function makeLookups(hda, { kvGet, kvSet, log = () => {} }) {
             relGroupUserOk = true;
             const pick = (gRows || []).find((g) => g && g.ID && g.Description && g.Active !== false) || (gRows || []).find((g) => g && g.ID && g.Description);
             if (pick) {
-              add("groups", pick.ID, pick.Description, { inactive: pick.Active === false });
-              const prev = lists.users.get(uid);
+              add("groups", pick.ID, pick.Description, activeExtra(pick.Active));
+              const prev = lists.users.get(userKey(uid));
               add("users", uid, (prev && prev.label) || uid, {
                 defaultGroupId: String(pick.ID).trim(),
                 defaultGroupName: String(pick.Description).trim(),
@@ -1175,8 +1288,12 @@ export function makeLookups(hda, { kvGet, kvSet, log = () => {} }) {
             }
           } catch (e) {
             if (e && (e.name === "AbortError" || e.name === "AuthError")) throw e;
-            relGroupUserOk = false;
             log(`relazione UserGroup per operatore: ${e.message}`);
+            if (isTransientError(e)) {
+              hadTransient = true;
+              break; // portale non disponibile ora: si riproverà alla prossima richiesta
+            }
+            relGroupUserOk = false;
           }
         }
       }
@@ -1186,7 +1303,7 @@ export function makeLookups(hda, { kvGet, kvSet, log = () => {} }) {
     const missingGids = [];
     const seenG = new Set();
     for (const uid of uids) {
-      const u = lists.users.get(uid);
+      const u = lists.users.get(userKey(uid));
       if (!u || u.defaultGroupName) continue;
       const cand = [u.defaultGroupId, ...(Array.isArray(u.groups) ? u.groups : [])].filter(Boolean);
       for (const gid of cand) {
@@ -1205,7 +1322,7 @@ export function makeLookups(hda, { kvGet, kvSet, log = () => {} }) {
             : [{ property: "ID", op: "eq", value: missingGids[0] }];
           const gRows = await hda.projection("UserGroup", gCond, ["ID", "Description", "Active"], 200, signal);
           for (const g of gRows || []) {
-            if (g && g.ID && g.Description) add("groups", g.ID, g.Description, { inactive: g.Active === false });
+            if (g && g.ID && g.Description) add("groups", g.ID, g.Description, activeExtra(g.Active));
           }
         } catch (e) {
           if (e && (e.name === "AbortError" || e.name === "AuthError")) throw e;
@@ -1218,11 +1335,11 @@ export function makeLookups(hda, { kvGet, kvSet, log = () => {} }) {
           try {
             const gObj = await hda.getObject("UserGroups", gid, signal);
             const desc = gObj && (gObj.Description || gObj.ObjectDescription);
-            if (desc) add("groups", gid, desc, { inactive: gObj.Active === false });
+            if (desc) add("groups", gid, desc, activeExtra(gObj.Active));
             else checkedGroups.add(gid);
           } catch (e) {
             if (e && (e.name === "AbortError" || e.name === "AuthError")) throw e;
-            checkedGroups.add(gid);
+            if (!isTransientError(e)) checkedGroups.add(gid);
             log(`scheda reparto ${gid}: ${e.message}`);
           }
         });
@@ -1233,10 +1350,11 @@ export function makeLookups(hda, { kvGet, kvSet, log = () => {} }) {
     for (const uid of uids) {
       const lbl = userGroupLabel(uid);
       if (lbl) {
-        const u = lists.users.get(uid);
+        const u = lists.users.get(userKey(uid));
         if (u && u.defaultGroupName !== lbl) add("users", uid, u.label || uid, { defaultGroupName: lbl });
         out[uid] = lbl;
-      } else if (missingUids.includes(uid)) {
+      } else if (missingUids.includes(uid) && !hadTransient) {
+        // dopo un errore passeggero non si segna "senza reparto": si riproverà
         checkedUsers.add(uid);
       }
     }
@@ -1257,7 +1375,8 @@ export function makeLookups(hda, { kvGet, kvSet, log = () => {} }) {
       return lists[kind] ? [...lists[kind].values()] : [];
     },
     label(kind, id) {
-      return (lists[kind] && lists[kind].get(String(id)) || {}).label || null;
+      const k = kind === "users" ? userKey(id) : String(id);
+      return (lists[kind] && lists[kind].get(k) || {}).label || null;
     },
     /** kind: groups | users | people (gruppi+operatori) | accounts | catalog | services | catalogItems | catalogFolders */
     async search(kind, q, opts = {}) {

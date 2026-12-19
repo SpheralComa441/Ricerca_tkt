@@ -15,6 +15,7 @@ import {
   normalizeDefaultSorts,
   sameSort,
   formatSortLabel,
+  serverSortSpec,
 } from "../lib/sort.js";
 
 test("sort: mappe, etichette e ordine di fabbrica per tutte le viste ordinabili", () => {
@@ -79,4 +80,25 @@ test("sort: sameSort e formatSortLabel coerenti tra toolbar e Impostazioni", () 
   assert.equal(formatSortLabel({ key: "importance", dir: "DESC" }, "faq"), "Importanza (Decrescente)");
   assert.equal(formatSortLabel({ key: "relevance", dir: "ASC" }, "archive"), "Attinenza (Crescente)");
   assert.equal(formatSortLabel({ key: "savedAt", dir: "DESC" }, "archive"), "Salvato in archivio (Decrescente)");
+});
+
+test("sort: serverSortSpec — Attinenza e Data decrescente chiedono al portale lo stesso ordinamento", () => {
+  const key = (o, alias) => JSON.stringify(serverSortSpec(o, alias));
+  // senza mappa colonne: colonne di riserva della vista Default
+  assert.deepEqual(serverSortSpec({ key: "relevance", dir: "DESC" }), [{ property: "c20", direction: "DESC" }]);
+  assert.equal(key({ key: "relevance", dir: "DESC" }), key({ key: "date", dir: "DESC" }));
+  assert.equal(key({ key: "relevance", dir: "ASC" }), key({ key: "date", dir: "DESC" }), "Attinenza è sempre decrescente");
+  assert.notEqual(key({ key: "date", dir: "ASC" }), key({ key: "date", dir: "DESC" }));
+  assert.notEqual(key({ key: "lastChange", dir: "DESC" }), key({ key: "date", dir: "DESC" }));
+  assert.notEqual(key({ key: "id", dir: "DESC" }), key({ key: "date", dir: "DESC" }));
+  assert.deepEqual(serverSortSpec({ key: "lastChange", dir: "ASC" }), [{ property: "c26", direction: "ASC" }]);
+  assert.deepEqual(serverSortSpec({ key: "id", dir: "DESC" }), [{ property: "c23", direction: "DESC" }]);
+  // chiave sconosciuta → data di apertura con la direzione scelta
+  assert.deepEqual(serverSortSpec({ key: "boh", dir: "ASC" }), [{ property: "c20", direction: "ASC" }]);
+  // con la mappa colonne calibrata si usa l'alias della vista (e la riserva se il campo non c'è)
+  const alias = (field) => ({ date: "c3", lastChange: "c9" })[field] || null;
+  assert.deepEqual(serverSortSpec({ key: "relevance", dir: "DESC" }, alias), [{ property: "c3", direction: "DESC" }]);
+  assert.equal(key({ key: "relevance", dir: "DESC" }, alias), key({ key: "date", dir: "DESC" }, alias));
+  assert.deepEqual(serverSortSpec({ key: "lastChange", dir: "DESC" }, alias), [{ property: "c9", direction: "DESC" }]);
+  assert.deepEqual(serverSortSpec({ key: "id", dir: "ASC" }, alias), [{ property: "c23", direction: "ASC" }]);
 });

@@ -5,21 +5,21 @@
 // il pannello Attività recente e il lettore unificato.
 
 import { h, clear, $, highlight, toast, icon } from "./dom.js";
-import { renderSidebar, renderDateBar } from "./sidebar.js";
+import { renderSidebar, renderDateBar, flushSidebarInputs } from "./sidebar.js";
 import { renderReader, renderReaderLoading, renderReaderError, exportTicketTxt } from "./reader.js";
 import { openDiag, openUpdates, refreshOpenUpdates } from "./diag.js";
 import { makeTransport, AuthError, PORTAL_BASE } from "../lib/transport.js";
 import { makeHda } from "../lib/hda.js";
 import { makeAr } from "../lib/ar.js";
-import { sortByRelevance, matchesAllTerms, bestSnippet, searchTerms, highlightPatterns, listFilter } from "../lib/relevance.js";
+import { sortByRelevance, matchesAllTerms, bestSnippet, searchTerms, highlightPatterns, listFilter, prepareHaystack } from "../lib/relevance.js";
 import { makeStorico, emptyStoricoFilters, hasStoricoFilter } from "../lib/storico.js";
 import { makeKb, emptyKbFilters, hasKbFilter, kbCodeFrom, kbLabel, isKbId, kbStatusInfo } from "../lib/kb.js";
 import { makeFaq, emptyFaqFilters, hasFaqFilter, faqLabel, isFaqId, faqStatusInfo } from "../lib/faq.js";
 import { makeRowReader } from "../lib/rows.js";
 import { isMainIncidentsListParams, isValidIncidentsListConfig } from "../lib/listconfig.js";
-import { emptyFilters, buildConditions, describeFilters, DOMAIN_CONDITION, OPEN_STATUS_IDS, isUnconstrained, hasNarrowingFilter, primaryTerm, wildcardText } from "../lib/filters.js";
+import { emptyFilters, buildConditions, describeFilters, DOMAIN_CONDITION, openStatusIds, isUnconstrained, hasNarrowingFilter, primaryTerm, wildcardText } from "../lib/filters.js";
 import { statusInfo, mergePortalStatuses } from "../lib/statuses.js";
-import { loadTicket, fetchIncidentRow } from "../lib/ticket.js";
+import { loadTicket, findTicketVariant } from "../lib/ticket.js";
 import { searchParticipatingGroups } from "../lib/participating.js";
 import {
   saveTicket, getTicket, searchArchive, archivedMap, archiveInfo, kvGet, kvSet, onKvChange, reviveRow,
@@ -28,7 +28,8 @@ import {
 import { buildSavedRecord, upsertSavedSearch, savedSourceOf } from "../lib/saved.js";
 import { HISTORY_LIMIT, buildHistoryEntry, recordHistoryEntry, removeHistoryEntry, historySourceOf } from "../lib/history.js";
 import { MAX_SEARCH_TABS, tabIsLoading, tabResultCount, tabTitle, nextActiveTabIndex } from "../lib/tabs.js";
-import { SORTS, KB_SORTS, FAQ_SORTS, ARCHIVE_SORTS, normalizeSort, normalizeDefaultSorts, sameSort, formatSortLabel } from "../lib/sort.js";
+import { SORTS, KB_SORTS, FAQ_SORTS, ARCHIVE_SORTS, normalizeSort, normalizeDefaultSorts, sameSort, formatSortLabel, serverSortSpec } from "../lib/sort.js";
+import { isInstantCodePaste, canReuseInflight } from "../lib/searchguard.js";
 import { makeLookups } from "../lib/lookups.js";
 import { htmlToText, cleanText, isProbablyHtml, unescapeIfEscapedHtml } from "../lib/richtext.js";
 import { ticketIdFrom, ticketIdVariants, ticketNumber, displayTicketNumber, isLegacyTicketNumber, isTouchNativeId, ticketMergeKey, fmtRelative, fmtDate, fmtDateTime, tokens, queryTerms, pool, sleep, csvCell, debounce } from "../lib/util.js";
@@ -90,7 +91,9 @@ function createTabState(id, defaultSorts = normalizeDefaultSorts(), initialSourc
     notices: [],
     touchTotal: 0,
     touchScan: null,
-    storico: { filters: emptyStoricoFilters(), results: [], total: 0, loading: false, error: null, key: "" },
+    pgCursor: null, // continuazione opaca di «Mostra altri» per Gruppo partecipante (participating.js)
+    fetchSize: 0, // ticket per pagina usati dalla ricerca corrente (per «Mostra altri»)
+    storico: { filters: emptyStoricoFilters(), results: [], total: 0, loading: false, error: null, key: "", at: 0, inflight: null },
     kbS: { filters: emptyKbFilters(), results: [], total: 0, page: 1, browseAll: false, loading: false, error: null, key: "", at: 0, notices: [], sort: { ...defs.kb } },
     faqS: { filters: emptyFaqFilters(), results: [], total: 0, loadedOnce: false, loading: false, error: null, key: "", at: 0, notices: [], sort: { ...defs.faq } },
     archiveHits: [],
@@ -115,6 +118,10 @@ function createTabState(id, defaultSorts = normalizeDefaultSorts(), initialSourc
     storicoSeq: 0,
     archiveSeq: 0,
     openSeq: 0,
+    openAbort: null, // lettura in corso nel lettore (ticket/KB/FAQ): si annulla quando non serve più
+    inflightKey: null, // chiave della ricerca Touch in corso (Invio sulla stessa ricerca la lascia finire)
+    inflightRecorded: false, // la ricerca in corso è già nella cronologia
+    inflightOpened: null, // elemento aperto da solo dalla ricerca in corso (id)
     pickPending: false,
     lastBoxText: null,
     resultsTextDirty: false,
@@ -176,9 +183,47 @@ for (const k of ["touch", "storico", "kb", "faq"]) {
 }
 
 const isLiveTab = (tab) => Boolean(tab && TABS.includes(tab));
-function renderIfActive(tab) {
+
+// Disegno degli aggiornamenti asincroni (risposte del portale): al più uno per fotogramma, e solo la parte che
+// cambia. Le azioni dell'utente chiamano renderAll(), che disegna subito tutto e annulla quanto era in coda.
+let renderFrame = 0;
+let renderLevel = 0; // 1 = solo le schede in alto, 2 = cornice (schede, fonti, intestazione), 3 = tutto
+let listShown = null; // scheda, fonte e vista dell'ultimo elenco disegnato da renderResults
+
+const listStale = () => !listShown || listShown.tab !== activeTab || listShown.source !== activeTab.source || listShown.view !== activeTab.view;
+
+/**
+ * Vero se un aggiornamento della fonte `scope` non cambia l'elenco mostrato ora nella scheda: per esempio la
+ * Knowledge Base finita in background mentre si guardano i ticket di Touch. Basta allora ridisegnare la cornice
+ * (conteggi nella barra delle fonti, schede, intestazione); l'elenco di Touch non legge lo stato delle altre fonti.
+ */
+function listIndependentOf(scope, tab) {
+  if (!scope || tab !== activeTab || listStale()) return false;
+  return scope === "archive" ? tab.view !== "archive" : tab.view === "results" && tab.source !== scope;
+}
+
+function renderChrome() {
   renderSearchTabs();
-  if (tab === activeTab) renderAll();
+  renderNavRail();
+  renderWorkspaceHeader();
+  renderHistoryBtn();
+}
+
+function renderIfActive(tab, scope = null) {
+  const lvl = tab !== activeTab ? 1 : listIndependentOf(scope, tab) ? 2 : 3;
+  if (lvl > renderLevel) renderLevel = lvl;
+  if (!renderFrame) renderFrame = requestAnimationFrame(() => { renderFrame = 0; flushRender(); });
+}
+
+/** Esegue subito il disegno in coda (per chi deve leggere l'elenco disegnato, es. le frecce della tastiera). */
+function flushRender() {
+  if (renderFrame) { cancelAnimationFrame(renderFrame); renderFrame = 0; }
+  const l = renderLevel;
+  renderLevel = 0;
+  // l'elenco a video non è più quello della fonte/vista attuale (cambiata senza ridisegno): si ridisegna tutto
+  if (l === 3 || (l === 2 && listStale())) renderAllNow();
+  else if (l === 2) renderChrome();
+  else if (l === 1) renderSearchTabs();
 }
 
 let transport, hda, ar, storico, kb, faq, lookups;
@@ -197,6 +242,7 @@ const ctx = {
   LOG,
   setFilter,
   setFilters,
+  refreshSidebar,
   resetFilters,
   applySaved,
   deleteSaved,
@@ -311,13 +357,11 @@ function snippetOf(row, source = sourceOf(row)) {
 }
 
 function sortSpec(tab = activeTab) {
-  const s = SORTS[tab.sort.key] || SORTS.date;
-  return [{ property: rowReader.sortAlias(s.field) || s.fb, direction: tab.sort.key === "relevance" ? "DESC" : tab.sort.dir }];
+  return serverSortSpec(tab.sort, (field) => rowReader.sortAlias(field));
 }
 
 function fallbackSortSpec(tab = activeTab) {
-  const s = SORTS[tab.sort.key] || SORTS.date;
-  return [{ property: s.fb, direction: tab.sort.key === "relevance" ? "DESC" : tab.sort.dir }];
+  return serverSortSpec(tab.sort);
 }
 
 function isSortError(e) {
@@ -821,6 +865,15 @@ function abortTabRequests(tab) {
   tab.storicoSeq++;
   tab.archiveSeq++;
   tab.openSeq++;
+  if (tab.openAbort) { try { tab.openAbort.abort(); } catch { /* */ } tab.openAbort = null; }
+  // Le richieste annullate non toccano più i loro indicatori: li spengo qui (chi chiama avvia le nuove
+  // ricerche, che li riaccendono) e dimentico le chiavi delle ricerche rimaste a metà.
+  tab.loading = false;
+  tab.pending = new Set();
+  if (tab.kbS.loading) Object.assign(tab.kbS, { loading: false, key: "", at: 0 });
+  if (tab.faqS.loading) Object.assign(tab.faqS, { loading: false, key: "", at: 0 });
+  if (tab.storico.loading) Object.assign(tab.storico, { loading: false, key: "", at: 0 });
+  tab.storico.inflight = null;
 }
 
 function syncReaderForActiveTab() {
@@ -920,6 +973,11 @@ function switchTab(tabId) {
   }
   closeItemContextMenu();
   closeHistoryPop();
+  // Il testo appena scritto in un campo della barra laterale va alla scheda che si lascia, non a quella che si apre
+  flushSidebarInputs();
+  // Un cambio filtro appena fatto (ricerca in attesa del debounce) non va perso: la eseguo per la scheda lasciata
+  const prev = activeTab;
+  const prevPending = prev.loading && !prev.searchAbort;
   searchSoon.cancel();
   openSoon.cancel();
   cancelInputDebounces();
@@ -937,6 +995,8 @@ function switchTab(tabId) {
   renderAll();
   syncReaderForActiveTab();
   if (resEl) resEl.scrollTop = activeTab.scrollTop || 0;
+  // Dopo il cambio: la ricerca in background usa prev.filters e non legge la casella #q della nuova scheda
+  if (prevPending && isLiveTab(prev)) search({ tab: prev });
   const activeChip = $(`#searchTabsBar .stab[data-tab-id="${activeTab.id}"]`);
   if (activeChip && activeChip.scrollIntoView) activeChip.scrollIntoView({ block: "nearest", inline: "nearest" });
 }
@@ -1241,6 +1301,18 @@ function twoYearsAgoDate() {
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
 }
 
+/**
+ * Stati per la ricerca ridotta ai ticket aperti dopo un timeout. Gli stati scelti dall'utente non si
+ * sostituiscono mai: si tengono solo quelli aperti/in attesa tra i suoi. null = nessuna ricerca più stretta da provare.
+ */
+function openRetryStatuses(statuses) {
+  const open = openStatusIds();
+  const mine = Array.isArray(statuses) ? statuses : [];
+  if (!mine.length) return open.length ? open : null;
+  const narrowed = mine.filter((s) => open.includes(s));
+  return narrowed.length && narrowed.length < mine.length ? narrowed : null;
+}
+
 function mergeRowLists(...lists) {
   const byKey = new Map();
   const out = [];
@@ -1344,8 +1416,46 @@ const CONV_CHECK_LIMIT = 1500;
 const RESULT_CACHE = new Map();
 const RESULT_CACHE_TTL = 2 * 60 * 1000;
 
-function resultCacheKey(f, size, sortObj = activeTab.sort) {
-  return JSON.stringify([f, sortObj, size, S.settings.autoWildcard !== false]);
+/**
+ * Chiave della memoria dei risultati: identifica le richieste davvero inviate al portale (filtri, ordinamento
+ * del portale, quanti ticket si leggono). «Attinenza» e «Data decrescente» chiedono al portale le stesse righe:
+ * passare dall'una all'altra riusa la memoria e riordina in locale come farebbe una ricerca nuova.
+ */
+function resultCacheKey(f, size, tab, limit) {
+  return JSON.stringify([f, sortSpec(tab), limit, size, S.settings.autoWildcard !== false]);
+}
+
+/**
+ * Parametri della ricerca Touch che dipendono solo dalla scheda (filtri, ordine, impostazioni). Li usano search()
+ * e il controllo «stessa ricerca già in corso» dell'Invio, così i due non possono calcolare chiavi diverse.
+ */
+function searchPlanFor(tab, more = false) {
+  const f = tab.filters;
+  // «Mostra altri» continua con la dimensione di pagina della ricerca iniziale (tab.page è calcolato con quella)
+  const size = more && tab.fetchSize ? tab.fetchSize : Number(S.settings.pageSize) || 50;
+  const tid = ticketIdFrom(f.text);
+  const kbRef = kbCodeFrom(f.text);
+  const textWords = tid || kbRef ? [] : queryTerms(f.text || "");
+  const subjWords = queryTerms(f.subject || "");
+  const multiWord = textWords.length > 1 || subjWords.length > 1;
+  const wide = !more && (multiWord || (tab.sort.key === "relevance" && textWords.length > 0));
+  const fetchLimit = wide ? size * Math.ceil(150 / size) : size;
+  const hasPartGroups = Array.isArray(f.participatingGroups) && f.participatingGroups.length > 0 && !tid;
+  const pgFetchLimit = !more && multiWord ? Math.min(fetchLimit, size * 2) : size;
+  // Gruppo partecipante legge pgFetchLimit ticket (non fetchLimit): conta solo quello
+  const cacheKey = more ? null : resultCacheKey(f, size, tab, hasPartGroups ? pgFetchLimit : fetchLimit);
+  return { size, tid, kbRef, textWords, subjWords, multiWord, fetchLimit, hasPartGroups, pgFetchLimit, cacheKey };
+}
+
+const searchKeyFor = (tab) => searchPlanFor(tab).cacheKey;
+
+/** Fonte con cui una ricerca dalla barra principale entra nella cronologia. */
+function historySourceForSearch(tab, kbRef) {
+  return kbRef && tab.source === "touch"
+    ? "kb"
+    : tab.source === "kb" || tab.source === "storico"
+      ? tab.source
+      : "touch";
 }
 function cacheGet(key) {
   const hit = RESULT_CACHE.get(key);
@@ -1393,6 +1503,7 @@ async function search({ more = false, fresh = false, tab = activeTab, recordHist
   if (tab.searchAbort) tab.searchAbort.abort();
   const ac = new AbortController();
   tab.searchAbort = ac;
+  tab.inflightKey = null;
 
   const qEl = tab === activeTab ? $("#q") : null;
   if (qEl && !more && qEl.value.trim() !== tab.filters.text) {
@@ -1407,44 +1518,43 @@ async function search({ more = false, fresh = false, tab = activeTab, recordHist
     tab.pickPending = !!String(f.text || "").trim();
     tab.listFilters.touch = tab.listFilters.storico = tab.listFilters.kb = "";
   }
-  const size = Number(S.settings.pageSize) || 50;
-  const tid = ticketIdFrom(f.text);
+  const { size, tid, kbRef, textWords, subjWords, multiWord, fetchLimit, hasPartGroups, pgFetchLimit, cacheKey } = searchPlanFor(tab, more);
+  if (!more) tab.fetchSize = size;
   const typedZ = !!tid && /z$/i.test(String(f.text || "").trim());
   const isLegacyNum = !!tid && isLegacyTicketNumber(f.text);
-  const kbRef = kbCodeFrom(f.text);
-  const textWords = tid || kbRef ? [] : queryTerms(f.text || "");
-  const subjWords = queryTerms(f.subject || "");
-  const multiWord = textWords.length > 1 || subjWords.length > 1;
-  const wide = !more && (multiWord || (tab.sort.key === "relevance" && textWords.length > 0));
-  const fetchLimit = wide ? size * Math.ceil(150 / size) : size;
 
   if (recordHistory && !more && (!isUnconstrained(f) || kbRef)) {
-    const histSrc = kbRef && tab.source === "touch"
-      ? "kb"
-      : tab.source === "kb" || tab.source === "storico"
-        ? tab.source
-        : "touch";
-    recordSearchHistoryFor(histSrc, tab);
+    recordSearchHistoryFor(historySourceForSearch(tab, kbRef), tab);
   }
 
-  const cacheKey = more ? null : resultCacheKey(f, size, tab.sort);
   if (cacheKey && !fresh) {
     const hit = cacheGet(cacheKey);
     if (hit) {
       Object.assign(tab, { page: hit.page || 1, cursor: -1, error: null, loading: false, pending: new Set() });
-      tab.results = hit.results;
+      // Stesse righe del portale: si riordinano in locale con l'ordine scelto ora (la copia in memoria non si tocca)
+      tab.results = sortUnifiedRows(hit.unsorted || hit.results, tid ? ticketNumber(tid) : "", "touch", tab);
+      // «Ricerca estesa» non ancora avviata della ricerca in memoria (mai quella di un'altra ricerca)
+      tab.touchScan = hit.touchScan ? { ...JSON.parse(JSON.stringify(hit.touchScan)), running: false } : null;
       tab.total = hit.total;
       tab.touchTotal = hit.touchTotal || 0;
+      tab.pgCursor = hit.pgCursor ? JSON.parse(JSON.stringify(hit.pgCursor)) : null;
       const stCached = runStorico({ tab, recordHistory: false });
-      runKb({ tab, recordHistory: false });
+      const kbCached = runKb({ tab, recordHistory: false });
       stCached.then(() => { if (!isLiveTab(tab)) return; autoPickSource(tab); renderIfActive(tab); });
       tab.notices = [...hit.notices];
       tab.activeEffectiveFilters = hit.eff;
       runArchiveSearch(f.text, tab);
       autoPickSource(tab);
       renderIfActive(tab);
+      // Codice KB senza altri filtri: come nella ricerca non in memoria, l'unico articolo trovato si apre da solo
+      if (kbRef && !hasNarrowingFilter(f)) {
+        kbCached.then((rows) => {
+          if (isLiveTab(tab) && tab.searchAbort === ac && rows && rows.length === 1) openFound(rows[0], tab);
+        });
+      }
       if (tid) {
-        const exact = pickExactTicket(hit.results, f.text);
+        // Per i numeri storici l'elenco contiene anche i ticket che citano il numero: si apre solo quello esatto
+        const exact = pickExactTicket(tab.results, f.text, { allowSingle: !isLegacyNum });
         if (exact) {
           openFound(exact, tab);
         } else {
@@ -1457,6 +1567,11 @@ async function search({ more = false, fresh = false, tab = activeTab, recordHist
       return;
     }
   }
+
+  // Ricerca nuova in corso: Invio sulla stessa ricerca (stessa chiave) la lascia finire invece di rifarla
+  tab.inflightKey = cacheKey;
+  tab.inflightRecorded = !!(recordHistory && !more && (!isUnconstrained(f) || kbRef));
+  tab.inflightOpened = null;
 
   // Nota: la barra principale cerca in HDA Touch, Ricerca avanzata (per numeri storici) e Knowledge Base Touch.
   // NON cerca mai nelle FAQ (che hanno la propria ricerca dedicata nella scheda FAQ).
@@ -1488,6 +1603,7 @@ async function search({ more = false, fresh = false, tab = activeTab, recordHist
     tab.total = 0;
     tab.touchTotal = 0;
     tab.touchScan = null;
+    tab.pgCursor = null;
     tab.cursor = -1;
     tab.notices = [];
     runArchiveSearch(f.text, tab);
@@ -1542,13 +1658,17 @@ async function search({ more = false, fresh = false, tab = activeTab, recordHist
     return rawRows.map((r) => rowReader.read(r));
   };
 
-  const hasPartGroups = Array.isArray(f.participatingGroups) && f.participatingGroups.length > 0 && !tid;
-  const pgFetchLimit = !more && multiWord ? Math.min(fetchLimit, size * 2) : size;
   let pgMode = false;
   let pgHasMore = false;
   let touchIdle = false;
+  // elemento aperto da solo da questa ricerca (per il controllo dell'Invio sulla stessa ricerca)
+  const openFoundHere = (row) => {
+    if (tab.searchAbort === ac && row) tab.inflightOpened = String(row.id || "");
+    openFound(row, tab);
+  };
   try {
     let rows = [];
+    let unsorted = []; // righe unite prima dell'ordinamento locale: in memoria si riordinano col nuovo ordine
     let total = 0;
     let touchTotal = 0;
 
@@ -1561,6 +1681,7 @@ async function search({ more = false, fresh = false, tab = activeTab, recordHist
           fetchLimit: size,
           page: tab.page,
           more: true,
+          pgCursor: tab.pgCursor,
           sort: sortSpec(tab),
           signal: ac.signal,
           calibForSearch,
@@ -1571,14 +1692,16 @@ async function search({ more = false, fresh = false, tab = activeTab, recordHist
           lookups,
           caps: S.caps,
           onPart: (k, r) => show(k, r),
-          onNotice: (msg) => tab.notices.push(msg),
+          onNotice: (msg) => { if (!tab.notices.includes(msg)) tab.notices.push(msg); },
           log,
         }),
       );
       if (ac.signal.aborted || !isLiveTab(tab)) return;
       pgMode = true;
       pgHasMore = !!pgRes.hasMore;
-      rows = sortUnifiedRows(pgRes.rows, "", "touch", tab);
+      tab.pgCursor = pgRes.pgCursor || null;
+      unsorted = pgRes.rows;
+      rows = sortUnifiedRows(unsorted, "", "touch", tab);
       total = pgRes.total;
       touchTotal = pgRes.total;
       kvSet("caps", S.caps);
@@ -1593,7 +1716,7 @@ async function search({ more = false, fresh = false, tab = activeTab, recordHist
       tab.activeEffectiveFilters = null;
       if (kbRef) {
         const kbRows = await kbPromise.catch(() => []);
-        if (!ac.signal.aborted && isLiveTab(tab) && kbRows && kbRows.length === 1) openFound(kbRows[0], tab);
+        if (!ac.signal.aborted && isLiveTab(tab) && kbRows && kbRows.length === 1) openFoundHere(kbRows[0]);
       }
     } else if (hasPartGroups) {
       const pgRes = await track(
@@ -1615,15 +1738,17 @@ async function search({ more = false, fresh = false, tab = activeTab, recordHist
           lookups,
           caps: S.caps,
           onPart: (k, r) => show(k, r),
-          onNotice: (msg) => tab.notices.push(msg),
+          onNotice: (msg) => { if (!tab.notices.includes(msg)) tab.notices.push(msg); },
           log,
         }),
       );
       if (ac.signal.aborted || !isLiveTab(tab)) return;
       pgMode = true;
       pgHasMore = !!pgRes.hasMore;
+      tab.pgCursor = pgRes.pgCursor || null;
       tab.activeEffectiveFilters = f;
-      rows = sortUnifiedRows(pgRes.rows, "", "touch", tab);
+      unsorted = pgRes.rows;
+      rows = sortUnifiedRows(unsorted, "", "touch", tab);
       total = pgRes.total;
       touchTotal = pgRes.total;
       kvSet("caps", S.caps);
@@ -1646,8 +1771,14 @@ async function search({ more = false, fresh = false, tab = activeTab, recordHist
             return { rows: await verifyTouchRowsAllWords(readRawRows(r.rows), checkF(f), ac.signal), total: r.total, read: r.rows.length, complete: true };
           } catch (e) {
             if (e instanceof AuthError || e.name === "AbortError") throw e;
+            const openSt = f.dateFrom ? openRetryStatuses(f.statuses) : null;
+            if (f.dateFrom && !openSt) {
+              log(`FullText su tutto lo storico (${e.message}): nessuna ricerca ridotta possibile con gli stati scelti`);
+              tab.activeEffectiveFilters = subF;
+              return { rows: [], total: 0, error: e };
+            }
             log(`FullText su tutto lo storico (${e.message}): riprovo sugli ultimi 24 mesi / aperti`);
-            const recentF = !f.dateFrom ? { ...f, dateFrom: twoYearsAgoDate() } : { ...f, statuses: OPEN_STATUS_IDS };
+            const recentF = !f.dateFrom ? { ...f, dateFrom: twoYearsAgoDate() } : { ...f, statuses: openSt };
             try {
               const r2 = await run(recentF, fetchLimit, ac.signal, textCalib);
               tab.activeEffectiveFilters = recentF;
@@ -1689,7 +1820,8 @@ async function search({ more = false, fresh = false, tab = activeTab, recordHist
       if (ftRes.error && subErr && !subRows.length) {
         tab.notices.push(`HDA Touch ha restituito un errore nella ricerca: ${ftRes.error.message}`);
       }
-      rows = sortUnifiedRows(mergeRowLists(ftRes.rows, subRows), "", "touch", tab);
+      unsorted = mergeRowLists(ftRes.rows, subRows);
+      rows = sortUnifiedRows(unsorted, "", "touch", tab);
       const portalTotal = nativeText && subjWords.length <= 1;
       total = multiWord && !portalTotal ? rows.length : Math.max(ftRes.total || 0, rows.length);
       touchTotal = multiWord && !portalTotal ? 0 : ftRes.total || 0;
@@ -1708,7 +1840,7 @@ async function search({ more = false, fresh = false, tab = activeTab, recordHist
       const tryOpenEarly = (row) => {
         if (openedId || !row || ac.signal.aborted || !isLiveTab(tab)) return;
         openedId = row.id;
-        openFound(row, tab);
+        openFoundHere(row);
       };
       const onVariantFound = (list) => {
         if (!list || !list.length || ac.signal.aborted || !isLiveTab(tab)) return list || [];
@@ -1718,28 +1850,18 @@ async function search({ more = false, fresh = false, tab = activeTab, recordHist
         if (exactPrimary) tryOpenEarly(exactPrimary);
         return list;
       };
-      const findOneVariant = async (v) => {
-        try {
-          const r = await listIncidents({ conditions: conditionsForId(v), page: 1, start: 0, limit: 5, signal: ac.signal }, tab);
-          const parsed = readRawRows(r.rows);
-          if (parsed.length) return onVariantFound(parsed);
-        } catch (e) {
-          if (e instanceof AuthError || e.name === "AbortError") throw e;
-          log(`ticket ${v} su Touch: ${e.message}`);
-        }
-        // Fallback 1: riprova ListData/Incidents senza DOMAIN_CONDITION (es. ticket fuori dominio 1 / OPTK)
-        try {
-          const r2 = await listIncidents({ conditions: [{ property: "ID", value: v, op: "eq", id: "ID" }], page: 1, start: 0, limit: 5, signal: ac.signal }, tab);
-          const parsed2 = readRawRows(r2.rows);
-          if (parsed2.length) return onVariantFound(parsed2);
-        } catch (e2) {
-          if (e2 instanceof AuthError || e2.name === "AbortError") throw e2;
-          log(`ticket ${v} su Touch (senza dominio): ${e2.message}`);
-        }
-        // Fallback 2: lettura diretta dell'entità Incident (WSC/Projection → WSC/Get) senza filtri della vista elenco
-        const directRow = await fetchIncidentRow(hda, v, { lookups, signal: ac.signal, log });
-        return directRow ? onVariantFound([directRow]) : [];
-      };
+      // ListData con dominio → senza dominio (fuori dominio 1 / OPTK) → lettura diretta dell'entità Incident:
+      // le ultime due partono insieme, ma si usa sempre la prima fonte che trova il ticket (ticket.js)
+      const findOneVariant = (v) =>
+        findTicketVariant(v, {
+          listIncidents: (o) => listIncidents(o, tab),
+          readRawRows,
+          conditionsForId,
+          hda,
+          lookups,
+          log,
+          signal: ac.signal,
+        }).then(onVariantFound);
       const idPromise = track(
         "HDA TOUCH",
         Promise.all(variants.map(findOneVariant)).then((lists) => lists.flat()),
@@ -1760,7 +1882,8 @@ async function search({ more = false, fresh = false, tab = activeTab, recordHist
       const refRows = await refPromise;
       if (ac.signal.aborted || !isLiveTab(tab)) return;
       tab.activeEffectiveFilters = f;
-      rows = sortUnifiedRows(mergeRowLists(idRows, refRows), exactNum, "touch", tab);
+      unsorted = mergeRowLists(idRows, refRows);
+      rows = sortUnifiedRows(unsorted, exactNum, "touch", tab);
       total = rows.length;
       const note = sameNumberNotice(rows, tid);
       if (note) tab.notices.push(note);
@@ -1773,13 +1896,15 @@ async function search({ more = false, fresh = false, tab = activeTab, recordHist
       }
       let opened = !!openedId;
       if (!opened) {
-        const exact = pickExactTicket(rows, f.text);
-        if (exact) { opened = true; openFound(exact, tab); }
+        // Un ticket che cita soltanto il numero (refRows) non si apre da solo: il ripiego sull'unica riga resta per idRows
+        const exact = pickExactTicket(rows, f.text, { allowSingle: false }) || pickExactTicket(idRows, f.text);
+        if (exact) { opened = true; openFoundHere(exact); }
       }
-      const stRows = isLegacyNum ? await Promise.race([storicoPromise, sleep(8000).then(() => [])]) : [];
+      // Ticket già trovato e aperto su Touch: Ricerca avanzata non serve qui (arriva comunque nella sua fonte)
+      const stRows = isLegacyNum && !opened ? await Promise.race([storicoPromise, sleep(8000).then(() => [])]) : [];
       if (ac.signal.aborted || !isLiveTab(tab)) return;
       const stExact = (stRows || []).find((r) => r.id === exactNum);
-      if (stExact && !opened) openFound(stExact, tab);
+      if (stExact && !opened) openFoundHere(stExact);
       if (!rows.length && stExact) {
         tab.notices.push(`Il ticket ${exactNum} è stato trovato in Ricerca avanzata.`);
       } else if (!rows.length) {
@@ -1798,8 +1923,9 @@ async function search({ more = false, fresh = false, tab = activeTab, recordHist
         res = await track("HDA TOUCH", run(f, fetchLimit));
         tab.activeEffectiveFilters = f;
       } catch (e) {
-        if (!isTimeoutError(e) || f.statuses.length) throw e;
-        const openF = { ...f, statuses: OPEN_STATUS_IDS };
+        const openSt = isTimeoutError(e) ? openRetryStatuses(f.statuses) : null;
+        if (!openSt) throw e;
+        const openF = { ...f, statuses: openSt };
         res = await track("HDA TOUCH (aperti)", run(openF, fetchLimit));
         tab.activeEffectiveFilters = openF;
         tab.notices.push("La ricerca su tutto lo storico ha superato i 25 secondi: mostro i ticket aperti. Aggiungi un filtro più specifico per includere i chiusi.");
@@ -1808,6 +1934,7 @@ async function search({ more = false, fresh = false, tab = activeTab, recordHist
       const found = await verifyTouchRowsAllWords(readRawRows(res.rows), f, ac.signal);
       show("touch", found);
       if (ac.signal.aborted || !isLiveTab(tab)) return;
+      unsorted = found;
       rows = sortUnifiedRows(found, "", "touch", tab);
       total = multiWord ? rows.length : Math.max(res.total || 0, rows.length);
       touchTotal = multiWord ? 0 : res.total || 0;
@@ -1832,9 +1959,22 @@ async function search({ more = false, fresh = false, tab = activeTab, recordHist
     lookups.harvest(rows);
     harvestTypes(rows);
     if (S.connected !== true && !touchIdle) setConn(true);
-    if (cacheKey && !tab.touchScan) cachePut(cacheKey, { results: tab.results, total: tab.total, touchTotal: tab.touchTotal, page: tab.page, notices: tab.notices, eff: tab.activeEffectiveFilters && JSON.parse(JSON.stringify(tab.activeEffectiveFilters)) });
+    // In memoria anche le ricerche che offrono «Ricerca estesa»: la scansione (non ancora avviata) si salva a parte
+    if (cacheKey) {
+      cachePut(cacheKey, {
+        results: tab.results,
+        unsorted,
+        total: tab.total,
+        touchTotal: tab.touchTotal,
+        page: tab.page,
+        notices: [...tab.notices],
+        eff: tab.activeEffectiveFilters && JSON.parse(JSON.stringify(tab.activeEffectiveFilters)),
+        pgCursor: tab.pgCursor ? JSON.parse(JSON.stringify(tab.pgCursor)) : null,
+        touchScan: tab.touchScan ? JSON.parse(JSON.stringify(tab.touchScan)) : null,
+      });
+    }
     archivedMap(rows.map((r) => r.id))
-      .then((m) => { for (const [k, v] of m) S.archived.set(k, v); renderIfActive(tab); })
+      .then((m) => { if (mergeArchived(m)) renderIfActive(tab); })
       .catch(() => {});
   } catch (e) {
     if (e.name === "AbortError" || ac.signal.aborted || !isLiveTab(tab)) return;
@@ -1845,6 +1985,7 @@ async function search({ more = false, fresh = false, tab = activeTab, recordHist
   } finally {
     if (tab.searchAbort === ac) {
       tab.loading = false;
+      tab.inflightKey = null;
       const defKb = tab.kbDeferred && tab.kbDeferred.ac === ac ? tab.kbDeferred : null;
       if (defKb) tab.kbDeferred = null;
       if (isLiveTab(tab)) {
@@ -1935,6 +2076,20 @@ function harvestTypes(rows) {
   if (changed) kvSet("typesSeen", S.typesSeen);
 }
 
+/**
+ * Aggiunge a S.archived quanto letto dall'archivio locale; vero se è cambiato qualcosa da mostrare
+ * (un elemento nuovo o con data di salvataggio / ultimo aggiornamento diversa). Se no, nessun ridisegno.
+ */
+function mergeArchived(m) {
+  let changed = false;
+  for (const [k, v] of m || []) {
+    const old = S.archived.get(k);
+    if (!old || !v || old.savedAt !== v.savedAt || old.lastChange !== v.lastChange) changed = true;
+    S.archived.set(k, v);
+  }
+  return changed;
+}
+
 async function runArchiveSearch(text, tab = activeTab) {
   if (!isLiveTab(tab)) return;
   const my = ++tab.archiveSeq;
@@ -1957,10 +2112,12 @@ async function runArchiveSearch(text, tab = activeTab) {
       dir: tab.archiveSort.dir,
       allowEmpty: inArchiveView,
       annotations: S.annotations,
+      // ricerca superata da un'altra (o scheda chiusa): la scansione dell'archivio si ferma e non si usa
+      shouldStop: () => my !== tab.archiveSeq || !isLiveTab(tab),
     });
-    if (my !== tab.archiveSeq || !isLiveTab(tab)) return;
+    if (hits === null || my !== tab.archiveSeq || !isLiveTab(tab)) return;
     tab.archiveHits = hits;
-    renderIfActive(tab);
+    renderIfActive(tab, "archive");
   } catch (e) {
     log("archivio: " + e.message);
   }
@@ -2144,9 +2301,10 @@ async function runKb({ more = false, fresh = false, tab = activeTab, recordHisto
   tab.kbAbort = ac;
   const my = ++tab.kbSeq;
   const nextPage = more ? st.page + 1 : 1;
-  if (!more) Object.assign(st, { results: [], total: 0, page: 1, notices: [] });
+  // key/at azzerati: tornare alla ricerca precedente mentre questa è in corso non deve sembrare «in memoria»
+  if (!more) Object.assign(st, { results: [], total: 0, page: 1, notices: [], key: "", at: 0 });
   Object.assign(st, { loading: true, error: null });
-  renderIfActive(tab);
+  renderIfActive(tab, "kb");
   try {
     const res = await kb.search({
       text: q.text,
@@ -2164,10 +2322,21 @@ async function runKb({ more = false, fresh = false, tab = activeTab, recordHisto
     for (const r of res.rows || []) if (!byId.has(r.id)) byId.set(r.id, r);
     st.results = sortUnifiedRows([...byId.values()], "", "kb", tab);
     st.total = Math.max(res.total || 0, st.results.length);
-    st.key = key;
-    st.at = Date.now();
+    if (res.partial) {
+      // Una delle due ricerche (testo completo / titolo) non ha risposto: risultato parziale, non va tenuto in memoria
+      const msg = res.partial === "title"
+        ? "La ricerca nei titoli della Knowledge Base non ha risposto: mostro solo i risultati del testo completo. Premi ↻ per riprovare."
+        : "La ricerca nel testo completo della Knowledge Base non ha risposto: mostro solo gli articoli trovati nel titolo. Premi ↻ per riprovare.";
+      if (!st.notices.includes(msg)) st.notices.push(msg);
+      st.key = "";
+      st.at = 0;
+    } else if (!more || st.key === key) {
+      // «Mostra altri» dopo una prima pagina parziale non rende l'elenco completo: resta fuori dalla memoria
+      st.key = key;
+      st.at = Date.now();
+    }
     archivedMap(st.results.map((r) => r.id))
-      .then((m) => { for (const [k, v] of m) S.archived.set(k, v); renderIfActive(tab); })
+      .then((m) => { if (mergeArchived(m)) renderIfActive(tab, "kb"); })
       .catch(() => {});
     return st.results;
   } catch (e) {
@@ -2180,7 +2349,7 @@ async function runKb({ more = false, fresh = false, tab = activeTab, recordHisto
     if (my === tab.kbSeq && isLiveTab(tab)) {
       st.loading = false;
       autoPickSource(tab);
-      renderIfActive(tab);
+      renderIfActive(tab, "kb");
     }
   }
 }
@@ -2267,17 +2436,23 @@ async function runFaq({ fresh = false, tab = activeTab, recordHistory = false } 
   const ac = new AbortController();
   tab.faqAbort = ac;
   const my = ++tab.faqSeq;
-  Object.assign(st, { loading: true, error: null, notices: [], loadedOnce: true });
-  renderIfActive(tab);
+  // key/at azzerati: tornare alla ricerca precedente mentre questa è in corso non deve sembrare «in memoria»
+  Object.assign(st, { loading: true, error: null, notices: [], loadedOnce: true, key: "", at: 0 });
+  renderIfActive(tab, "faq");
   try {
     const res = await faq.search({ filters: f, sort: st.sort, limit: 200, force: fresh, signal: ac.signal });
     if (my !== tab.faqSeq || ac.signal.aborted || !isLiveTab(tab)) return [];
     st.results = res.rows || [];
     st.total = Math.max(res.total || 0, st.results.length);
+    // Senza parole nella barra FAQ si legge una sola pagina: se il portale ne ha di più lo dico
+    if (!String(f.query || "").trim() && (Number(res.total) || 0) > st.results.length) {
+      const fmtN = (n) => Number(n || 0).toLocaleString("it-IT");
+      st.notices.push(`Mostro le prime ${fmtN(st.results.length)} FAQ su ${fmtN(res.total)}: restringi i filtri per vedere le altre.`);
+    }
     st.key = key;
     st.at = Date.now();
     archivedMap(st.results.map((r) => r.id))
-      .then((m) => { for (const [k, v] of m) S.archived.set(k, v); renderIfActive(tab); })
+      .then((m) => { if (mergeArchived(m)) renderIfActive(tab, "faq"); })
       .catch(() => {});
     return st.results;
   } catch (e) {
@@ -2289,7 +2464,7 @@ async function runFaq({ fresh = false, tab = activeTab, recordHistory = false } 
   } finally {
     if (my === tab.faqSeq && isLiveTab(tab)) {
       st.loading = false;
-      renderIfActive(tab);
+      renderIfActive(tab, "faq");
     }
   }
 }
@@ -2349,53 +2524,67 @@ function storicoQuery(tab = activeTab) {
   return null;
 }
 
+const STORICO_RESULT_TTL = 2 * 60 * 1000;
+
 async function runStorico({ more = false, fresh = false, tab = activeTab, recordHistory = false } = {}) {
   if (!isLiveTab(tab)) return [];
   const st = tab.storico;
   if (!storico) return [];
   const q = storicoQuery(tab);
-  const key = q ? JSON.stringify(q) : "";
+  // Il centro servizi decide p_CentroServizi: fa parte della chiave, così cambiarlo non riusa i risultati dell'altro centro
+  const key = q ? JSON.stringify([q, ctx.arCentre()]) : "";
   if (!q) {
     tab.storicoSeq++;
-    Object.assign(st, { results: [], total: 0, error: null, key: "", loading: false });
+    Object.assign(st, { results: [], total: 0, error: null, key: "", at: 0, inflight: null, loading: false });
     return [];
   }
   if (recordHistory && !more) recordSearchHistoryFor("storico", tab);
-  if (!more && !fresh && key === st.key && !st.error) return st.results;
-  const my = ++tab.storicoSeq;
-  if (!more) Object.assign(st, { results: [], total: 0 });
-  Object.assign(st, { loading: true, error: null, key });
-  renderIfActive(tab);
-  try {
-    await ensureCentre();
-    const res = await storico.search(q, { start: more ? st.results.length : 0, rows: Number(S.settings.pageSize) || 50, force: fresh });
-    if (my !== tab.storicoSeq || !isLiveTab(tab)) return [];
-    setArConn(true);
-    const seen = new Set(more ? st.results.map((r) => r.ttCodice) : []);
-    const fresh_ = res.rows.filter((r) => !seen.has(r.ttCodice));
-    st.results = more ? [...st.results, ...fresh_] : fresh_;
-    if (res.total >= 0) st.total = res.total;
-    st.total = Math.max(st.total, st.results.length);
-    harvestStorico(res.rows);
-    if (ar && ar.state.idCenSer && S.caps.arCentro !== ar.state.idCenSer) {
-      S.caps.arCentro = ar.state.idCenSer;
-      kvSet("caps", S.caps);
-    }
-    return st.results;
-  } catch (e) {
-    if (my !== tab.storicoSeq || !isLiveTab(tab)) return [];
-    if (ar && ar.state.connected === false) setArConn(false);
-    st.error = e;
-    st.key = "";
-    log("storico: " + e.message);
-    return [];
-  } finally {
-    if (my === tab.storicoSeq && isLiveTab(tab)) {
-      st.loading = false;
-      autoPickSource(tab);
-      renderIfActive(tab);
-    }
+  if (!more && !fresh && key === st.key && !st.error) {
+    // La stessa ricerca è ancora in corso: aspetto quella (prima restituiva subito l'elenco vuoto)
+    if (st.inflight) return st.inflight;
+    if (Date.now() - (st.at || 0) < STORICO_RESULT_TTL) return st.results;
   }
+  const my = ++tab.storicoSeq;
+  if (!more) Object.assign(st, { results: [], total: 0, at: 0 });
+  Object.assign(st, { loading: true, error: null, key });
+  renderIfActive(tab, "storico");
+  const p = (async () => {
+    try {
+      await ensureCentre();
+      const res = await storico.search(q, { start: more ? st.results.length : 0, rows: Number(S.settings.pageSize) || 50, force: fresh });
+      if (my !== tab.storicoSeq || !isLiveTab(tab)) return [];
+      setArConn(true);
+      const seen = new Set(more ? st.results.map((r) => r.ttCodice) : []);
+      const fresh_ = res.rows.filter((r) => !seen.has(r.ttCodice));
+      st.results = more ? [...st.results, ...fresh_] : fresh_;
+      if (res.total >= 0) st.total = res.total;
+      st.total = Math.max(st.total, st.results.length);
+      st.at = Date.now();
+      harvestStorico(res.rows);
+      // Si ricorda solo il centro trovato dall'app: quello scritto a mano in Diagnostica resta nelle impostazioni
+      if (ar && ar.state.idCenSer && !S.settings.arCentro && S.caps.arCentro !== ar.state.idCenSer) {
+        S.caps.arCentro = ar.state.idCenSer;
+        kvSet("caps", S.caps);
+      }
+      return st.results;
+    } catch (e) {
+      if (my !== tab.storicoSeq || !isLiveTab(tab)) return [];
+      if (ar && ar.state.connected === false) setArConn(false);
+      st.error = e;
+      st.key = "";
+      log("storico: " + e.message);
+      return [];
+    } finally {
+      if (my === tab.storicoSeq) st.inflight = null;
+      if (my === tab.storicoSeq && isLiveTab(tab)) {
+        st.loading = false;
+        autoPickSource(tab);
+        renderIfActive(tab, "storico");
+      }
+    }
+  })();
+  st.inflight = more ? null : p;
+  return p;
 }
 
 const ST_CLIENTS_MAX = 8000;
@@ -2802,9 +2991,21 @@ function filterTextOf(row) {
   return [displayTicketNumber(r.id), ticketNumber(r.id), r.subject, r.problem, r.solution, r.fullText, r.account, r.customerCode, r.contact, r.ownerGroup, r.assigned, r.catalog, r.topic, statusInfo(r.statusId, r.statusText).label, ...annParts].filter(Boolean).join(" ");
 }
 
-function filteredRows(rows, src = S.source) {
-  const test = listFilter(listFilters[src] || "");
-  return test ? rows.filter((r) => test(filterTextOf(r))) : rows;
+// Testo di ogni riga già normalizzato per «Filtra nell'elenco corrente»: si rifà solo se il testo cambia
+// (note, etichette o stato fanno parte del testo, quindi cambiarli lo ricalcola)
+const FILTER_HAY = new WeakMap();
+function filterHayOf(row) {
+  const hay = filterTextOf(row);
+  const hit = FILTER_HAY.get(row);
+  if (hit && hit.hay === hay) return hit.p;
+  const p = prepareHaystack(hay);
+  FILTER_HAY.set(row, { hay, p });
+  return p;
+}
+
+function filteredRows(rows, src = S.source, tab = activeTab) {
+  const test = listFilter(tab.listFilters[src] || "");
+  return test ? rows.filter((r) => test(filterHayOf(r))) : rows;
 }
 
 function applyListFilter() {
@@ -2815,7 +3016,7 @@ function applyListFilter() {
   let shown = 0;
   for (const n of document.querySelectorAll("#results .list > .item")) {
     const it = items[Number(n.dataset.i)];
-    const ok = !test || !!(it && test(filterTextOf(it.row)));
+    const ok = !test || !!(it && test(filterHayOf(it.row)));
     n.hidden = !ok;
     if (ok) shown++;
   }
@@ -2968,6 +3169,13 @@ function favoritesFilterBar() {
 }
 
 function renderAll() {
+  // disegno immediato e completo (azioni dell'utente): annulla quello in coda, che sarebbe un doppione
+  if (renderFrame) { cancelAnimationFrame(renderFrame); renderFrame = 0; }
+  renderLevel = 0;
+  renderAllNow();
+}
+
+function renderAllNow() {
   renderSearchTabs();
   renderNavRail();
   renderWorkspaceHeader();
@@ -2980,10 +3188,14 @@ function renderAll() {
 function renderResults() {
   const el = $("#results");
   if (!el) return;
+  listShown = { tab: activeTab, source: S.source, view: S.view };
   const top = el.scrollTop;
   const ae = document.activeElement;
   const typingFilter = ae && ae.closest && ae.closest("#results .list-filter:not(.fav-filter-input)") ? [ae.selectionStart, ae.selectionEnd] : null;
   const typingFavFilter = ae && ae.classList && ae.classList.contains("fav-search-inp") ? [ae.selectionStart, ae.selectionEnd] : null;
+  // scheda dell'elenco col fuoco (navigazione da tastiera): dopo la ricostruzione lo riceve di nuovo,
+  // altrimenti l'aggiornamento dopo l'apertura (es. icona «in archivio») lo sposterebbe sul body
+  const focusedItem = ae && ae.classList && ae.classList.contains("item") && el.contains(ae) ? { id: ae.dataset.id, source: ae.dataset.source } : null;
   clear(el);
 
   const fmtN = (n) => Number(n || 0).toLocaleString("it-IT");
@@ -3273,6 +3485,9 @@ function renderResults() {
       inp.focus();
       try { inp.setSelectionRange(typingFavFilter[0], typingFavFilter[1]); } catch { /* */ }
     }
+  } else if (focusedItem) {
+    const it = [...el.querySelectorAll(".item")].find((n) => n.dataset.id === focusedItem.id && n.dataset.source === focusedItem.source && !n.hidden);
+    if (it) it.focus({ preventScroll: true });
   }
   el.scrollTop = top;
 }
@@ -3310,6 +3525,27 @@ function applyCachedOperatorGroups(full) {
   return missing;
 }
 
+/**
+ * Lettura completa di un elemento per il lettore (ticket di Touch, Ricerca avanzata, articolo KB, FAQ): la stessa
+ * per openTicket e per la lettura anticipata di «Nuova pagina». Ricerca avanzata non ha `signal`.
+ */
+function loadDocFor(id, row, signal) {
+  // Eventuali righe salvate in precedenza con source "ar" vengono lette da HDA Touch (con fallback sull'archivio locale)
+  const loadRow = row && row.source === "ar" ? null : row;
+  const isKb = (row && row.source === "kb") || (!row && isKbId(id));
+  const isFaq = (row && row.source === "faq") || (!row && isFaqId(id));
+  return row && row.source === "storico"
+    ? storico.loadTicket(id, { row })
+    : isKb
+      ? kb.loadDoc(id, { row, signal })
+      : isFaq
+        ? faq.loadDoc(id, { row, signal })
+        : loadTicket(hda, id, { row: loadRow, rowReader, conditionsFor: conditionsForId, caps: S.caps, log, signal });
+}
+
+// «Nuova pagina»: lettura del documento partita all'avvio, prima di connessione e calibrazione (vedi init)
+let soloPrefetch = null;
+
 async function openTicket(id, row, { force = false, tab = activeTab } = {}) {
   if (!isLiveTab(tab)) return;
   if (!row && id) {
@@ -3327,8 +3563,13 @@ async function openTicket(id, row, { force = false, tab = activeTab } = {}) {
   id = row && row.id ? String(row.id) : isKbId(id) || isFaqId(id) ? String(id).toUpperCase() : ticketIdFrom(id) || String(id || "").trim();
   if (!id) return;
   if (!force && tab.current === id && (tab !== activeTab || !$("#reader").hidden)) return;
-  // Eventuali righe salvate in precedenza con source "ar" vengono lette da HDA Touch (con fallback sull'archivio locale)
-  const loadRow = row && row.source === "ar" ? null : row;
+  // La lettura anticipata di «Nuova pagina» è proprio questa: la uso (una volta sola) invece di rifare le richieste
+  const pre = soloPrefetch && soloPrefetch.id === id && soloPrefetch.row === row ? soloPrefetch : null;
+  if (pre) soloPrefetch = null;
+  // La lettura precedente di questa scheda non serve più (il suo risultato verrebbe scartato): la annullo
+  if (tab.openAbort && (!pre || tab.openAbort !== pre.ac)) tab.openAbort.abort();
+  const oac = pre ? pre.ac : new AbortController();
+  tab.openAbort = oac;
   const my = ++tab.openSeq;
   tab.current = id;
   tab.currentDoc = null;
@@ -3342,15 +3583,7 @@ async function openTicket(id, row, { force = false, tab = activeTab } = {}) {
   }
   renderSearchTabs();
   try {
-    const isKb = (row && row.source === "kb") || (!row && isKbId(id));
-    const isFaq = (row && row.source === "faq") || (!row && isFaqId(id));
-    const full = row && row.source === "storico"
-      ? await storico.loadTicket(id, { row })
-      : isKb
-        ? await kb.loadDoc(id, { row })
-        : isFaq
-          ? await faq.loadDoc(id, { row })
-          : await loadTicket(hda, id, { row: loadRow, rowReader, conditionsFor: conditionsForId, caps: S.caps, log });
+    const full = pre ? await pre.promise : await loadDocFor(id, row, oac.signal);
 
     if (full.source === "storico") {
       setArConn(true);
@@ -3369,7 +3602,12 @@ async function openTicket(id, row, { force = false, tab = activeTab } = {}) {
     addRecent(full.id, full.row);
     if (S.settings.archiveOnRead) {
       saveTicket(full)
-        .then(() => { S.archived.set(full.id, { savedAt: Date.now(), lastChange: full.row && full.row.lastChange ? +full.row.lastChange : null }); refreshArchiveCount(); })
+        .then(async () => {
+          S.archived.set(full.id, { savedAt: Date.now(), lastChange: full.row && full.row.lastChange ? +full.row.lastChange : null });
+          await refreshArchiveCount();
+          // icona «in archivio» sulla scheda del ticket e conteggio «Archivio locale» subito aggiornati
+          if (tab === activeTab) renderIfActive(tab);
+        })
         .catch((e) => log("archivio: " + e.message));
     }
     if (tab === activeTab) {
@@ -3406,6 +3644,8 @@ async function openTicket(id, row, { force = false, tab = activeTab } = {}) {
         .catch((err) => log("reparto operatori: " + (err && err.message ? err.message : err)));
     }
   } catch (e) {
+    // lettura annullata perché superata (altro ticket aperto, lettore chiuso, scheda chiusa): nulla da mostrare
+    if (e && e.name === "AbortError" && (oac.signal.aborted || my !== tab.openSeq)) return;
     log(`lettura ${id}: ${e.message}`);
     if (e instanceof AuthError) setConn(false);
     if (my !== tab.openSeq || !isLiveTab(tab)) return;
@@ -3427,6 +3667,8 @@ async function openTicket(id, row, { force = false, tab = activeTab } = {}) {
       if (tab === activeTab) renderReaderError(ctx, id, row, e);
     }
     renderSearchTabs();
+  } finally {
+    if (tab.openAbort === oac) tab.openAbort = null;
   }
 }
 
@@ -3520,6 +3762,7 @@ function closeReader(tab = activeTab) {
   const target = tab && typeof tab === "object" && "openSeq" in tab ? tab : activeTab;
   if (!target) return;
   target.openSeq++;
+  if (target.openAbort) { target.openAbort.abort(); target.openAbort = null; }
   target.current = null;
   target.currentDoc = null;
   target.currentMeta = null;
@@ -3766,12 +4009,30 @@ function saveUi() {
   kvSet("ui", keep);
 }
 
-async function saveSettings(patch) {
+let settingsSaveChain = Promise.resolve();
+function saveSettings(patch) {
+  // Un salvataggio alla volta: la lettura-modifica-scrittura non deve mescolare due salvataggi della stessa pagina
+  const run = settingsSaveChain.then(() => saveSettingsNow(patch));
+  settingsSaveChain = run.catch(() => {});
+  return run;
+}
+
+async function saveSettingsNow(patch) {
+  // Riparto dalle impostazioni in archivio: un'altra pagina aperta (es. «Nuova pagina») può averne cambiate altre
+  const stored = await kvGet("settings", null).catch(() => null);
+  if (stored && typeof stored === "object") Object.assign(S.settings, stored);
+  const prevManual = S.settings.arCentro;
   if (patch) Object.assign(S.settings, patch);
   S.settings.defaultSorts = normalizeDefaultSorts(S.settings.defaultSorts);
   await kvSet("settings", S.settings);
-  if (ar && patch && "arCentro" in patch) ar.setCentre(S.settings.arCentro || S.caps.arCentro || "");
-  else if (ar && S.settings.arCentro) ar.setCentre(S.settings.arCentro);
+  if (ar && patch && "arCentro" in patch) {
+    // Campo svuotato: dimentico anche la copia del centro scritto a mano, così l'app torna a cercarlo da sola
+    if (!S.settings.arCentro && prevManual && S.caps.arCentro === prevManual) {
+      S.caps.arCentro = "";
+      kvSet("caps", S.caps);
+    }
+    ar.setCentre(S.settings.arCentro || S.caps.arCentro || "");
+  } else if (ar && S.settings.arCentro) ar.setCentre(S.settings.arCentro);
 }
 
 async function setDefaultSort(scope, sortObj, { applyToActive = false } = {}) {
@@ -3838,9 +4099,11 @@ function updateJob() {
   else renderResults();
 }
 
-async function fetchAllRows(max, job) {
+async function fetchAllRows(max, job, tab = activeTab) {
   const out = [];
-  const f = S.activeEffectiveFilters || S.filters;
+  // Filtri e ordinamento fissati all'avvio: cambiare scheda, ordine o filtri durante il lavoro non cambia le pagine
+  const f = JSON.parse(JSON.stringify(tab.activeEffectiveFilters || tab.filters));
+  const sort = sortSpec(tab);
   const size = 200;
   if (Array.isArray(f.participatingGroups) && f.participatingGroups.length > 0 && !ticketIdFrom(f.text)) {
     const byId = new Map();
@@ -3856,6 +4119,7 @@ async function fetchAllRows(max, job) {
       checkReader(rawRows);
       return rawRows.map((r) => rowReader.read(r));
     };
+    let pgCursor = null; // le pagine successive continuano dalla prima (stessa finestra di date)
     for (let page = 1; byId.size < max; page++) {
       if (job && job.cancelled) break;
       const pgRes = await searchParticipatingGroups(hda, {
@@ -3864,7 +4128,8 @@ async function fetchAllRows(max, job) {
         fetchLimit: size,
         page,
         more: page > 1,
-        sort: sortSpec(),
+        pgCursor: page > 1 ? pgCursor : null,
+        sort,
         calibForSearch,
         textCalib,
         readRawRows,
@@ -3874,6 +4139,7 @@ async function fetchAllRows(max, job) {
         caps: S.caps,
         log,
       });
+      pgCursor = pgRes.pgCursor || null;
       for (const r of pgRes.rows || []) {
         if (r && r.id && !byId.has(r.id)) byId.set(r.id, r);
       }
@@ -3886,12 +4152,12 @@ async function fetchAllRows(max, job) {
       await sleep(150);
     }
     kvSet("caps", S.caps);
-    return sortUnifiedRows([...byId.values()], "", "touch").slice(0, max);
+    return sortUnifiedRows([...byId.values()], "", "touch", tab).slice(0, max);
   }
   const conditions = buildConditions(f, { ...S.calib, singleFullText: true, autoWildcard: S.settings.autoWildcard !== false });
   for (let page = 1; out.length < max; page++) {
     if (job && job.cancelled) break;
-    const { rows, total } = await listIncidents({ conditions, page, start: (page - 1) * size, limit: size });
+    const { rows, total } = await listIncidents({ conditions, page, start: (page - 1) * size, limit: size, sort }, tab);
     checkReader(rows);
     out.push(...rows.map((r) => rowReader.read(r)));
     if (job) { job.total = Math.min(total, max); job.done = Math.min(out.length, max); updateJob(); }
@@ -3903,6 +4169,7 @@ async function fetchAllRows(max, job) {
 
 async function exportCsv() {
   if (S.job) return;
+  const tab = activeTab;
   const src = S.source;
   const job = (S.job = { label: "Preparo il file Excel", done: 0, total: src === "touch" ? Math.min(S.total, 1000) : 1 });
   renderAll();
@@ -3929,7 +4196,7 @@ async function exportCsv() {
         ["Visibile dal", (r) => fmtDateTime(r.visibleFrom)], ["Visibile al", (r) => fmtDateTime(r.visibleTo)],
       ];
     } else {
-      rows = filteredRows(await fetchAllRows(1000, job), "touch");
+      rows = filteredRows(await fetchAllRows(1000, job, tab), "touch", tab);
       cols = [
         ["Numero", (r) => displayTicketNumber(r.id)], ["Oggetto", (r) => r.subject], ["Stato", (r) => statusInfo(r.statusId, r.statusText).label],
         ["Tipo", (r) => r.typeText], ["Priorità", (r) => r.priorityText || r.priority], ["Cliente", (r) => r.account], ["Codice cliente", (r) => r.customerCode],
@@ -3957,10 +4224,11 @@ async function archiveResults() {
   if (S.job) return;
   const cap = Number(S.settings.archiveCap) || 300;
   if (S.total > cap && !confirm(`La ricerca ha ${S.total} ticket: ne archivio i primi ${cap}. Continuo?`)) return;
+  const tab = activeTab;
   const job = (S.job = { label: "Elenco i ticket", done: 0, total: Math.min(S.total, cap), skipped: 0, errors: 0 });
   renderAll();
   try {
-    const rows = await fetchAllRows(cap, job);
+    const rows = await fetchAllRows(cap, job, tab);
     if (job.cancelled) return;
     const known = await archivedMap(rows.map((r) => r.id));
     const todo = rows.filter((r) => {
@@ -4000,6 +4268,8 @@ async function archiveResults() {
 // ---------------------------------------------------------------- tastiera
 
 function moveCursor(delta) {
+  // l'elenco deve essere quello attuale (un aggiornamento può essere in coda per il prossimo fotogramma)
+  if (renderFrame) flushRender();
   const items = [...document.querySelectorAll("#results .item:not([hidden])")];
   if (!items.length) return;
   const at = items.findIndex((n) => Number(n.dataset.i) === S.cursor);
@@ -4333,12 +4603,33 @@ async function init() {
 
   const openReq = readOpenRequest();
   if (openReq) enterSolo();
+  // «Nuova pagina» con la riga già nota: le richieste del documento partono subito, insieme a connessione e
+  // calibrazione (che a questo documento non servono). Il lettore si disegna comunque più avanti, in openTicket,
+  // nello stesso punto di sempre. Le righe "ar" (servono le colonne calibrate) e Ricerca avanzata no.
+  if (S.solo && openReq && openReq.row && openReq.row.id && !["ar", "storico"].includes(openReq.row.source)) {
+    const id = String(openReq.row.id);
+    const ac = new AbortController();
+    soloPrefetch = { id, row: openReq.row, ac, promise: loadDocFor(id, openReq.row, ac.signal) };
+    soloPrefetch.promise.catch(() => {});
+  }
   lookups = makeLookups(hda, { kvGet, kvSet, log });
   await Promise.all([lookups.restore(), loadAnnotations()]);
   refreshArchiveCount();
 
   onKvChange((ch) => {
     if (ch.settings && ch.settings.newValue) {
+      const nv = ch.settings.newValue;
+      const ov = ch.settings.oldValue || {};
+      const prevCentre = S.settings.arCentro;
+      const prevWild = S.settings.autoWildcard !== false;
+      // Le altre impostazioni cambiate in archivio (anche da un'altra pagina aperta): senza questo il prossimo
+      // salvataggio di questa pagina rimetterebbe i suoi valori vecchi (parole esatte, centro servizi, …)
+      for (const k of Object.keys(nv)) {
+        if (k === "theme" || k === "fontSize" || k === "defaultSorts") continue;
+        if (JSON.stringify(nv[k]) !== JSON.stringify(ov[k])) S.settings[k] = nv[k];
+      }
+      if (ar && S.settings.arCentro !== prevCentre) ar.setCentre(S.settings.arCentro || S.caps.arCentro || "");
+      if ((S.settings.autoWildcard !== false) !== prevWild) refreshSidebar();
       if (ch.settings.newValue.theme) {
         S.settings.theme = ch.settings.newValue.theme;
         applyTheme(S.settings.theme);
@@ -4398,7 +4689,7 @@ async function init() {
       renderAll();
     }
   }, 180);
-  const onSearchInput = debounce(() => {
+  const applySearchInput = () => {
     const v = $("#q").value.trim();
     if (v && v.length < 3 && !ticketIdFrom(v) && !kbCodeFrom(v)) return;
     activeTab.draftQ = null;
@@ -4413,12 +4704,18 @@ async function init() {
       if (S.source === "storico") { S.source = "touch"; renderSidebar(ctx); }
       filtersChanged(true);
     }
-  }, 650);
-  $("#q").addEventListener("input", () => {
+  };
+  const onSearchInput = debounce(applySearchInput, 650);
+  $("#q").addEventListener("input", (e) => {
     const raw = $("#q").value;
     activeTab.draftQ = raw !== (activeTab.filters.text || "") ? raw : null;
     if (S.view === "archive") { onSearchInput.cancel(); onArchiveInput(); }
-    else { onArchiveInput.cancel(); onSearchInput(); }
+    else {
+      onArchiveInput.cancel();
+      // Numero ticket o codice KB incollato per intero: si cerca subito (è ciò che il timer farebbe tra 650 ms)
+      if (isInstantCodePaste(e && e.inputType, raw)) { onSearchInput.cancel(); applySearchInput(); }
+      else onSearchInput();
+    }
   });
   $("#q").addEventListener("search", () => {
     if (!$("#q").value.trim()) clearSearchBox("main");
@@ -4431,6 +4728,30 @@ async function init() {
     activeTab.draftQ = null;
     if (!v) {
       clearSearchBox("main");
+      return;
+    }
+    const tab = activeTab;
+    // Invio sulla stessa ricerca già partita (es. dopo l'attesa di 650 ms): la lascio finire invece di annullarla
+    // e rimandare al portale le stesse richieste pesanti. Risultati, avvisi e apertura automatica arrivano da quella.
+    if (canReuseInflight({
+      view: S.view,
+      value: v,
+      filterText: tab.filters.text,
+      loading: tab.loading,
+      searchAbort: tab.searchAbort,
+      inflightKey: tab.inflightKey,
+      currentKey: tab.inflightKey ? searchKeyFor(tab) : null,
+      current: tab.current,
+      inflightOpened: tab.inflightOpened,
+    })) {
+      tab.resultsTextDirty = false;
+      if (S.source === "storico") { S.source = "touch"; renderSidebar(ctx); }
+      const kbRef = kbCodeFrom(tab.filters.text);
+      if (!tab.inflightRecorded && (!isUnconstrained(tab.filters) || kbRef)) {
+        recordSearchHistoryFor(historySourceForSearch(tab, kbRef), tab);
+        tab.inflightRecorded = true;
+      }
+      renderAll();
       return;
     }
     S.filters.text = v;

@@ -78,23 +78,48 @@ const INDEX_MEM_LIMIT = 30e6;
 const INDEX_TTL = 5 * 60 * 1000; // un'altra scheda dell'app può aver archiviato altri ticket
 let memIndex = null;
 let memIndexAt = 0;
+// lettura dell'indice in corso: chi lo chiede nel frattempo aspetta la stessa lettura invece di rifarla
+let indexLoading = null;
+// ticket salvati mentre la lettura è in corso: la lettura può non vederli, si aggiungono prima di tenerla in memoria
+let loadingSaves = null;
+// cambia quando l'archivio viene svuotato: una lettura partita prima non va tenuta in memoria
+let indexGen = 0;
+
+const freshIndex = () => (memIndex && Date.now() - memIndexAt < INDEX_TTL ? memIndex : null);
 
 async function loadIndex() {
-  if (memIndex && Date.now() - memIndexAt < INDEX_TTL) return memIndex;
-  const all = await tx("index", "readonly", (s) => reqP(s.getAll()));
-  const m = new Map();
-  let size = 0;
-  for (const r of all || []) {
-    m.set(r.id, r);
-    size += (r.text || "").length;
-  }
-  if (size <= INDEX_MEM_LIMIT) {
-    memIndex = m;
-    memIndexAt = Date.now();
-  } else {
-    memIndex = null;
-  }
-  return m;
+  const warm = freshIndex();
+  if (warm) return warm;
+  if (indexLoading) return indexLoading;
+  const saves = (loadingSaves = new Map());
+  const gen = indexGen;
+  const loading = (async () => {
+    const all = await tx("index", "readonly", (s) => reqP(s.getAll()));
+    const m = new Map();
+    let size = 0;
+    for (const r of all || []) {
+      m.set(r.id, r);
+      size += (r.text || "").length;
+    }
+    for (const [id, r] of saves) {
+      const prev = m.get(id);
+      size += (r.text || "").length - ((prev && prev.text) || "").length;
+      m.set(id, r);
+    }
+    if (gen !== indexGen) return m;
+    if (size <= INDEX_MEM_LIMIT) {
+      memIndex = m;
+      memIndexAt = Date.now();
+    } else {
+      memIndex = null;
+    }
+    return m;
+  })().finally(() => {
+    if (indexLoading === loading) indexLoading = null;
+    if (loadingSaves === saves) loadingSaves = null;
+  });
+  indexLoading = loading;
+  return loading;
 }
 
 /** Riga dell'elenco senza i dati grezzi, con le date in millisecondi */
@@ -148,6 +173,7 @@ export async function saveTicket(full) {
     i.put(ix);
   });
   if (memIndex) memIndex.set(ix.id, ix);
+  if (loadingSaves) loadingSaves.set(ix.id, ix);
   return rec;
 }
 
@@ -174,11 +200,22 @@ export async function archiveInfo() {
 /** Quali ID sono in archivio (e quando sono stati salvati) */
 export async function archivedMap(ids) {
   const out = new Map();
-  const index = await loadIndex();
-  for (const id of ids) {
-    const r = index.get(id);
-    if (r) out.set(id, { savedAt: r.savedAt, lastChange: r.lastChange });
+  const index = freshIndex();
+  if (index) {
+    for (const id of ids) {
+      const r = index.get(id);
+      if (r) out.set(id, { savedAt: r.savedAt, lastChange: r.lastChange });
+    }
+    return out;
   }
+  // indice non in memoria: si leggono solo gli ID chiesti, non tutto l'indice (che può essere di decine di MB)
+  const list = [...ids].filter((id) => typeof id === "string" || (typeof id === "number" && !Number.isNaN(id)));
+  if (!list.length) return out;
+  const recs = await tx("index", "readonly", (s) => Promise.all(list.map((id) => reqP(s.get(id)))));
+  list.forEach((id, k) => {
+    const r = recs[k];
+    if (r) out.set(id, { savedAt: r.savedAt, lastChange: r.lastChange });
+  });
   return out;
 }
 
@@ -338,12 +375,61 @@ export function hasArchiveFilter(f) {
   return !!(f.source || f.statusGroup || f.dateFrom || f.dateTo || f.tag || f.onlyNotes);
 }
 
+/** Filtri e attinenza di un record dell'archivio → risultato (ancora senza estratto), o null se il record non vale. */
+function matchArchiveRecord(rec, ctx) {
+  if (!rec) return null;
+  const { source, statusGroup, fromMs, toMsBound, tagNorm, onlyNotes, annotations, matcher, terms } = ctx;
+  const rawRow = rec.row || { id: rec.id };
+  const src = rowSourceOf(rawRow, rec.id);
+  if (source && src !== source) return null;
+
+  if (statusGroup && rowStatusGroup(rawRow, rec.id) !== statusGroup) return null;
+
+  const refDateMs = toMs(rawRow.date) || toMs(rec.savedAt);
+  if (fromMs != null && (!refDateMs || refDateMs < fromMs)) return null;
+  if (toMsBound != null && (!refDateMs || refDateMs > toMsBound)) return null;
+
+  const ann = getAnn(annotations, rec.id);
+  if (onlyNotes && !(ann && ann.note)) return null;
+  if (tagNorm && !(ann && Array.isArray(ann.tags) && ann.tags.some((t) => norm(t) === tagNorm))) return null;
+
+  const annText = ann ? `${ann.note || ""} ${(ann.tags || []).join(" ")}`.trim() : "";
+  const baseText = rec.text || "";
+  const haystack = annText ? `${baseText} ${annText}` : baseText;
+  if (matcher && !matcher(haystack)) return null;
+
+  const row = reviveRow(rawRow) || { id: rec.id };
+  let score = 0;
+  if (terms.length) {
+    score = relevance({ subject: row.subject || "", problem: row.problem || "", solution: row.solution || "", fullText: haystack }, terms).score;
+  }
+
+  return {
+    row,
+    baseText,
+    annText,
+    savedAt: rec.savedAt || 0,
+    lastChange: toMs(rawRow.lastChange) || toMs(rec.lastChange) || 0,
+    dateMs: toMs(rawRow.date) || 0,
+    score,
+  };
+}
+
+/** Estratto di un risultato dell'archivio: attorno alle parole cercate, nel testo del ticket o (se solo lì) nella nota. */
+function archiveSnippet(hit, terms) {
+  if (terms.length) {
+    const baseScore = hit.baseText ? relevance({ fullText: hit.baseText }, terms).score : 0;
+    return bestSnippet(baseScore > 0 ? hit.baseText : hit.annText || hit.baseText, terms, 240);
+  }
+  return hit.baseText ? hit.baseText.slice(0, 220) : "";
+}
+
 /**
- * Motore puro di filtro e ordinamento dell'archivio locale (testabile senza DOM/IndexedDB).
- * Supporta: singolare/plurale, frasi tra virgolette, -esclusione, fonte, stato, periodo (dal/al),
- * etichette/note personali e ordinamento per attinenza / data / ultimo aggiornamento / salvataggio.
+ * Ricerca nell'archivio a passi: un `yield` dopo ogni record e ogni estratto (così la versione asincrona può
+ * lasciare spazio alla pagina); il risultato è il valore di ritorno. Gli estratti, il calcolo più pesante,
+ * si fanno solo per i risultati che restano dopo l'ordinamento e il limite.
  */
-export function filterAndRankArchive(
+function* rankArchiveSteps(
   records,
   q = "",
   {
@@ -370,50 +456,12 @@ export function filterAndRankArchive(
 
   if (!matcher && !hasFilter && !allowEmpty) return [];
 
+  const ctx = { source, statusGroup, fromMs, toMsBound, tagNorm, onlyNotes, annotations, matcher, terms };
   const hits = [];
   for (const rec of records || []) {
-    if (!rec) continue;
-    const rawRow = rec.row || { id: rec.id };
-    const src = rowSourceOf(rawRow, rec.id);
-    if (source && src !== source) continue;
-
-    if (statusGroup && rowStatusGroup(rawRow, rec.id) !== statusGroup) continue;
-
-    const refDateMs = toMs(rawRow.date) || toMs(rec.savedAt);
-    if (fromMs != null && (!refDateMs || refDateMs < fromMs)) continue;
-    if (toMsBound != null && (!refDateMs || refDateMs > toMsBound)) continue;
-
-    const ann = getAnn(annotations, rec.id);
-    if (onlyNotes && !(ann && ann.note)) continue;
-    if (tagNorm && !(ann && Array.isArray(ann.tags) && ann.tags.some((t) => norm(t) === tagNorm))) continue;
-
-    const annText = ann ? `${ann.note || ""} ${(ann.tags || []).join(" ")}`.trim() : "";
-    const baseText = rec.text || "";
-    const haystack = annText ? `${baseText} ${annText}` : baseText;
-    if (matcher && !matcher(haystack)) continue;
-
-    const row = reviveRow(rawRow) || { id: rec.id };
-    let score = 0;
-    if (terms.length) {
-      score = relevance({ subject: row.subject || "", problem: row.problem || "", solution: row.solution || "", fullText: haystack }, terms).score;
-    }
-
-    let snippet = "";
-    if (terms.length) {
-      const baseScore = baseText ? relevance({ fullText: baseText }, terms).score : 0;
-      snippet = bestSnippet(baseScore > 0 ? baseText : annText || baseText, terms, 240);
-    } else if (baseText) {
-      snippet = baseText.slice(0, 220);
-    }
-
-    hits.push({
-      row,
-      snippet,
-      savedAt: rec.savedAt || 0,
-      lastChange: toMs(rawRow.lastChange) || toMs(rec.lastChange) || 0,
-      dateMs: toMs(rawRow.date) || 0,
-      score,
-    });
+    const hit = matchArchiveRecord(rec, ctx);
+    if (hit) hits.push(hit);
+    yield;
   }
 
   const mul = dir === "ASC" ? 1 : -1;
@@ -426,16 +474,63 @@ export function filterAndRankArchive(
     return ((a.dateMs || a.savedAt) - (b.dateMs || b.savedAt)) * mul;
   });
 
-  return hits.slice(0, limit).map(({ row, snippet, savedAt, score }) => ({ row, snippet, savedAt, score }));
+  const out = [];
+  for (const hit of hits.slice(0, limit)) {
+    out.push({ row: hit.row, snippet: archiveSnippet(hit, terms), savedAt: hit.savedAt, score: hit.score });
+    yield;
+  }
+  return out;
+}
+
+/**
+ * Motore puro di filtro e ordinamento dell'archivio locale (testabile senza DOM/IndexedDB).
+ * Supporta: singolare/plurale, frasi tra virgolette, -esclusione, fonte, stato, periodo (dal/al),
+ * etichette/note personali e ordinamento per attinenza / data / ultimo aggiornamento / salvataggio.
+ */
+export function filterAndRankArchive(records, q = "", opts = {}) {
+  const steps = rankArchiveSteps(records, q, opts);
+  for (;;) {
+    const step = steps.next();
+    if (step.done) return step.value;
+  }
+}
+
+// la ricerca asincrona lavora a tratti di circa 8 ms, poi lascia passare il resto della pagina
+// (risposte di Touch, clic, disegno dei risultati)
+const ARCHIVE_SLICE_MS = 8;
+const nextTask = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+/**
+ * Come filterAndRankArchive (stesso risultato), ma a tratti brevi senza bloccare la pagina.
+ * `shouldStop()` vero (per esempio: è partita un'altra ricerca) → si ferma e ritorna null.
+ */
+export async function filterAndRankArchiveAsync(records, q = "", opts = {}, { shouldStop = null, sliceMs = ARCHIVE_SLICE_MS } = {}) {
+  const stopped = () => typeof shouldStop === "function" && !!shouldStop();
+  // copia dell'elenco: un ticket archiviato mentre la ricerca è in corso non cambia i record in esame
+  const list = [...(records || [])];
+  if (stopped()) return null;
+  const steps = rankArchiveSteps(list, q, opts);
+  let t0 = performance.now();
+  for (;;) {
+    const step = steps.next();
+    if (step.done) return step.value;
+    if (performance.now() - t0 >= sliceMs) {
+      await nextTask();
+      if (stopped()) return null;
+      t0 = performance.now();
+    }
+  }
 }
 
 /**
  * Ricerca nell'archivio locale: supporta singolare/plurale, "-esclusione", "frasi",
  * filtri per fonte, stato, periodo, etichetta/nota personale e ordinamento per attinenza.
+ * `opts.shouldStop()` vero durante la ricerca (è partita un'altra ricerca) → ritorna null.
  */
 export async function searchArchive(q, opts = {}) {
+  const { shouldStop = null, ...rest } = opts || {};
   const index = await loadIndex();
-  return filterAndRankArchive(index.values(), q, opts);
+  return filterAndRankArchiveAsync(index.values(), q, rest, { shouldStop });
 }
 
 /**
@@ -504,6 +599,10 @@ export async function clearArchive() {
     i.clear();
   });
   memIndex = null;
+  // una lettura dell'indice ancora in corso è di prima dello svuotamento: chi chiede da ora rilegge
+  indexGen++;
+  indexLoading = null;
+  loadingSaves = null;
 }
 
 // ---------------------------------------------------------------- impostazioni

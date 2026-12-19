@@ -86,6 +86,7 @@ function tokenInput({ values, onChange, search, placeholder, minChars = 0 }) {
   const sameId = (a, b) => String(a || "").trim().toUpperCase() === String(b || "").trim().toUpperCase();
   let items = (values || []).slice();
   let opts = [];
+  let optsQ = null; // testo per cui sono arrivati i suggerimenti in `opts`
   let active = -1;
   let seq = 0;
   let inflightAc = null;
@@ -153,15 +154,20 @@ function tokenInput({ values, onChange, search, placeholder, minChars = 0 }) {
     inflightAc = ac;
     drawSug(true);
     try {
-      const res = await search(input.value.trim(), ac.signal);
+      const q = input.value.trim();
+      const res = await search(q, ac.signal);
       if (my !== seq || ac.signal.aborted) return;
       inflightAc = null;
       opts = (res || []).filter((o) => o && !items.some((x) => sameId(x.id, o.id)));
+      optsQ = q;
       active = opts.length ? 0 : -1;
       drawSug(false);
     } catch (e) {
       if ((e && e.name === "AbortError") || my !== seq || ac.signal.aborted) return;
       inflightAc = null;
+      opts = [];
+      optsQ = null;
+      active = -1;
       clear(sug).appendChild(h("div", { class: "empty" }, "Errore: " + e.message));
     }
   }, 220);
@@ -176,6 +182,7 @@ function tokenInput({ values, onChange, search, placeholder, minChars = 0 }) {
     if (id && !items.some((x) => sameId(x.id, id))) items.push({ id, label: o.label });
     input.value = "";
     opts = [];
+    optsQ = null;
     sug.hidden = true;
     draw();
     onChange(items);
@@ -193,8 +200,17 @@ function tokenInput({ values, onChange, search, placeholder, minChars = 0 }) {
   input.addEventListener("keydown", (e) => {
     if (e.key === "ArrowDown") { active = Math.min(opts.length - 1, active + 1); drawSug(false); e.preventDefault(); }
     else if (e.key === "ArrowUp") { active = Math.max(0, active - 1); drawSug(false); e.preventDefault(); }
-    else if (e.key === "Enter") { if (opts[active]) { pick(opts[active]); e.preventDefault(); } }
-    else if (e.key === "Escape") { cancelInflight(); sug.hidden = true; }
+    // Invio sceglie solo un suggerimento visibile e arrivato per il testo scritto ora
+    else if (e.key === "Enter") { if (!sug.hidden && opts[active] && optsQ === input.value.trim()) { pick(opts[active]); e.preventDefault(); } }
+    else if (e.key === "Escape") {
+      // Il primo Esc chiude solo i suggerimenti (non il ticket aperto nel lettore); il secondo arriva a main.js
+      if (!sug.hidden) e.stopPropagation();
+      cancelInflight();
+      sug.hidden = true;
+      opts = [];
+      optsQ = null;
+      active = -1;
+    }
     else if (e.key === "Backspace" && !input.value && items.length) { items.pop(); draw(); onChange(items); }
   });
   box.addEventListener("click", () => input.focus());
@@ -214,9 +230,37 @@ function field(label, control, hint) {
   return h("div", { class: "field" }, h("div", { class: "flabel" }, label), control, hint ? h("div", { class: "hint" }, hint) : null);
 }
 
+// Campi di testo con una modifica ancora in attesa del debounce: main.js li applica prima di cambiare scheda
+const pendingInputs = new Set();
+
+/** Applica subito le modifiche in attesa nei campi di testo della barra laterale (alla scheda che li ha disegnati). */
+export function flushSidebarInputs() {
+  const list = [...pendingInputs];
+  pendingInputs.clear();
+  for (const flush of list) flush();
+}
+
+/**
+ * Debounce di un campo della barra laterale. `ownerNow` dà i filtri della scheda attiva: il valore si applica solo se
+ * sono ancora quelli che c'erano quando il campo è stato disegnato (dopo un cambio scheda, «Azzera tutto» o una
+ * ricerca ripresa dalla cronologia non finisce nei filtri di un'altra scheda).
+ */
+function fieldDebounce(ownerNow, fn, ms) {
+  const owner = ownerNow();
+  const run = () => {
+    pendingInputs.delete(flush);
+    if (ownerNow() === owner) fn();
+  };
+  const d = debounce(run, ms);
+  const flush = () => { d.cancel(); run(); };
+  const apply = () => { pendingInputs.add(flush); d(); };
+  apply.cancel = () => { pendingInputs.delete(flush); d.cancel(); };
+  return apply;
+}
+
 function textField(ctx, key, placeholder) {
   const inp = h("input", { class: "input", type: "text", value: ctx.S.filters[key] || "", placeholder });
-  const apply = debounce(() => ctx.setFilter(key, inp.value), 600);
+  const apply = fieldDebounce(() => ctx.S.filters, () => ctx.setFilter(key, inp.value), 600);
   inp.addEventListener("input", apply);
   inp.addEventListener("keydown", (e) => {
     if (e.key !== "Enter") return;
@@ -226,9 +270,9 @@ function textField(ctx, key, placeholder) {
   return inp;
 }
 
-function liveTextInput(value, placeholder, onApply, { delay = 500, inputmode = null } = {}) {
+function liveTextInput(value, placeholder, onApply, { delay = 500, inputmode = null, owner = () => null } = {}) {
   const inp = h("input", { class: "input", type: "text", inputmode, value: value || "", placeholder });
-  const apply = debounce(() => onApply(inp.value), delay);
+  const apply = fieldDebounce(owner, () => onApply(inp.value), delay);
   inp.addEventListener("input", apply);
   inp.addEventListener("keydown", (e) => {
     if (e.key !== "Enter") return;
@@ -374,6 +418,7 @@ function renderStoricoSidebar(ctx) {
 /** Filtri della scheda Knowledge Base (HD Touch — Articoli Knowledge Base). */
 function renderKbSidebar(ctx) {
   const f = ctx.S.kbS.filters;
+  const kbOwner = () => ctx.S.kbS.filters;
   const el = clear(document.getElementById("sidebar"));
   el.dataset.source = "kb";
   const ui = ctx.ui;
@@ -412,7 +457,7 @@ function renderKbSidebar(ctx) {
       onChange: (v) => ctx.kbSetFilter("products", v),
       search: (q) => ctx.lookups.search("services", q),
     })),
-    field("Versione Prodotto", liveTextInput(f.version, "es. 26.12.00", (v) => ctx.kbSetFilter("version", v))),
+    field("Versione Prodotto", liveTextInput(f.version, "es. 26.12.00", (v) => ctx.kbSetFilter("version", v), { owner: kbOwner })),
     field("Argomento", tokenInput({
       values: f.topics,
       placeholder: "Cerca argomento…",
@@ -428,8 +473,8 @@ function renderKbSidebar(ctx) {
   ], ctx));
 
   el.appendChild(section("kbText", "Titolo, codice e lingua", n("title", "code", "languages"), ui.openSections.kbText ?? false, [
-    field("Titolo contiene", liveTextInput(f.title, "parole del titolo…", (v) => ctx.kbSetFilter("title", v))),
-    field("Codice articolo", liveTextInput(f.code, "es. KB25631HR", (v) => ctx.kbSetFilter("code", v))),
+    field("Titolo contiene", liveTextInput(f.title, "parole del titolo…", (v) => ctx.kbSetFilter("title", v), { owner: kbOwner })),
+    field("Codice articolo", liveTextInput(f.code, "es. KB25631HR", (v) => ctx.kbSetFilter("code", v), { owner: kbOwner })),
     field("Lingua", multiPills(f.languages, kbLanguages.slice(0, 8), (v) => ctx.kbSetFilter("languages", v))),
   ], ctx));
   const tagsEl = personalTagsSection(ctx);
@@ -439,6 +484,7 @@ function renderKbSidebar(ctx) {
 /** Filtri della scheda FAQ (HD Touch — Faqs; Categoria e Tags omessi perché non funzionanti in Touch). */
 function renderFaqSidebar(ctx) {
   const f = ctx.S.faqS.filters;
+  const faqOwner = () => ctx.S.faqS.filters;
   const el = clear(document.getElementById("sidebar"));
   el.dataset.source = "faq";
   const ui = ctx.ui;
@@ -453,11 +499,11 @@ function renderFaqSidebar(ctx) {
   const faqStatuses = ctx.faq ? ctx.faq.statuses : [];
 
   el.appendChild(section("faqText", "Domanda, Risposta e Codice", n("question", "answer", "code"), ui.openSections.faqText ?? true, [
-    field("Domanda", liveTextInput(f.question, "Parole nella domanda…", (v) => ctx.faqSetFilter("question", v)),
+    field("Domanda", liveTextInput(f.question, "Parole nella domanda…", (v) => ctx.faqSetFilter("question", v), { owner: faqOwner }),
       "Filtro separato di HD Touch sul campo Domanda."),
-    field("Risposta", liveTextInput(f.answer, "Parole nella risposta…", (v) => ctx.faqSetFilter("answer", v)),
+    field("Risposta", liveTextInput(f.answer, "Parole nella risposta…", (v) => ctx.faqSetFilter("answer", v), { owner: faqOwner }),
       "Filtro separato di HD Touch sul campo Risposta."),
-    field("Codice", liveTextInput(f.code, "es. FAQ25598HR", (v) => ctx.faqSetFilter("code", v))),
+    field("Codice", liveTextInput(f.code, "es. FAQ25598HR", (v) => ctx.faqSetFilter("code", v), { owner: faqOwner })),
   ], ctx));
 
   el.appendChild(section("faqClass", "Stato, cartella e catalogo", n("statuses", "folders", "catalogItems", "importance"), ui.openSections.faqClass ?? true, [
@@ -477,7 +523,7 @@ function renderFaqSidebar(ctx) {
     })),
     field("Importanza (minima)", (() => {
       const inp = h("input", { class: "input", type: "number", min: "0", step: "1", value: f.importance ?? "", placeholder: "es. 1" });
-      const apply = debounce(() => ctx.faqSetFilter("importance", inp.value.trim()), 450);
+      const apply = fieldDebounce(faqOwner, () => ctx.faqSetFilter("importance", inp.value.trim()), 450);
       inp.addEventListener("input", apply);
       inp.addEventListener("change", () => { apply.cancel(); ctx.faqSetFilter("importance", inp.value.trim()); });
       return inp;
@@ -533,7 +579,9 @@ export function renderSidebar(ctx) {
                     const cur = ctx.S.filters.participatingGroups || [];
                     if (resolved && cur.some((g) => g.id === myGroupId && g.label === myGroupId)) {
                       ctx.S.filters.participatingGroups = cur.map((g) => (g.id === myGroupId ? { id: myGroupId, label: resolved } : g));
-                      renderSidebar(ctx);
+                      // Passa da refreshSidebar: non ridisegna mentre si scrive in un altro campo (lo fa all'uscita)
+                      if (typeof ctx.refreshSidebar === "function") ctx.refreshSidebar();
+                      else renderSidebar(ctx);
                       for (const sp of document.querySelectorAll("#results .chips .chip > span")) {
                         if (sp.textContent.includes(myGroupId)) {
                           sp.textContent = sp.textContent.replaceAll(myGroupId, resolved);

@@ -360,12 +360,21 @@ function formValue(details, name) {
   return null;
 }
 
-async function remember(entry, conditions) {
+async function saveCapture(entry, conditions) {
   const st = await chrome.storage.local.get(["captures", "learned"]);
   const captures = [entry, ...(st.captures || [])].slice(0, 40);
   const upd = { captures };
   if (conditions && entry.collection === "Incidents") upd.learned = learnFromConditions(conditions, st.learned || {});
   await chrome.storage.local.set(upd);
+}
+
+// Touch manda spesso più ListData nello stesso istante (griglia + contatori o altre griglie): le
+// letture/scritture di captures e learned vanno in coda, una alla volta, altrimenti due salvataggi
+// leggerebbero lo stesso stato e l'ultimo cancellerebbe la cattura e i filtri appresi dell'altro.
+let rememberChain = Promise.resolve();
+function remember(entry, conditions) {
+  rememberChain = rememberChain.then(() => saveCapture(entry, conditions)).catch(() => {});
+  return rememberChain;
 }
 
 const TOUCH_ORIGIN = "https://zucchetti.support";
@@ -606,23 +615,32 @@ async function applyRemoteUpdate({ reopenApp = true, checkResult = null } = {}) 
     }
 
     let resp;
-    try {
-      const { zipBase64 } = await downloadRemoteZipBase64({ token: cfg.githubToken });
-      resp = await sendNative({
-        action: "applyZip",
-        zipBase64,
-        expectedVersion: (remote && remote.remoteVersion) || "",
-      });
-    } catch (dlErr) {
-      if (helper.hasGit) {
-        resp = await sendNative({ action: "gitPull" });
-      } else {
-        throw dlErr;
+    let gitError = "";
+    if (helper.hasGit) {
+      // Cartella clone Git: prima git pull --ff-only, che aggiorna senza toccare le modifiche locali. Se non
+      // riesce si applica lo ZIP come nelle versioni precedenti, così l'aggiornamento non si ferma: succede per
+      // esempio in un clone aggiornato in passato con lo ZIP (i file risultano «modificati» e Git si rifiuta di
+      // proseguire), senza Git nel PATH o con credenziali richieste.
+      resp = await sendNative({ action: "gitPull" }).catch((e) => ({ ok: false, error: (e && e.message) || String(e) }));
+      if (!resp || !resp.ok) gitError = (resp && resp.error) || "git pull non riuscito";
+    }
+    if (!helper.hasGit || gitError) {
+      try {
+        const { zipBase64 } = await downloadRemoteZipBase64({ token: cfg.githubToken });
+        resp = await sendNative({
+          action: "applyZip",
+          zipBase64,
+          expectedVersion: (remote && remote.remoteVersion) || "",
+        });
+      } catch (zipErr) {
+        if (!gitError) throw zipErr;
+        return { ok: false, error: `${gitError} — anche l'archivio ZIP non è stato applicato: ${(zipErr && zipErr.message) || zipErr}` };
       }
     }
 
     if (!resp || !resp.ok) {
-      return { ok: false, error: (resp && resp.error) || "Errore durante l'applicazione dell'aggiornamento." };
+      const error = (resp && resp.error) || "Errore durante l'applicazione dell'aggiornamento.";
+      return { ok: false, error: gitError ? `${gitError} — anche l'archivio ZIP non è stato applicato: ${error}` : error };
     }
 
     const appliedVersion = resp.version || (remote && remote.remoteVersion) || manifest.version;

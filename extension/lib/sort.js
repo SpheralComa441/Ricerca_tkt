@@ -87,6 +87,17 @@ export function sameSort(a, b, scope = "touch") {
   return na.dir === nb.dir;
 }
 
+/**
+ * Ordinamento che arriva davvero al portale per i ticket di HDA Touch (parametro sort di ListData/Incidents).
+ * «Attinenza» si chiede al portale come «Data di apertura» decrescente: l'attinenza si calcola poi in locale.
+ * `alias(campo)` → colonna della vista elenco calibrata (se manca, la colonna di riserva della vista Default).
+ */
+export function serverSortSpec(sortObj, alias = null) {
+  const key = sortObj && sortObj.key;
+  const s = SORTS[key] || SORTS.date;
+  return [{ property: (typeof alias === "function" && alias(s.field)) || s.fb, direction: key === "relevance" ? "DESC" : sortObj && sortObj.dir }];
+}
+
 /** Descrizione leggibile dell'ordinamento (es. "Ultimo aggiornamento (Decrescente)"). */
 export function formatSortLabel(sort, scope = "touch") {
   const map = SORT_MAPS[scope] || SORTS;

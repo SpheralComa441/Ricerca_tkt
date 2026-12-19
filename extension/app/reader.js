@@ -1,12 +1,12 @@
 // Lettore: Ticket (HDA Touch / Ricerca avanzata), Knowledge Base (HD Touch) e FAQ (HD Touch).
 
 import { h, clear, icon, highlight, toast } from "./dom.js";
-import { fmtDateTime, fmtDate, ticketNumber, displayTicketNumber, isLegacyTicketNumber, debounce } from "../lib/util.js";
+import { fmtDateTime, fmtDate, ticketNumber, displayTicketNumber, isLegacyTicketNumber, debounce, pool } from "../lib/util.js";
 import { statusInfo } from "../lib/statuses.js";
 import { sanitizeHtml, textToFragment, splitQuoted, htmlToText } from "../lib/richtext.js";
 import { timelineText, formatTicketTxt, ticketTxtFilename } from "../lib/ticket.js";
 import { highlightPatterns } from "../lib/relevance.js";
-import { guessMimeFromName, sniffImageMime } from "../lib/hda.js";
+import { guessMimeFromName, sniffImageMime, attachmentPreviewKind } from "../lib/hda.js";
 import { buildZip, attachmentsZipFilename } from "../lib/zip.js";
 import { kbLabel, isKbId, kbStatusInfo, kbNumericId } from "../lib/kb.js";
 import { faqLabel, isFaqId, faqStatusInfo, faqNumericId } from "../lib/faq.js";
@@ -27,9 +27,29 @@ const attCache = new Map();
 const inlineImgCache = new Map(); // key → { blobUrl, bytes, contentType, fileName }
 const inlineImgPending = new Map(); // key → Promise<{ blobUrl, bytes, contentType, fileName }>
 let activePreviewUrl = null;
+let activePreviewImgUrl = null; // blob image/svg+xml riservato all'<img> dell'anteprima di un SVG
 let previewSeq = 0;
+// URL di immagini inline tolte dalla cache ma ancora mostrate nel lettore: si revocano quando nessuna <img> li usa più
+const retiredImgUrls = new Set();
 
 const isWebUrl = (u) => /^https?:\/\//i.test(String(u || ""));
+
+function blobUrlInUse(url) {
+  for (const img of document.images) if (img.src === url) return true;
+  return false;
+}
+
+function revokeRetiredImgUrls() {
+  for (const url of retiredImgUrls) {
+    if (blobUrlInUse(url)) continue;
+    retiredImgUrls.delete(url);
+    try {
+      URL.revokeObjectURL(url);
+    } catch {
+      /* */
+    }
+  }
+}
 
 function cacheInlineImage(key, entry) {
   if (inlineImgCache.has(key)) return inlineImgCache.get(key);
@@ -38,15 +58,10 @@ function cacheInlineImage(key, entry) {
     if (oldestKey) {
       const old = inlineImgCache.get(oldestKey);
       inlineImgCache.delete(oldestKey);
-      if (old && old.blobUrl) {
-        try {
-          URL.revokeObjectURL(old.blobUrl);
-        } catch {
-          /* */
-        }
-      }
+      if (old && old.blobUrl) retiredImgUrls.add(old.blobUrl);
     }
   }
+  if (retiredImgUrls.size) revokeRetiredImgUrls();
   inlineImgCache.set(key, entry);
   return entry;
 }
@@ -65,14 +80,16 @@ function loadInlineImageOnce(key, loader) {
 }
 
 function revokePreviewUrl() {
-  if (activePreviewUrl) {
+  for (const url of [activePreviewUrl, activePreviewImgUrl]) {
+    if (!url) continue;
     try {
-      URL.revokeObjectURL(activePreviewUrl);
+      URL.revokeObjectURL(url);
     } catch {
       /* */
     }
-    activePreviewUrl = null;
   }
+  activePreviewUrl = null;
+  activePreviewImgUrl = null;
 }
 
 function b64ToBytes(b64) {
@@ -216,19 +233,31 @@ async function downloadAllAttachments(ctx, attachments, parentId, btn = null, zi
   try {
     const files = [];
     const failed = [];
-    for (let i = 0; i < downloadable.length; i++) {
-      const att = downloadable[i];
-      setStatus(`Scarico ${i + 1}/${downloadable.length}…`);
+    // due download alla volta (risposte base64 pesanti sulla sessione condivisa); lo ZIP segue l'ordine dell'elenco
+    const n = downloadable.length;
+    const results = new Array(n);
+    let done = 0;
+    setStatus(`Scarico 1/${n}…`);
+    await pool(downloadable, 2, async (att, i) => {
       try {
-        const data = await fetchAttachmentData(ctx, att, parentId);
+        results[i] = { ok: true, data: await fetchAttachmentData(ctx, att, parentId) };
+      } catch (e) {
+        results[i] = { ok: false, e };
+        ctx.log && ctx.log(`allegato ZIP ${att.id}: ${e.message}`);
+      }
+      setStatus(`Scarico ${Math.min(++done + 1, n)}/${n}…`);
+    });
+    for (let i = 0; i < n; i++) {
+      const att = downloadable[i];
+      const r = results[i];
+      if (r && r.ok) {
         files.push({
-          name: data.fileName || att.fileName || `${att.id}.bin`,
-          bytes: data.bytes,
+          name: r.data.fileName || att.fileName || `${att.id}.bin`,
+          bytes: r.data.bytes,
           date: att.date || null,
         });
-      } catch (e) {
+      } else {
         failed.push(att.fileName || att.id);
-        ctx.log && ctx.log(`allegato ZIP ${att.id}: ${e.message}`);
       }
     }
     if (!files.length) {
@@ -584,17 +613,8 @@ async function openAttachmentPreview(ctx, att, parentId) {
     sizeSpan.textContent = fmtBytes(data.bytes.byteLength);
     clear(viewer);
 
-    const mime = String(data.contentType || guessMimeFromName(data.fileName)).toLowerCase();
-    const fname = String(data.fileName || "").toLowerCase();
-    const isPdf = mime === "application/pdf" || fname.endsWith(".pdf");
-    const isImage = mime.startsWith("image/") || /\.(png|jpe?g|gif|webp|bmp|svg)$/.test(fname);
-    const isCsv = mime === "text/csv" || fname.endsWith(".csv");
-    const isHtml = mime === "text/html" || /\.html?$/.test(fname);
-    const isText = mime.startsWith("text/") || /json|xml|yaml|yml/.test(mime) || /\.(txt|log|xml|json|sql|ini|cfg|md|properties|inf|rpt)$/.test(fname);
-    const isVideo = ["video/mp4", "video/webm", "video/ogg"].includes(mime) || /\.(mp4|webm|ogg)$/.test(fname);
-
-    const isActive = isHtml || /svg/.test(mime) || fname.endsWith(".svg");
-    const blobType = isPdf ? "application/pdf" : isActive ? "text/plain" : data.contentType || "application/octet-stream";
+    // tipo base senza parametri; HTML, XHTML, XML e SVG non si aprono mai come documenti vivi (blob text/plain)
+    const { isPdf, isImage, isCsv, isHtml, isText, isVideo, blobType, svgImageType } = attachmentPreviewKind(data.contentType, data.fileName);
     const url = URL.createObjectURL(new Blob([data.bytes], { type: blobType }));
     activePreviewUrl = url;
     openTabBtn.hidden = false;
@@ -602,6 +622,10 @@ async function openAttachmentPreview(ctx, att, parentId) {
 
     if (isPdf) {
       viewer.appendChild(h("iframe", { class: "att-frame", src: activePreviewUrl, title: data.fileName || "Anteprima PDF" }));
+    } else if (isImage && svgImageType) {
+      // l'SVG si vede solo come immagine (dentro <img> non esegue script); niente trascinamento o menu "Apri immagine"
+      activePreviewImgUrl = URL.createObjectURL(new Blob([data.bytes], { type: svgImageType }));
+      viewer.appendChild(h("div", { class: "att-img-wrap" }, h("img", { class: "att-img", src: activePreviewImgUrl, alt: data.fileName || "Immagine allegata", draggable: "false", oncontextmenu: (ev) => ev.preventDefault() })));
     } else if (isImage) {
       viewer.appendChild(h("div", { class: "att-img-wrap" }, h("img", { class: "att-img", src: activePreviewUrl, alt: data.fileName || "Immagine allegata" })));
     } else if (isCsv) {
