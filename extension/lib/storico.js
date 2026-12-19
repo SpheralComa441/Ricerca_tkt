@@ -9,7 +9,7 @@
 
 import { AR_BASE } from "./ar.js";
 import { cleanText, htmlToText, isProbablyHtml, unescapeIfEscapedHtml } from "./richtext.js";
-import { ticketNumber } from "./util.js";
+import { ticketNumber, pool } from "./util.js";
 
 export const ST_QUERY = "gspv_qsearch_tickets";
 export const ST_PAGE_SIZE = 50;
@@ -427,15 +427,27 @@ export function makeStorico({ log = () => {}, request, centro = () => "", origin
 
   async function loadAttachments(moves, row) {
     const withFiles = moves.filter((m) => Number(m.TOTALLEGSER) > 0 && m.attachHash && m.DTSERIAL).slice(0, 12);
-    const seen = new Set();
-    const out = [];
-    for (const m of withFiles) {
+    const fetchMove = async (m) => {
       try {
         const body = encodeParams([
           ["rows", 20], ["startrow", 0], ["count", "false"], ["cmdhash", m.attachHash], ["sqlcmd", "gspv_qviewallegati_ope"],
           ["w_TTCODICE", m.DTCODTIC || row.ttCodice], ["w_TASERIALE", m.DTSERIAL],
         ]);
-        const data = parseSqlData(await request("/servlet/SQLDataProviderServer", { method: "POST", body, warmPath: "/jsp/gspv_psearch.jsp" }));
+        return parseSqlData(await request("/servlet/SQLDataProviderServer", { method: "POST", body, warmPath: "/jsp/gspv_psearch.jsp" }));
+      } catch (e) {
+        log(`storico, allegati del movimento ${m.DTSERIAL}: ${e.message}`);
+        return null;
+      }
+    };
+    // Il primo movimento da solo (se la sessione è scaduta nel frattempo si riscalda una volta sola), gli altri
+    // tre alla volta; i risultati si uniscono nell'ordine dei movimenti, quindi doppioni e ordine restano gli stessi
+    const perMove = withFiles.length ? [await fetchMove(withFiles[0]), ...(await pool(withFiles.slice(1), 3, fetchMove))] : [];
+    const seen = new Set();
+    const out = [];
+    for (let i = 0; i < withFiles.length; i++) {
+      const m = withFiles[i];
+      const data = perMove[i];
+      try {
         for (const a of (data && data.rows) || []) {
           const vfId = String(a.VFCODICEID || a.TACODFILE || "").trim();
           const vfAuth = String(a.VFAUTHCODE || "").trim();

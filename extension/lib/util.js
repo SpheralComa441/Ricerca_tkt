@@ -185,21 +185,35 @@ export function debounce(fn, ms) {
 
 export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-/** Esegue fn su ogni elemento con al massimo `n` in parallelo. */
+/**
+ * Esegue fn su ogni elemento con al massimo `n` in parallelo.
+ * Al primo errore non si avviano altri elementi (quelli già partiti finiscono da soli) e si rifiuta con quell'errore.
+ */
 export async function pool(items, n, fn) {
   const out = new Array(items.length);
   let i = 0;
+  let failed = false;
   const workers = Array.from({ length: Math.min(n, items.length) }, async () => {
-    while (i < items.length) {
+    while (!failed && i < items.length) {
       const k = i++;
-      out[k] = await fn(items[k], k);
+      try {
+        out[k] = await fn(items[k], k);
+      } catch (e) {
+        failed = true;
+        throw e;
+      }
     }
   });
   await Promise.all(workers);
   return out;
 }
 
+/**
+ * Cella CSV (separatore ";"). Un valore che inizia con = + - @ TAB o CR verrebbe letto da Excel come formula
+ * (CSV injection): si antepone un apostrofo così resta testo.
+ */
 export function csvCell(v) {
-  const s = String(v ?? "");
+  let s = String(v ?? "");
+  if (/^[=+\-@\t\r]/.test(s)) s = "'" + s;
   return /[";\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
 }

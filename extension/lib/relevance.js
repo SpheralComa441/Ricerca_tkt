@@ -62,7 +62,8 @@ function matchKind(term, words, plain) {
   for (const w of words) {
     if (w === term.text) return 1;
     if (term.prefix && best < 0.9 && w.startsWith(term.text)) best = 0.9;
-    else if (best < 0.8 && term.stem.length >= 3 && stem(w) === term.stem) best = 0.8;
+    // stem(w) è sempre un prefisso di w: startsWith() scarta subito le parole che non possono valere
+    else if (best < 0.8 && term.stem.length >= 3 && w.startsWith(term.stem) && stem(w) === term.stem) best = 0.8;
     // la parola comincia con la radice («centrale» per «centro»): è quello che trova la ricerca con l'asterisco
     else if (best < 0.6 && term.stem.length >= 4 && w.startsWith(term.stem)) best = 0.6;
     else if (best < 0.5 && w.includes(term.text)) best = 0.5;
@@ -72,7 +73,7 @@ function matchKind(term, words, plain) {
 
 /** Vero se la parola del testo `w` vale per il termine (esatta, variante o che la contiene). */
 function wordMatches(term, w) {
-  return w === term.text || w.includes(term.text) || (term.stem.length >= 3 && stem(w) === term.stem) || (term.stem.length >= 4 && w.startsWith(term.stem));
+  return w === term.text || w.includes(term.text) || (term.stem.length >= 3 && w.startsWith(term.stem) && stem(w) === term.stem) || (term.stem.length >= 4 && w.startsWith(term.stem));
 }
 
 /**
@@ -86,7 +87,8 @@ export function matchesAllTerms(haystack, qOrWords) {
   let words = null;
   return terms.every((t) => {
     if (plain.includes(t.text)) return true;
-    if (t.phrase) return false;
+    // ogni variante che vale contiene la radice: se la radice non c'è nel testo, il termine non c'è
+    if (t.phrase || !plain.includes(t.stem)) return false;
     words = words || wordsOf(plain);
     return matchKind(t, words, plain) > 0;
   });
@@ -280,7 +282,8 @@ export function bestSnippet(text, termsOrQuery, len = 300) {
   // posizioni (nel testo originale) delle parole che valgono per un termine
   const hits = [];
   for (const m of src.matchAll(/[\p{L}\p{N}]+/gu)) {
-    const w = norm(m[0]);
+    // parola solo ASCII (lettere e cifre): norm() equivale a toLowerCase(), che costa molto meno
+    const w = /^[\x00-\x7f]+$/.test(m[0]) ? m[0].toLowerCase() : norm(m[0]);
     terms.forEach((t, k) => {
       if (t.phrase ? false : wordMatches(t, w)) hits.push({ at: m.index, k });
     });
@@ -320,8 +323,16 @@ export function bestSnippet(text, termsOrQuery, len = 300) {
 }
 
 /**
+ * Testo di un ticket preparato per listFilter: normalizzato una volta sola, le parole si calcolano alla prima
+ * ricerca che ne ha bisogno e restano nell'oggetto. Utile quando lo stesso testo si filtra più volte.
+ */
+export function prepareHaystack(text) {
+  return { plain: norm(text), words: null };
+}
+
+/**
  * Filtro dell'elenco scritto a mano: parole da avere (tutte) e "-parola" da escludere.
- * → funzione (testo del ticket) → vero se il ticket resta in elenco.
+ * → funzione (testo del ticket, o testo preparato con prepareHaystack) → vero se il ticket resta in elenco.
  */
 export function listFilter(q) {
   const all = tokens(q);
@@ -329,9 +340,10 @@ export function listFilter(q) {
   const not = searchTerms(all.filter((t) => t.startsWith("-") && t.length > 1).map((t) => t.slice(1)));
   if (!must.length && !not.length) return null;
   return (haystack) => {
-    const plain = norm(haystack);
-    const words = wordsOf(plain);
-    const has = (t) => plain.includes(t.text) || (!t.phrase && matchKind(t, words, plain) > 0);
+    const p = haystack && typeof haystack === "object" && typeof haystack.plain === "string" ? haystack : prepareHaystack(haystack);
+    const plain = p.plain;
+    // le parole servono solo se il testo contiene almeno la radice del termine (ogni variante che vale la contiene)
+    const has = (t) => plain.includes(t.text) || (!t.phrase && plain.includes(t.stem) && matchKind(t, p.words || (p.words = wordsOf(plain)), plain) > 0);
     return must.every(has) && !not.some(has);
   };
 }

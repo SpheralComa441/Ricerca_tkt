@@ -10,9 +10,14 @@
       /* */
     }
   }
-  window.__rtktBridge = 3;
+  window.__rtktBridge = 4;
 
-  const ALLOWED = /^\/(WSCView\/(ListData|List|GetObjectAndDescription|GetObjectAndDescriptionHierarchy|GetMultiObjectAndDescription|GetMultiObjectAndDescriptionHierarchy|GetStaticList|GetStaticSimpleList|ObjectSearch|TreeData|GetHierarchyTree|HTMLPreview|GetAttachmentContentType|PreviewAttachment)|WSC\/(Projection|Get|RunAnalysis)|Image\/(InlineImage\/|GetInlineImage\b)|EntityImage\/GetEntityImage\b|Attachment\/(GetThumbnailBlob|GetBlob|Download|GetAttachment)\b)/i;
+  // Servizi WSCView/WSC: nome esatto, seguito da "/", "?" o fine (così "List" non vale anche per "ListXyz").
+  const ALLOWED = /^\/(?:(?:WSCView\/(?:ListData|List|GetObjectAndDescription|GetObjectAndDescriptionHierarchy|GetMultiObjectAndDescription|GetMultiObjectAndDescriptionHierarchy|GetStaticList|GetStaticSimpleList|ObjectSearch|TreeData|GetHierarchyTree|HTMLPreview|GetAttachmentContentType|PreviewAttachment)|WSC\/(?:Projection|Get|RunAnalysis))(?:[/?]|$)|Image\/(?:InlineImage\/|GetInlineImage\b)|EntityImage\/GetEntityImage\b|Attachment\/(?:GetThumbnailBlob|GetBlob|Download|GetAttachment)\b)/i;
+  // fetch risolve "." e ".." (anche scritti %2e) e tratta "\" come "/": nella parte prima di "?" non devono
+  // esserci, altrimenti un percorso consentito potrebbe uscire verso un altro servizio del portale.
+  const UNSAFE_PATH = /\\|%2e|(?:^|\/)\.\.?(?:\/|$)/i;
+  const isAllowedPath = (p) => ALLOWED.test(p) && !UNSAFE_PATH.test(p.split(/[?#]/, 1)[0]);
   const controllers = new Map();
   const earlyAborts = new Set();
 
@@ -42,7 +47,7 @@
       return;
     }
     const rawPath = String(req.path || "");
-    if (!ALLOWED.test(rawPath)) {
+    if (!isAllowedPath(rawPath)) {
       sendResponse({ error: "percorso non consentito" });
       return;
     }

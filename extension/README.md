@@ -20,6 +20,8 @@ Per motivi di sicurezza Chrome ed Edge non permettono a un'estensione caricata d
 2. Lo script rileva automaticamente l'ID dell'estensione su Edge e Chrome e registra l'helper `it.ricercatkt.updater` solo nel registro utente (`HKCU`).
 3. Da quel momento Ricerca TKT controlla da sola eventuali nuove versioni ogni 4 ore, le scarica, aggiorna i file e ricarica l'estensione automaticamente (oppure con un clic su **Aggiorna ora**), su qualsiasi PC senza bisogno di account o configurazioni extra.
 
+Se la cartella è un **clone Git**, l'helper non applica mai l'archivio ZIP: aggiorna solo con `git pull --ff-only origin main` (Git deve essere nel `PATH`), che non sovrascrive le modifiche locali. Se il pull non riesce (modifiche locali in conflitto, credenziali), l'aggiornamento si ferma con l'errore e va fatto a mano, ad es. con `aggiorna.bat`.
+
 Per disattivare l'helper locale in qualsiasi momento esegui `updater\disattiva_autoaggiornamento.bat`.
 
 ## Uso
@@ -55,7 +57,7 @@ Nella barra laterale sinistra ci sono quattro fonti, ognuna con il proprio color
 | **Knowledge Base** (verde) | Gli articoli Knowledge Base di **HDA TOUCH** (`KBArticles`) | Parole o codice KB (`KB4335Z`, `KB12051HR`) dalla barra in alto, tasto **Sfoglia tutti**, barra Date in alto e filtri di Touch a sinistra (*Titolo*, *Codice*, *Stato*, *Tipo*, *Cartella*, *Argomento*, *Lingua*, *Prodotto*, *Versione prodotto*, *Allegati*) |
 | **FAQ** (azzurro) | Le **FAQ di HDA TOUCH** (`Faqs`), in una scheda completamente dedicata | La barra globale **non** cerca nelle FAQ. Nella scheda FAQ hai la **casella unificata** (*Domanda + Risposta*, più parole, singolare/plurale, ordinamento per attinenza), la barra Date in alto (*Creata* + *Cambio stato da*) e i campi separati *Domanda* / *Risposta* + filtri di Touch a sinistra |
 
-- **Numero ticket** nella casella in alto: si cerca in HDA Touch e Ricerca avanzata insieme. Il ticket si apre da solo e la fonte passa a quella che lo contiene. Un **codice KB** (es. `KB4335Z`) passa invece alla Knowledge Base e apre l'articolo.
+- **Numero ticket** nella casella in alto: si cerca in HDA Touch e, insieme, in Ricerca avanzata (solo per i numeri di 5-7 cifre senza Z). Il ticket si apre da solo e la fonte passa a quella che lo contiene. Un **codice KB** (es. `KB4335Z`) passa invece alla Knowledge Base e apre l'articolo.
 - **Niente ricerche non richieste**: ogni fonte ticket/KB cerca solo quando c'è qualcosa da cercare (parole, codice/numero o un filtro). La scheda **FAQ** carica invece l'elenco aggiornato di HD Touch appena la apri, pronto per essere filtrato.
 - **L'app si apre sempre vuota**: parole e filtri dell'ultima volta non vengono ricordati. Per ritrovare una ricerca usa *Salva ricerca*. Restano invece l'ordinamento predefinito personalizzato, le impostazioni, i preferiti e i recenti.
 - **Parole** nella casella in alto: si cercano in HDA Touch e Knowledge Base (mai nelle FAQ). La scheda Ricerca avanzata lo dice e propone i suoi filtri.
@@ -105,7 +107,7 @@ Scrivi il numero nella barra principale (vanno bene anche `#`, `tk`, `ticket n.`
 
 | Scrivi | HDA TOUCH | Ricerca avanzata (Area Riservata) |
 |---|---|---|
-| `11943797` (8 cifre) | `11943797Z` e `11943797`, in parallelo | `p_NumIni=11943797` |
+| `11943797` (8 cifre) | `11943797Z` e `11943797`, in parallelo | non interrogata (usa il campo numero nella scheda Ricerca avanzata) |
 | `9876543` (7 cifre) | `9876543` (migrato) e `9876543Z` (nativo), in parallelo | `p_NumIni=9876543` |
 | `9876543Z` (Z scritta) | solo `9876543Z` | non interrogata |
 
@@ -147,7 +149,9 @@ Tutto calcolato nel browser: nessun testo dei ticket esce dal PC.
 
 - I risultati compaiono **man mano che arrivano**: prima l'oggetto dei ticket di Touch, poi la ricerca dentro i messaggi di Touch (la più lenta). Sotto l'elenco si vede dove sta ancora cercando.
 - Le ricerche fatte negli ultimi 2 minuti tornano **subito dalla memoria**; il pulsante ↻ (Aggiorna) le rifà sempre sul portale.
-- Mentre scrivi si cerca dopo una breve pausa e da 3 caratteri (o un numero ticket completo); <kbd>Invio</kbd> cerca subito.
+- Mentre scrivi si cerca dopo una breve pausa e da 3 caratteri (o un numero ticket completo); <kbd>Invio</kbd> cerca subito. Un **numero ticket o un codice KB incollato** si cerca subito, senza pausa.
+- <kbd>Invio</kbd> mentre la stessa ricerca è già in corso non la rifà da capo: la lascia finire (meno richieste pesanti al portale).
+- Con più parole nella casella (o solo filtri), passare da **Attinenza** a **Data di apertura (decrescente)** e viceversa riordina i ticket già letti, senza richiederli al portale.
 - Quando la ricerca nei messaggi di Touch (che copre anche l'oggetto) ha risposto, quella sull'oggetto non si aspetta più: su tutto lo storico può arrivare al timeout di 25 s.
 - **Senza parole né filtri HDA Touch non carica niente**: all'avvio, o svuotando casella e filtri, l'elenco resta vuoto e al portale non si chiede nessun elenco. Per vedere i ticket aperti basta scegliere lo stato «Aperti» (o il proprio gruppo) a sinistra.
 - Aprendo un ticket dall'elenco, dati, conversazione e allegati si caricano insieme.

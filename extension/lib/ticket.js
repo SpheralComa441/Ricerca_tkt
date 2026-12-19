@@ -166,6 +166,7 @@ export function buildTimeline({ ticket = {}, row = {}, items = [], attachments =
   }
   const seen = new Set();
   const ph = head(problemText);
+  const req = out[0] && out[0].kind === "request" ? out[0] : null;
   const msgs = items
     .map((it) => (it && it.role ? it : normalizeItem(it)))
     .filter((m) => m.text || hasHtmlImages(m.html) || m.attachments || (m.id && byParentId.has(m.id)))
@@ -174,8 +175,19 @@ export function buildTimeline({ ticket = {}, row = {}, items = [], attachments =
     const h = head(m.text);
     const msgAtts = (m.id && byParentId.get(m.id)) || m.attachmentItems || [];
     const hasImg = hasHtmlImages(m.html);
-    if (ph && h && !msgAtts.length && !hasImg && (m.creation || m.role === "system") && (ph.startsWith(h.slice(0, 120)) || h.startsWith(ph.slice(0, 120)))) continue;
-    const key = h + "|" + (m.date ? Math.round(m.date.getTime() / 60000) : "");
+    if (ph && h && !msgAtts.length && !hasImg && (m.creation || m.role === "system") && (ph.startsWith(h.slice(0, 120)) || h.startsWith(ph.slice(0, 120)))) {
+      // la richiesta è solo l'anteprima troncata dell'elenco: il messaggio di creazione ne ha il testo completo
+      if (req && req.truncated && String(m.text || "").length > String(req.text || "").length) {
+        req.text = m.text;
+        req.html = m.html || null;
+        req.truncated = !!m.truncated;
+      }
+      continue;
+    }
+    // doppione = stesso testo completo, stesso tipo (nota interna o no), ruolo e autore, nello stesso minuto;
+    // per i messaggi senza testo conta anche il numero di allegati
+    const nt = head(m.text, Infinity);
+    const key = [m.internal ? "i" : "p", m.role || "", norm(m.author || ""), nt, nt ? "" : Number(m.attachments) || 0, m.date ? Math.round(m.date.getTime() / 60000) : ""].join("|");
     if (seen.has(key) && !msgAtts.length && !hasImg) continue;
     seen.add(key);
     const fallbackAuthor =
@@ -469,11 +481,13 @@ export function formatTicketTxt(full, { exportedAt = new Date() } = {}) {
   return lines.join("\n").trim() + "\n";
 }
 
+const isFatalError = (e) => !!(e && (e.name === "AuthError" || e.name === "AbortError"));
+
 /**
- * Legge un singolo ticket direttamente dall'entità Incident (WSC/Projection → WSC/Get) senza passare
- * per ListData/Incidents né per il filtro TICKETDOMAIN, e lo converte in una riga compatibile con l'elenco.
+ * Legge il record grezzo di un singolo ticket direttamente dall'entità Incident (WSC/Projection → WSC/Get)
+ * senza passare per ListData/Incidents né per il filtro TICKETDOMAIN. null se non c'è.
  */
-export async function fetchIncidentRow(hda, id, { lookups = null, signal = undefined, log = () => {} } = {}) {
+export async function fetchIncidentRecord(hda, id, { signal = undefined, log = () => {} } = {}) {
   const cleanId = String(id || "").trim();
   if (!cleanId || !hda) return null;
   let rec = null;
@@ -482,19 +496,88 @@ export async function fetchIncidentRow(hda, id, { lookups = null, signal = undef
       const rows = await hda.projection("Incident", [{ property: "ID", op: "eq", value: cleanId }], TICKET_COLUMNS, 1, signal);
       if (rows && rows[0]) rec = rows[0];
     } catch (e) {
-      if (e && (e.name === "AuthError" || e.name === "AbortError")) throw e;
+      if (isFatalError(e)) throw e;
       log(`ticket diretto ${cleanId} via projection: ${e.message}`);
     }
   }
   if (!rec && typeof hda.wscGet === "function") {
     try {
-      const d = await hda.wscGet("Incident", cleanId);
+      const d = await hda.wscGet("Incident", cleanId, signal);
       if (d && (d.ID || d.Subject)) rec = d;
     } catch (e) {
-      if (e && (e.name === "AuthError" || e.name === "AbortError")) throw e;
+      if (isFatalError(e)) throw e;
       log(`ticket diretto ${cleanId} via get: ${e.message}`);
     }
   }
+  return rec;
+}
+
+/**
+ * Legge un singolo ticket direttamente dall'entità Incident (WSC/Projection → WSC/Get) senza passare
+ * per ListData/Incidents né per il filtro TICKETDOMAIN, e lo converte in una riga compatibile con l'elenco.
+ */
+export async function fetchIncidentRow(hda, id, { lookups = null, signal = undefined, log = () => {} } = {}) {
+  const rec = await fetchIncidentRecord(hda, id, { signal, log });
+  return rec ? await incidentRowFromRecord(hda, rec, { lookups, signal }) : null;
+}
+
+/**
+ * Cerca su Touch una variante del numero ticket (con o senza "Z") e restituisce le righe della prima fonte
+ * che le ha ([] se nessuna), nello stesso ordine di preferenza di sempre:
+ *   1. ListData/Incidents con il filtro di dominio;
+ *   2. ListData/Incidents senza dominio (es. ticket fuori dominio 1 / OPTK);
+ *   3. lettura diretta dell'entità Incident (WSC/Projection → WSC/Get).
+ * La 2 e la 3 partono insieme: la lettura diretta si usa solo se la 2 non trova nulla (altrimenti viene annullata)
+ * e le etichette (getObject) si risolvono solo per il record davvero usato. AuthError e AbortError si propagano.
+ */
+export async function findTicketVariant(v, { listIncidents, readRawRows, conditionsForId, hda, lookups = null, log = () => {}, signal = undefined } = {}) {
+  const conds = conditionsForId(v) || [];
+  try {
+    const r = await listIncidents({ conditions: conds, page: 1, start: 0, limit: 5, signal });
+    const parsed = readRawRows(r.rows);
+    if (parsed.length) return parsed;
+  } catch (e) {
+    if (isFatalError(e)) throw e;
+    log(`ticket ${v} su Touch: ${e.message}`);
+  }
+  const fbAc = new AbortController();
+  const onAbort = () => fbAc.abort();
+  if (signal) {
+    if (signal.aborted) fbAc.abort();
+    else signal.addEventListener("abort", onAbort, { once: true });
+  }
+  try {
+    const recP = fetchIncidentRecord(hda, v, { signal: fbAc.signal, log });
+    recP.catch(() => {});
+    // Fallback 1: riprova ListData/Incidents senza la condizione di dominio
+    const noDomain = conds.filter((x) => !(x && (x.id === "Domain" || x.extKey === "TICKETDOMAIN")));
+    if (noDomain.length && noDomain.length < conds.length) {
+      try {
+        const r2 = await listIncidents({ conditions: noDomain, page: 1, start: 0, limit: 5, signal });
+        const parsed2 = readRawRows(r2.rows);
+        if (parsed2.length) {
+          fbAc.abort();
+          return parsed2;
+        }
+      } catch (e2) {
+        if (isFatalError(e2)) {
+          fbAc.abort();
+          throw e2;
+        }
+        log(`ticket ${v} su Touch (senza dominio): ${e2.message}`);
+      }
+    }
+    // Fallback 2: lettura diretta dell'entità Incident senza filtri della vista elenco
+    const rec = await recP;
+    const directRow = rec ? await incidentRowFromRecord(hda, rec, { lookups, signal }) : null;
+    return directRow ? [directRow] : [];
+  } finally {
+    if (signal) signal.removeEventListener("abort", onAbort);
+  }
+}
+
+/** Record grezzo di Incident → riga compatibile con l'elenco (etichette da lookups, poi getObject). */
+export async function incidentRowFromRecord(hda, rec, { lookups = null, signal = undefined } = {}) {
   if (!rec) return null;
   const resolved = {};
   const labelOf = (kind, objId) => (lookups && typeof lookups.label === "function" && objId ? lookups.label(kind, objId) : null);
@@ -506,7 +589,7 @@ export async function fetchIncidentRow(hda, id, { lookups = null, signal = undef
   if (!resolved.assigned && rec.AssignedUserOrGroupID) {
     resolved.assigned = labelOf("users", rec.AssignedUserOrGroupID) || labelOf("groups", rec.AssignedUserOrGroupID);
   }
-  if (typeof hda.getObject === "function") {
+  if (hda && typeof hda.getObject === "function") {
     const tasks = [];
     const safeGet = (coll, objId, apply) => {
       if (!objId) return;
@@ -561,7 +644,7 @@ export async function fetchIncidentRow(hda, id, { lookups = null, signal = undef
  *    (una sola attesa invece di due in fila);
  *  - solo il numero (link, numero citato nel testo) → si provano in parallelo le varianti con/senza "Z".
  */
-export async function loadTicket(hda, id, { row = null, rowReader, conditionsFor, caps = {}, log = () => {} } = {}) {
+export async function loadTicket(hda, id, { row = null, rowReader, conditionsFor, caps = {}, log = () => {}, signal = undefined } = {}) {
   const notes = [];
   let candidates = row && row.id ? [String(row.id)] : ticketIdVariants(id);
   if (!candidates.length) candidates = [String(id || "").trim()].filter(Boolean);
@@ -572,10 +655,10 @@ export async function loadTicket(hda, id, { row = null, rowReader, conditionsFor
       const conds = conditionsFor(c);
       const tryList = (cs) =>
         hda
-          .listData("Incidents", { conditions: cs, limit: 1 })
+          .listData("Incidents", { conditions: cs, limit: 1, signal })
           .then((r) => (r.rows && r.rows[0] ? rowReader.read(r.rows[0]) : null))
           .catch((e) => {
-            if (e && e.name === "AuthError") throw e;
+            if (isFatalError(e)) throw e;
             return null;
           });
       const hit = await tryList(conds);
@@ -596,11 +679,11 @@ export async function loadTicket(hda, id, { row = null, rowReader, conditionsFor
 
   const fetchTicket = async (candId) => {
     const tryProjection = async () => {
-      const rows = await hda.projection("Incident", [{ property: "ID", op: "eq", value: candId }], TICKET_COLUMNS, 1);
+      const rows = await hda.projection("Incident", [{ property: "ID", op: "eq", value: candId }], TICKET_COLUMNS, 1, signal);
       if (!rows[0]) throw new Error("ticket non trovato");
       return rows[0];
     };
-    const tryGet = () => hda.wscGet("Incident", candId);
+    const tryGet = () => hda.wscGet("Incident", candId, signal);
     const order = caps.ticketVia === "get" ? [["get", tryGet], ["projection", tryProjection]] : [["projection", tryProjection], ["get", tryGet]];
     for (const [name, fn] of order) {
       try {
@@ -608,7 +691,8 @@ export async function loadTicket(hda, id, { row = null, rowReader, conditionsFor
         caps.ticketVia = name;
         return t;
       } catch (e) {
-        if (e && e.name === "AuthError") throw e;
+        // annullata (ticket superato da un altro) o sessione scaduta: nessun ripiego e caps invariati
+        if (isFatalError(e)) throw e;
         log(`ticket ${candId} via ${name}: ${e.message}`);
       }
     }
@@ -620,20 +704,20 @@ export async function loadTicket(hda, id, { row = null, rowReader, conditionsFor
     if (caps.convVia !== "list") {
       const cols = caps.convCoreOnly ? CONV_COLUMNS_CORE : CONV_COLUMNS;
       try {
-        const rows = await hda.projection("TicketConversationItem", cond, cols, 1000);
+        const rows = await hda.projection("TicketConversationItem", cond, cols, 1000, signal);
         caps.convVia = "projection";
         return rows.map(normalizeItem);
       } catch (e) {
-        if (e && e.name === "AuthError") throw e;
+        if (isFatalError(e)) throw e;
         if (!caps.convCoreOnly && /column|property|field|expression|invalid|unknown|otherdept|remotetkt|frommajinc/i.test(String(e.message || ""))) {
           log("conversazione via Projection (colonne estese non supportate): riprovo con colonne base");
           try {
-            const rows = await hda.projection("TicketConversationItem", cond, CONV_COLUMNS_CORE, 1000);
+            const rows = await hda.projection("TicketConversationItem", cond, CONV_COLUMNS_CORE, 1000, signal);
             caps.convCoreOnly = true;
             caps.convVia = "projection";
             return rows.map(normalizeItem);
           } catch (e2) {
-            if (e2 && e2.name === "AuthError") throw e2;
+            if (isFatalError(e2)) throw e2;
             log("conversazione via Projection: " + e2.message);
           }
         } else {
@@ -646,6 +730,7 @@ export async function loadTicket(hda, id, { row = null, rowReader, conditionsFor
       conditions: cond,
       limit: 500,
       sort: [{ property: "c5", direction: "ASC" }],
+      signal,
     });
     const items = rows.map((r) => normalizeItem({ ...Object.fromEntries(Object.entries(CONV_ALIAS).map(([a, e]) => [e, r[a]])), _fromList: true }));
     caps.convVia = "list";
@@ -656,9 +741,10 @@ export async function loadTicket(hda, id, { row = null, rowReader, conditionsFor
   const fetchAttachments = (ticketId) =>
     typeof hda.listAttachments === "function"
       ? hda
-          .listAttachments(ticketId)
+          .listAttachments(ticketId, signal)
           .then((rawAtts) => (rawAtts || []).map((r) => normalizeAttachment(r, ticketId)).filter(Boolean))
           .catch((e) => {
+            if (e && e.name === "AbortError") throw e;
             log("allegati: " + e.message);
             return [];
           })
@@ -696,9 +782,12 @@ export async function loadTicket(hda, id, { row = null, rowReader, conditionsFor
 
   if (!row && ticket) row = rowFromIncident({ ...ticket, ID: ticket.ID || resolvedId });
   if (row && resolvedId) row = { ...row, id: resolvedId };
-  if (!ticket) notes.push("Testo completo della richiesta non disponibile: mostro l'anteprima dell'elenco.");
 
   const timeline = buildTimeline({ ticket: ticket || {}, row: row || {}, items, attachments });
+  // senza i dati del ticket la richiesta è l'anteprima dell'elenco, salvo che il messaggio di creazione ne abbia dato il testo completo
+  if (!ticket && !(timeline[0] && timeline[0].kind === "request" && !timeline[0].truncated)) {
+    notes.push("Testo completo della richiesta non disponibile: mostro l'anteprima dell'elenco.");
+  }
   return {
     id: resolvedId,
     row,

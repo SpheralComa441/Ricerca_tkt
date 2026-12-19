@@ -3,7 +3,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
-import { normalizeItem, buildTimeline, timelineText, formatTicketTxt, ticketTxtFilename, loadTicket, fetchIncidentRow, CONV_ALIAS, CONV_COLUMNS, CONV_COLUMNS_CORE } from "../lib/ticket.js";
+import { normalizeItem, buildTimeline, timelineText, formatTicketTxt, ticketTxtFilename, loadTicket, fetchIncidentRow, fetchIncidentRecord, incidentRowFromRecord, findTicketVariant, CONV_ALIAS, CONV_COLUMNS, CONV_COLUMNS_CORE } from "../lib/ticket.js";
+import { makeHda, attachmentPreviewKind } from "../lib/hda.js";
 
 const D = (iso) => `/Date(${new Date(iso).getTime()})/`;
 
@@ -426,6 +427,431 @@ test("loadTicket: se ListData con Domain torna 0 righe, riprova senza Domain e s
   assert.equal(full.row.statusText, "Assegnato");
 });
 
+// ---------------------------------------------------------------- richiesta troncata e doppioni
 
+const LONG_REQUEST =
+  "Buongiorno, da questa mattina la procedura di elaborazione dei cedolini si interrompe con un errore durante il calcolo dei contributi. " +
+  "Abbiamo provato a rilanciare l'elaborazione su tutti i dipendenti, poi solo sui dipendenti a tempo indeterminato, ma il risultato non cambia. " +
+  "Il log della procedura riporta diverse righe di avviso relative alle voci variabili del mese e una riga finale di errore bloccante. " +
+  "Abbiamo verificato le tabelle aggiornate con l'ultimo rilascio e i parametri della ditta sembrano corretti, come nei mesi precedenti. " +
+  "Vi chiediamo di verificare con urgenza perché dobbiamo consegnare i cedolini entro domani mattina al cliente finale. " +
+  "In allegato al ticket trovate il log completo. Dettaglio tecnico dell'errore finale: codice 0xE42 sul modulo contributi INPS, voce 1250.";
 
+test("buildTimeline: richiesta troncata dall'elenco → il messaggio di creazione ne porta il testo completo invece di sparire", () => {
+  assert.ok(LONG_REQUEST.length > 600);
+  const preview = LONG_REQUEST.slice(0, 500);
+  const tl = buildTimeline({
+    ticket: {},
+    row: { id: "5Z", problem: preview, contact: "Anna B" },
+    items: [
+      { ID: "c1", UserID: "#HDASRV#", MSGDIR: "CREATION", Text: LONG_REQUEST, FirstUpdate: D("2026-01-01T10:00:00") },
+      { ID: "c2", UserID: "U1", "User.FullName": "Op", Text: "Verifichiamo subito.", FirstUpdate: D("2026-01-01T11:00:00") },
+    ],
+  });
+  assert.deepEqual(tl.map((e) => e.kind), ["request", "message"]);
+  assert.equal(tl[0].text, LONG_REQUEST);
+  assert.equal(tl[0].truncated, false);
+  assert.equal(tl[0].author, "Anna B");
+  assert.equal(tl[1].text, "Verifichiamo subito.");
+  const txt = formatTicketTxt({ id: "5Z", row: { id: "5Z", subject: "Errore" }, timeline: tl, attachments: [] });
+  assert.match(txt, /0xE42/);
+  assert.doesNotMatch(txt, /testo troncato/);
 
+  // richiesta completa dal ticket: il messaggio di creazione si toglie e la richiesta resta quella del ticket
+  const tl2 = buildTimeline({
+    ticket: { Problem: "Richiesta originale del ticket con tutti i dettagli." },
+    row: { id: "5Z" },
+    items: [{ ID: "c1", UserID: "#HDASRV#", MSGDIR: "CREATION", Text: "Richiesta originale del ticket con tutti i dettagli. Altro testo", FirstUpdate: D("2026-01-01T10:00:00") }],
+  });
+  assert.deepEqual(tl2.map((e) => e.kind), ["request"]);
+  assert.equal(tl2[0].text, "Richiesta originale del ticket con tutti i dettagli.");
+});
+
+test("loadTicket: senza dati del ticket la nota 'testo completo non disponibile' compare solo se la richiesta resta troncata", async () => {
+  const preview = LONG_REQUEST.slice(0, 500);
+  const portal = (withCreation) => ({
+    async projection(entity) {
+      if (entity === "Incident") throw new Error("The underlying connection was closed");
+      return [
+        ...(withCreation ? [{ ID: "c1", UserID: "#HDASRV#", MSGDIR: "CREATION", TextHTML: `<p>${LONG_REQUEST}</p>`, FirstUpdate: D("2026-01-01T10:00:00"), SiteVisible: true }] : []),
+        { ID: "c2", UserID: "U1", "User.FullName": "Op", Text: "Verifichiamo subito.", FirstUpdate: D("2026-01-01T11:00:00"), SiteVisible: true },
+      ];
+    },
+    async wscGet() {
+      throw new Error("The underlying connection was closed");
+    },
+  });
+  const full = await loadTicket(portal(true), "5Z", { row: { id: "5Z", subject: "Errore", problem: preview }, caps: {} });
+  assert.equal(full.ticket, null);
+  assert.equal(full.timeline[0].kind, "request");
+  assert.equal(full.timeline[0].truncated, false);
+  assert.match(full.timeline[0].text, /0xE42/);
+  assert.ok(full.timeline[0].html);
+  assert.equal(full.timeline.length, 2);
+  assert.ok(!full.notes.some((n) => /Testo completo della richiesta/.test(n)));
+
+  const partial = await loadTicket(portal(false), "5Z", { row: { id: "5Z", subject: "Errore", problem: preview }, caps: {} });
+  assert.equal(partial.timeline[0].truncated, true);
+  assert.ok(partial.notes.some((n) => /Testo completo della richiesta non disponibile/.test(n)));
+});
+
+test("buildTimeline: messaggi diversi con lo stesso inizio nello stesso minuto restano tutti (nota interna inclusa)", () => {
+  const template =
+    "Gentile cliente, in riferimento alla sua segnalazione le comunichiamo che il nostro reparto tecnico ha preso in carico la richiesta e la sta analizzando con la massima priorità possibile. ";
+  assert.ok(template.length > 170);
+  const tl = buildTimeline({
+    ticket: {},
+    row: {},
+    items: [
+      { ID: "m1", UserID: "U1", "User.FullName": "Op", Text: template + "La ricontatteremo a breve.", FirstUpdate: D("2026-01-05T10:00:00"), SiteVisible: true },
+      { ID: "m2", UserID: "U1", "User.FullName": "Op", Text: template + "NOTA INTERNA: patch da verificare con il 2° livello.", FirstUpdate: D("2026-01-05T10:00:10"), SiteVisible: false },
+    ],
+  });
+  assert.equal(tl.length, 2);
+  assert.equal(tl[1].internal, true);
+  assert.match(timelineText(tl), /NOTA INTERNA: patch da verificare/);
+  assert.match(formatTicketTxt({ id: "1Z", row: { id: "1Z" }, timeline: tl, attachments: [] }), /patch da verificare/);
+
+  // stesso testo ma una pubblica e una interna: non sono doppioni
+  const tl2 = buildTimeline({
+    ticket: {},
+    row: {},
+    items: [
+      { ID: "p", UserID: "U1", "User.FullName": "Op", Text: "Aggiornato il parametro.", FirstUpdate: D("2026-01-05T10:00:00"), SiteVisible: true },
+      { ID: "i", UserID: "U1", "User.FullName": "Op", Text: "Aggiornato il parametro.", FirstUpdate: D("2026-01-05T10:00:05"), SiteVisible: false },
+    ],
+  });
+  assert.deepEqual(tl2.map((e) => e.internal), [false, true]);
+});
+
+test("buildTimeline: messaggi senza testo (solo allegati) di autori diversi nello stesso minuto non si fondono; i veri doppioni sì", () => {
+  const att = (id, user, name, sec) => ({ ID: id, UserID: user, "User.FullName": name, Text: "", "TicketConversationItemStat.AttachmentCount": 1, FirstUpdate: D(`2026-01-06T09:00:${sec}`), SiteVisible: true });
+  // elenco allegati non disponibile (listAttachments fallito): restano i soli conteggi
+  const tl = buildTimeline({ ticket: {}, row: {}, items: [att("a1", "U1", "Laura Verdi", "05"), att("a2", "U2", "Marco Fontana", "20")], attachments: [] });
+  assert.deepEqual(tl.map((e) => e.author), ["Laura Verdi", "Marco Fontana"]);
+  // stesso autore, stesso testo, stesso minuto: doppione del portale
+  const dup = buildTimeline({
+    ticket: {},
+    row: {},
+    items: [
+      { ID: "d1", UserID: "U1", "User.FullName": "Op", Text: "Prima   risposta", FirstUpdate: D("2026-01-02T09:00:00") },
+      { ID: "d2", UserID: "U1", "User.FullName": "Op", Text: "Prima risposta", FirstUpdate: D("2026-01-02T09:00:20") },
+    ],
+  });
+  assert.equal(dup.length, 1);
+});
+
+// ---------------------------------------------------------------- annullamento dei caricamenti superati
+
+const abortErr = () => Object.assign(new Error("Richiesta annullata"), { name: "AbortError" });
+/** Risposta finta dopo `ms`; rifiuta con AbortError appena il segnale viene annullato (come il trasporto reale). */
+function later(value, ms, signal, fail = null) {
+  return new Promise((resolve, reject) => {
+    if (signal && signal.aborted) return reject(abortErr());
+    const t = setTimeout(() => (fail ? reject(fail) : resolve(value)), ms);
+    if (signal) signal.addEventListener("abort", () => { clearTimeout(t); reject(abortErr()); }, { once: true });
+  });
+}
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/** Portale finto lento: registra ogni chiamata e il segnale ricevuto */
+function slowPortal({ ms = 40, incidentFails = false } = {}) {
+  const calls = [];
+  const hda = {
+    projection(entity, _conds, _cols, _limit, signal) {
+      calls.push({ name: "projection:" + entity, signal });
+      if (entity === "Incident") return later([{ ID: "7Z", Subject: "Lento", ProblemHTML: "<p>Richiesta</p>" }], ms, signal, incidentFails ? new Error("non consentito") : null);
+      return later([{ ID: "m1", UserID: "U1", "User.FullName": "Op", Text: "Risposta", FirstUpdate: D("2026-02-01T08:00:00") }], ms, signal);
+    },
+    wscGet(_e, id, signal) {
+      calls.push({ name: "get", signal });
+      return later({ ID: id, Subject: "Lento", ProblemHTML: "<p>Richiesta</p>" }, ms, signal);
+    },
+    listData(coll, opts) {
+      calls.push({ name: "list:" + coll + (opts.viewId ? ":" + opts.viewId : ""), signal: opts.signal });
+      if (coll === "Incidents") return later({ rows: [], total: 0 }, ms, opts.signal);
+      return later({ rows: [], total: 0 }, ms, opts.signal);
+    },
+    listAttachments(_id, signal) {
+      calls.push({ name: "attachments", signal });
+      return later([], ms, signal);
+    },
+  };
+  return { hda, calls };
+}
+
+test("loadTicket con signal annullato a metà: AbortError, nessun ripiego e caps invariati", async () => {
+  const { hda, calls } = slowPortal();
+  const caps = { ticketVia: "projection" };
+  const before = structuredClone(caps);
+  const ac = new AbortController();
+  setTimeout(() => ac.abort(), 10);
+  await assert.rejects(() => loadTicket(hda, "7Z", { row: { id: "7Z", subject: "Lento" }, caps, signal: ac.signal }), (e) => e.name === "AbortError");
+  await sleep(80);
+  assert.deepEqual(caps, before);
+  assert.deepEqual(calls.map((c) => c.name).sort(), ["attachments", "projection:Incident", "projection:TicketConversationItem"]);
+  assert.ok(calls.every((c) => c.signal === ac.signal), "ogni richiesta riceve il segnale");
+});
+
+test("loadTicket: annullato durante la Projection non prova WSC/Get né l'elenco ConversationHistory", async () => {
+  const { hda, calls } = slowPortal();
+  const caps = {};
+  const ac = new AbortController();
+  setTimeout(() => ac.abort(), 10);
+  await assert.rejects(() => loadTicket(hda, "7Z", { row: { id: "7Z" }, caps, signal: ac.signal }), { name: "AbortError" });
+  await sleep(80);
+  const names = calls.map((c) => c.name);
+  assert.ok(!names.includes("get"));
+  assert.ok(!names.includes("list:TicketConversationItems:ConversationHistory"));
+  assert.deepEqual(caps, {});
+
+  // solo il numero: annullato durante ListData con dominio → niente secondo tentativo senza dominio
+  const p2 = slowPortal();
+  const ac2 = new AbortController();
+  setTimeout(() => ac2.abort(), 10);
+  const condWithDomain = (id) => [
+    { property: "id", value: "1", op: "eq", extKey: "TICKETDOMAIN", id: "Domain" },
+    { property: "ID", value: id, op: "eq", id: "ID" },
+  ];
+  await assert.rejects(() => loadTicket(p2.hda, "7Z", { rowReader, conditionsFor: condWithDomain, caps: {}, signal: ac2.signal }), { name: "AbortError" });
+  await sleep(80);
+  assert.deepEqual(p2.calls.map((c) => c.name), ["list:Incidents"]);
+});
+
+test("loadTicket: un errore vero (non annullamento) continua a usare i ripieghi; un segnale mai annullato non cambia il risultato", async () => {
+  const p = slowPortal({ ms: 1, incidentFails: true });
+  const caps = {};
+  const full = await loadTicket(p.hda, "7Z", { row: { id: "7Z", subject: "Lento" }, caps, signal: new AbortController().signal });
+  assert.equal(caps.ticketVia, "get");
+  assert.ok(p.calls.some((c) => c.name === "get"));
+  assert.equal(full.ticket.ID, "7Z");
+
+  const { hda } = fakePortal({ "9876543Z": { ID: "9876543Z", Subject: "Ticket nativo Touch", ProblemHTML: "<p>Richiesta</p>" } });
+  const a = await loadTicket(hda, "9876543", { rowReader, conditionsFor, caps: {} });
+  const b = await loadTicket(hda, "9876543", { rowReader, conditionsFor, caps: {}, signal: new AbortController().signal });
+  assert.deepEqual(b, a);
+});
+
+test("hda.wscGet inoltra il signal al trasporto", async () => {
+  const reqs = [];
+  const hda = makeHda({ request: async (req) => (reqs.push(req), { data: { ID: req.path.split("/")[4].split("?")[0] } }) });
+  const ac = new AbortController();
+  const d = await hda.wscGet("Incident", "1Z", ac.signal);
+  assert.equal(d.ID, "1Z");
+  assert.equal(reqs[0].signal, ac.signal);
+  assert.equal(reqs[0].method, "POST");
+  assert.match(reqs[0].path, /^\/WSC\/Get\/Incident\/1Z\?_pl=it$/);
+  await hda.wscGet("Incident", "2Z");
+  assert.equal(reqs[1].signal, undefined);
+});
+
+// ---------------------------------------------------------------- ricerca di una variante del numero ticket
+
+const DOMAIN = { property: "id", value: "1", op: "eq", extKey: "TICKETDOMAIN", id: "Domain" };
+const conditionsForIdD = (id) => [{ ...DOMAIN }, { property: "ID", value: id, op: "eq", id: "ID" }];
+const readRawRows = (rows) => rows.map((r) => ({ id: r.c23, subject: r.c45 }));
+const INC = { ID: "12027823Z", Subject: "Ticket fuori dominio", Problem: "Dettaglio", TicketStatusID: "Z5C", Date: D("2026-12-03T12:31:00"), AccountID: "C1X" };
+
+/** Ambiente finto per findTicketVariant con ritardi configurabili */
+function variantEnv({ domainRows = [], noDomainRows = [], noDomainError = null, projRec = null, getRec = null, ms = {} } = {}) {
+  const calls = [];
+  const seen = {};
+  const listIncidents = ({ conditions, page, start, limit, signal }) => {
+    assert.deepEqual([page, start, limit], [1, 0, 5]);
+    const withDomain = conditions.some((c) => c.id === "Domain");
+    calls.push(withDomain ? "list:domain" : "list:nodomain");
+    if (withDomain) return later({ rows: domainRows, total: domainRows.length }, ms.domain ?? 5, signal);
+    assert.deepEqual(conditions, [{ property: "ID", value: "12027823Z", op: "eq", id: "ID" }]);
+    return later({ rows: noDomainRows, total: noDomainRows.length }, ms.noDomain ?? 20, signal, noDomainError);
+  };
+  const hda = {
+    projection(entity, _conds, _cols, _limit, signal) {
+      calls.push("projection");
+      seen.projectionSignal = signal;
+      return later(projRec ? [projRec] : [], ms.projection ?? 5, signal);
+    },
+    wscGet(_e, _id, signal) {
+      calls.push("get");
+      return later(getRec, ms.get ?? 5, signal, getRec ? null : new Error("Object Not Found"));
+    },
+    getObject(coll) {
+      calls.push("getObject:" + coll);
+      return Promise.resolve(coll === "Accounts" ? { CompanyName: "DITTA SPA" } : null);
+    },
+  };
+  return { calls, seen, opts: { listIncidents, readRawRows, conditionsForId: conditionsForIdD, hda, lookups: null, log: () => {} } };
+}
+
+test("findTicketVariant: trovato con il dominio → nessun altro tentativo", async () => {
+  const env = variantEnv({ domainRows: [{ c23: "12027823Z", c45: "Nel dominio" }] });
+  const rows = await findTicketVariant("12027823Z", env.opts);
+  assert.deepEqual(rows, [{ id: "12027823Z", subject: "Nel dominio" }]);
+  assert.deepEqual(env.calls, ["list:domain"]);
+});
+
+test("findTicketVariant: vince l'elenco senza dominio anche se la lettura diretta avrebbe un record (che viene annullata)", async () => {
+  const env = variantEnv({ noDomainRows: [{ c23: "12027823Z", c45: "Fuori dominio" }], projRec: INC, ms: { noDomain: 10, projection: 60 } });
+  const rows = await findTicketVariant("12027823Z", env.opts);
+  assert.deepEqual(rows, [{ id: "12027823Z", subject: "Fuori dominio" }]);
+  assert.equal(env.calls[0], "list:domain");
+  assert.ok(env.calls.includes("projection"), "lettura diretta partita insieme al fallback");
+  assert.equal(env.seen.projectionSignal.aborted, true);
+  await sleep(80);
+  assert.ok(!env.calls.some((c) => c.startsWith("getObject")));
+  assert.ok(!env.calls.includes("get"));
+});
+
+test("findTicketVariant: elenco senza dominio vuoto → riga diretta uguale a fetchIncidentRow", async () => {
+  const env = variantEnv({ projRec: INC, ms: { projection: 30, noDomain: 5 } });
+  const rows = await findTicketVariant("12027823Z", env.opts);
+  assert.equal(env.calls[0], "list:domain");
+  const expected = await fetchIncidentRow(
+    { projection: async () => [INC], getObject: async (coll) => (coll === "Accounts" ? { CompanyName: "DITTA SPA" } : null) },
+    "12027823Z",
+  );
+  assert.deepEqual(rows, [expected]);
+  assert.equal(rows[0].account, "DITTA SPA");
+  assert.equal(rows[0].subject, "Ticket fuori dominio");
+  // le stesse due metà usate a mano danno la stessa riga
+  const rec = await fetchIncidentRecord({ projection: async () => [INC] }, "12027823Z");
+  assert.deepEqual(await incidentRowFromRecord({ getObject: async (coll) => (coll === "Accounts" ? { CompanyName: "DITTA SPA" } : null) }, rec), expected);
+});
+
+test("findTicketVariant: Projection vuota → si usa la riga di WSC/Get", async () => {
+  const env = variantEnv({ getRec: { ...INC, Subject: "Da WSC/Get" } });
+  const rows = await findTicketVariant("12027823Z", env.opts);
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].id, "12027823Z");
+  assert.equal(rows[0].subject, "Da WSC/Get");
+  assert.equal(env.calls[0], "list:domain");
+  assert.ok(env.calls.indexOf("get") > env.calls.indexOf("projection"));
+});
+
+test("findTicketVariant: nulla da nessuna parte → []", async () => {
+  const env = variantEnv({});
+  assert.deepEqual(await findTicketVariant("12027823Z", env.opts), []);
+  assert.deepEqual([...env.calls].sort(), ["get", "list:domain", "list:nodomain", "projection"]);
+  assert.equal(env.calls[0], "list:domain");
+});
+
+test("findTicketVariant: AuthError del fallback senza dominio si propaga e annulla la lettura diretta", async () => {
+  const authErr = Object.assign(new Error("Sessione Touch non attiva"), { name: "AuthError" });
+  const env = variantEnv({ noDomainError: authErr, projRec: INC, ms: { noDomain: 5, projection: 50 } });
+  await assert.rejects(() => findTicketVariant("12027823Z", env.opts), { name: "AuthError" });
+  assert.equal(env.calls[0], "list:domain");
+  assert.equal(env.seen.projectionSignal.aborted, true);
+  // un errore qualsiasi del fallback invece non ferma la lettura diretta
+  const env2 = variantEnv({ noDomainError: new Error("errore durante il caricamento dei dati"), projRec: INC });
+  const rows = await findTicketVariant("12027823Z", env2.opts);
+  assert.equal(rows[0].subject, "Ticket fuori dominio");
+});
+
+test("findTicketVariant: annullamento esterno → AbortError (prima o durante i fallback)", async () => {
+  const env = variantEnv({ ms: { domain: 40 } });
+  const ac = new AbortController();
+  setTimeout(() => ac.abort(), 5);
+  await assert.rejects(() => findTicketVariant("12027823Z", { ...env.opts, signal: ac.signal }), { name: "AbortError" });
+  assert.deepEqual(env.calls, ["list:domain"]);
+
+  const env2 = variantEnv({ projRec: INC, ms: { domain: 1, noDomain: 40, projection: 40 } });
+  const ac2 = new AbortController();
+  setTimeout(() => ac2.abort(), 15);
+  await assert.rejects(() => findTicketVariant("12027823Z", { ...env2.opts, signal: ac2.signal }), { name: "AbortError" });
+  assert.equal(env2.calls[0], "list:domain");
+  assert.equal(env2.seen.projectionSignal.aborted, true);
+  await sleep(60);
+  assert.ok(!env2.calls.some((c) => c.startsWith("getObject")));
+});
+
+// ---------------------------------------------------------------- anteprima allegati
+
+test("attachmentPreviewKind: tipo base senza parametri, markup sempre inerte, Office come binario", () => {
+  const k = attachmentPreviewKind;
+  // HTML servito con charset e senza estensione .html: anteprima ripulita, blob text/plain
+  const html = k("text/html; charset=ISO-8859-1", "stampa.jsp");
+  assert.equal(html.isHtml, true);
+  assert.equal(html.isActive, true);
+  assert.equal(html.blobType, "text/plain");
+  const xhtml = k("application/xhtml+xml", "report.xhtml");
+  assert.equal(xhtml.isHtml, true);
+  assert.equal(xhtml.blobType, "text/plain");
+  for (const [ct, fn] of [["text/xml", "dati.xml"], ["application/xml", "dati.xml"], ["", "dati.xml"], ["application/rss+xml", "feed"], ["text/xsl", "stile.xsl"]]) {
+    const x = k(ct, fn);
+    assert.equal(x.isActive, true, `${ct} ${fn}`);
+    assert.equal(x.blobType, "text/plain", `${ct} ${fn}`);
+    assert.equal(x.isHtml, false);
+  }
+  assert.equal(k("text/xml", "dati.xml").isText, true);
+  // SVG: immagine visibile tramite un blob image/svg+xml riservato all'<img>, "Apri in scheda" in text/plain
+  const svg = k("image/svg+xml", "logo.svg");
+  assert.equal(svg.isImage, true);
+  assert.equal(svg.blobType, "text/plain");
+  assert.equal(svg.svgImageType, "image/svg+xml");
+  assert.equal(k("", "logo.svg").svgImageType, "image/svg+xml");
+  assert.equal(k("image/png", "a.png").svgImageType, "");
+  // documenti Office (openxmlformats contiene "xml"): scheda binaria, non testo
+  for (const [ct, fn] of [
+    ["application/vnd.openxmlformats-officedocument.wordprocessingml.document", "lettera.docx"],
+    ["application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "foglio.xlsx"],
+    ["application/vnd.openxmlformats-officedocument.presentationml.presentation", "slide.pptx"],
+    ["", "foglio.xlsx"],
+    ["application/octet-stream", "lettera.docx"],
+  ]) {
+    const o = k(ct, fn);
+    assert.equal(o.isText, false, `${ct} ${fn}`);
+    assert.equal(o.isActive, false);
+    assert.ok(!o.isPdf && !o.isImage && !o.isCsv && !o.isHtml && !o.isVideo, `${ct} ${fn}`);
+    assert.equal(o.blobType, ct || "application/octet-stream");
+  }
+  // parametri del tipo non cambiano più la classificazione
+  assert.equal(k("application/pdf; name=a", "a").isPdf, true);
+  assert.equal(k("text/csv; charset=utf-8", "export").isCsv, true);
+  assert.equal(k("video/mp4; codecs=avc1", "clip").isVideo, true);
+});
+
+test("attachmentPreviewKind: PDF, immagini, CSV, video e testo si classificano come prima", () => {
+  // classificazione precedente (reader.js fino alla v5.5.5) per i formati non a markup
+  const old = (contentType, fileName) => {
+    const mime = String(contentType || "").toLowerCase();
+    const fname = String(fileName || "").toLowerCase();
+    return {
+      isPdf: mime === "application/pdf" || fname.endsWith(".pdf"),
+      isImage: mime.startsWith("image/") || /\.(png|jpe?g|gif|webp|bmp|svg)$/.test(fname),
+      isCsv: mime === "text/csv" || fname.endsWith(".csv"),
+      isText: mime.startsWith("text/") || /json|xml|yaml|yml/.test(mime) || /\.(txt|log|xml|json|sql|ini|cfg|md|properties|inf|rpt)$/.test(fname),
+      isVideo: ["video/mp4", "video/webm", "video/ogg"].includes(mime) || /\.(mp4|webm|ogg)$/.test(fname),
+      blobType: contentType || "application/octet-stream",
+    };
+  };
+  const cases = [
+    ["application/pdf", "fattura.pdf"],
+    ["application/octet-stream", "fattura.pdf"],
+    ["image/png", "schermata.png"],
+    ["image/jpeg", "foto.jpg"],
+    ["", "foto.jpeg"],
+    ["image/gif", "anim.gif"],
+    ["text/csv", "export.csv"],
+    ["application/vnd.ms-excel", "export.csv"],
+    ["video/mp4", "registrazione.mp4"],
+    ["video/webm", "clip.webm"],
+    ["text/plain", "log_errore.txt"],
+    ["application/octet-stream", "procedura.log"],
+    ["application/json", "dati.json"],
+    ["application/x-yaml", "conf.yml"],
+    ["text/plain", "query.sql"],
+    ["application/msword", "vecchio.doc"],
+    ["application/vnd.ms-excel", "vecchio.xls"],
+    ["application/zip", "archivio.zip"],
+    ["application/octet-stream", "setup.exe"],
+  ];
+  for (const [ct, fn] of cases) {
+    const a = attachmentPreviewKind(ct, fn);
+    const b = old(ct || "", fn);
+    // senza contentType il vecchio codice usava guessMimeFromName per classificare, come ora
+    if (ct) for (const key of ["isPdf", "isImage", "isCsv", "isText", "isVideo"]) assert.equal(a[key], b[key], `${key} ${ct} ${fn}`);
+    assert.equal(a.isActive, false, `${ct} ${fn}`);
+    assert.equal(a.blobType, a.isPdf ? "application/pdf" : b.blobType, `${ct} ${fn}`);
+  }
+  assert.equal(attachmentPreviewKind("", "foto.jpeg").isImage, true);
+  assert.equal(attachmentPreviewKind("", "").blobType, "application/octet-stream");
+});

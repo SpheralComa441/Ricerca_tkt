@@ -557,3 +557,113 @@ test("ar + storico: riscaldamento SSO a freddo e recupero sessione scaduta su Ri
 
 
 
+
+test("storico: allegati dei movimenti letti 3 alla volta (il primo da solo) con lo stesso risultato della lettura in sequenza", async () => {
+  const { storicoAttachmentPath, parseArSizeKb } = await import("../lib/storico.js");
+  // Copia congelata della versione in sequenza (un movimento dopo l'altro), come riferimento
+  async function sequential(moves, row, request, log) {
+    const withFiles = moves.filter((m) => Number(m.TOTALLEGSER) > 0 && m.attachHash && m.DTSERIAL).slice(0, 12);
+    const seen = new Set();
+    const out = [];
+    for (const m of withFiles) {
+      try {
+        const body = encodeParams([
+          ["rows", 20], ["startrow", 0], ["count", "false"], ["cmdhash", m.attachHash], ["sqlcmd", "gspv_qviewallegati_ope"],
+          ["w_TTCODICE", m.DTCODTIC || row.ttCodice], ["w_TASERIALE", m.DTSERIAL],
+        ]);
+        const data = parseSqlData(await request("/servlet/SQLDataProviderServer", { method: "POST", body, warmPath: "/jsp/gspv_psearch.jsp" }));
+        for (const a of (data && data.rows) || []) {
+          const vfId = String(a.VFCODICEID || a.TACODFILE || "").trim();
+          const vfAuth = String(a.VFAUTHCODE || "").trim();
+          const key = vfId || String(a.TANOMEFILE || "").trim();
+          if (!key || seen.has(key)) continue;
+          seen.add(key);
+          const arPath = storicoAttachmentPath(vfId, vfAuth);
+          out.push({
+            id: `st-${key}`,
+            fileName: String(a.TANOMEFILE || `Allegato ${key}`).trim(),
+            description: arPath ? "" : "Si apre dalla scheda del ticket nell'Area Riservata",
+            contentType: "",
+            author: "",
+            sizeKb: parseArSizeKb(a.VFSIZE),
+            date: parseSqlDate(a.DT__DATA),
+            parentObject: "Storico",
+            parentObjectId: row.id,
+            serial: String(a.TASERIALE || m.DTSERIAL || "").trim(),
+            arPath,
+            url: arPath ? "" : row.arUrl,
+          });
+        }
+      } catch (e) {
+        log(`storico, allegati del movimento ${m.DTSERIAL}: ${e.message}`);
+      }
+    }
+    return out;
+  }
+
+  const serial = (i) => String(i).padStart(15, "0");
+  // 15 movimenti: 13 con allegati (si leggono i primi 12), 2 senza; il 5° fallisce, il 7° risponde con una pagina di login
+  const moves = Array.from({ length: 15 }, (_, i) => ({
+    DTSERIAL: serial(i + 1),
+    DTCODTIC: "000000005123456",
+    TOTALLEGSER: i === 3 || i === 9 ? 0 : 2,
+    attachHash: `h${i}`,
+  }));
+  const row = { id: "5123456", ttCodice: "000000005123456", arUrl: "https://example.invalid/areariservata/jsp/gspv_psearch_card.jsp?w_TTCODICE=000000005123456" };
+  const FIELDS_ATT = ["TANOMEFILE", "TACODFILE", "VFCODICEID", "VFAUTHCODE", "VFSIZE", "TASERIALE", "DT__DATA"];
+  const answerFor = (s) => {
+    const n = Number(s);
+    if (n === 5) throw new Error("Area Riservata non raggiungibile");
+    if (n === 7) return "<html>login</html>";
+    // allegati che si ripetono tra movimenti vicini (stesso VFCODICEID) e uno senza codice (vale il nome del file)
+    return JSON.stringify({
+      Fields: FIELDS_ATT,
+      Data: [
+        [`file${n}.pdf`, String(3000 + n), String(3000 + n), n % 2 ? "auth" + n : "", `${n},5 KB`, s, `2021-02-${String(n + 1).padStart(2, "0")} 09:30:00.0`],
+        [`comune${n % 3}.pdf`, String(4000 + (n % 3)), String(4000 + (n % 3)), "zz", "1 MB", s, "2021-03-01 10:00:00.0"],
+        ["senza-codice.txt", "", "", "", "", s, ""],
+        "tf,CCCCCCC,3",
+      ],
+    });
+  };
+
+  for (const seed of [1, 7, 42, 1234]) {
+    let rnd = seed;
+    const nextDelay = () => ((rnd = (rnd * 1103515245 + 12345) % 2147483648) % 15);
+    let active = 0;
+    let maxActive = 0;
+    let firstDone = false;
+    let firstAlone = true;
+    const bodies = [];
+    const request = async (path, opts) => {
+      assert.equal(path, "/servlet/SQLDataProviderServer");
+      assert.equal(opts.method, "POST");
+      assert.equal(opts.warmPath, "/jsp/gspv_psearch.jsp");
+      bodies.push(opts.body);
+      const s = new URLSearchParams(opts.body).get("w_TASERIALE");
+      if (s !== serial(1) && !firstDone) firstAlone = false;
+      active++;
+      maxActive = Math.max(maxActive, active);
+      try {
+        await new Promise((r) => setTimeout(r, nextDelay()));
+        return answerFor(s);
+      } finally {
+        active--;
+        if (s === serial(1)) firstDone = true;
+      }
+    };
+    const logs = [];
+    const st = makeStorico({ request, centro: () => "PAOW", log: (m) => logs.push(m) });
+    const got = await st.loadAttachments(moves, row);
+    const refLogs = [];
+    const refBodies = [];
+    const ref = await sequential(moves, row, async (p, o) => { refBodies.push(o.body); return answerFor(new URLSearchParams(o.body).get("w_TASERIALE")); }, (m) => refLogs.push(m));
+    assert.deepStrictEqual(got, ref);
+    assert.equal(maxActive, 3, "al massimo 3 richieste insieme (e davvero in parallelo)");
+    assert.ok(firstAlone, "il primo movimento parte da solo");
+    assert.equal(bodies.length, 12);
+    assert.deepEqual([...bodies].sort(), [...refBodies].sort(), "le stesse richieste di prima");
+    assert.deepEqual(logs, refLogs);
+  }
+  assert.deepEqual(await makeStorico({ request: async () => { throw new Error("non deve essere chiamata"); } }).loadAttachments([{ DTSERIAL: "1", TOTALLEGSER: 0, attachHash: "h" }], row), []);
+});

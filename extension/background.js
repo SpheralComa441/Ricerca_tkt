@@ -360,12 +360,21 @@ function formValue(details, name) {
   return null;
 }
 
-async function remember(entry, conditions) {
+async function saveCapture(entry, conditions) {
   const st = await chrome.storage.local.get(["captures", "learned"]);
   const captures = [entry, ...(st.captures || [])].slice(0, 40);
   const upd = { captures };
   if (conditions && entry.collection === "Incidents") upd.learned = learnFromConditions(conditions, st.learned || {});
   await chrome.storage.local.set(upd);
+}
+
+// Touch manda spesso più ListData nello stesso istante (griglia + contatori o altre griglie): le
+// letture/scritture di captures e learned vanno in coda, una alla volta, altrimenti due salvataggi
+// leggerebbero lo stesso stato e l'ultimo cancellerebbe la cattura e i filtri appresi dell'altro.
+let rememberChain = Promise.resolve();
+function remember(entry, conditions) {
+  rememberChain = rememberChain.then(() => saveCapture(entry, conditions)).catch(() => {});
+  return rememberChain;
 }
 
 const TOUCH_ORIGIN = "https://zucchetti.support";
@@ -606,23 +615,22 @@ async function applyRemoteUpdate({ reopenApp = true, checkResult = null } = {}) 
     }
 
     let resp;
-    try {
+    if (helper.hasGit) {
+      // Cartella clone Git: mai lo ZIP, che sovrascriverebbe le modifiche locali e cancellerebbe i file
+      // non tracciati. git pull --ff-only invece si ferma (con errore) piuttosto che perdere lavoro.
+      resp = await sendNative({ action: "gitPull" });
+    } else {
       const { zipBase64 } = await downloadRemoteZipBase64({ token: cfg.githubToken });
       resp = await sendNative({
         action: "applyZip",
         zipBase64,
         expectedVersion: (remote && remote.remoteVersion) || "",
       });
-    } catch (dlErr) {
-      if (helper.hasGit) {
-        resp = await sendNative({ action: "gitPull" });
-      } else {
-        throw dlErr;
-      }
     }
 
     if (!resp || !resp.ok) {
-      return { ok: false, error: (resp && resp.error) || "Errore durante l'applicazione dell'aggiornamento." };
+      const error = (resp && resp.error) || "Errore durante l'applicazione dell'aggiornamento.";
+      return { ok: false, error: helper.hasGit ? `${error} (cartella clone Git: si aggiorna solo con git pull, ad es. aggiorna.bat)` : error };
     }
 
     const appliedVersion = resp.version || (remote && remote.remoteVersion) || manifest.version;

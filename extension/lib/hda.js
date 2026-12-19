@@ -144,8 +144,8 @@ export function makeHda(transport, opts = {}) {
     },
 
     /** Da verificare: lettura completa di un oggetto (quella che usa il dettaglio di Touch) */
-    async wscGet(entity, id) {
-      const data = await post(`/WSC/Get/${encodeURIComponent(entity)}/${encodeURIComponent(id)}?_pl=${pl}`, {});
+    async wscGet(entity, id, signal) {
+      const data = await post(`/WSC/Get/${encodeURIComponent(entity)}/${encodeURIComponent(id)}?_pl=${pl}`, {}, "json", signal);
       const d = data && (data.data || data);
       if (!d || typeof d !== "object") throw new HdaError("Risposta vuota da WSC/Get");
       return d;
@@ -308,6 +308,44 @@ export function guessMimeFromName(name = "") {
   if (/\.avi$/.test(lower)) return "video/x-msvideo";
   if (/\.zip$/.test(lower)) return "application/zip";
   return "application/octet-stream";
+}
+
+/**
+ * Come mostrare un allegato nell'anteprima del lettore. Si guarda il tipo base, senza parametri ("; charset=…").
+ * I formati a markup (HTML, XHTML, XML, SVG) sono "attivi": il blob per "Apri in scheda" è sempre text/plain,
+ * così non diventano mai documenti vivi nell'origine dell'estensione; l'SVG si mostra solo dentro <img>
+ * (svgImageType), dove non esegue script. I documenti Office (docx, xlsx, pptx…) sono binari anche se il
+ * loro tipo contiene "xml" (openxmlformats).
+ */
+export function attachmentPreviewKind(contentType = "", fileName = "") {
+  const fname = String(fileName || "").toLowerCase().trim();
+  const baseMime = String(contentType || guessMimeFromName(fname)).split(";")[0].trim().toLowerCase();
+  const isOffice = /^application\/vnd\.(openxmlformats-|ms-word\.|ms-excel\.|ms-powerpoint\.)/.test(baseMime) || /\.(docx|docm|dotx|dotm|xlsx|xlsm|xlsb|xltx|xltm|pptx|pptm|ppsx|ppsm|potx|potm)$/.test(fname);
+  const isPdf = baseMime === "application/pdf" || fname.endsWith(".pdf");
+  const isSvg = /svg/.test(baseMime) || fname.endsWith(".svg");
+  const isImage = baseMime.startsWith("image/") || /\.(png|jpe?g|gif|webp|bmp|svg)$/.test(fname);
+  const isCsv = baseMime === "text/csv" || fname.endsWith(".csv");
+  const isHtml = baseMime === "text/html" || baseMime === "application/xhtml+xml" || /\.(html?|xht|xhtml)$/.test(fname);
+  const isXmlDoc =
+    baseMime === "text/xml" || baseMime === "application/xml" || baseMime === "text/xsl" || /\+xml$/.test(baseMime) || /\.(xml|xsl|xslt|xht|xhtml|svg)$/.test(fname);
+  const isText = !isOffice && (baseMime.startsWith("text/") || /json|xml|yaml|yml/.test(baseMime) || /\.(txt|log|xml|json|sql|ini|cfg|md|properties|inf|rpt)$/.test(fname));
+  const isVideo = ["video/mp4", "video/webm", "video/ogg"].includes(baseMime) || /\.(mp4|webm|ogg)$/.test(fname);
+  const isActive = isHtml || isSvg || isXmlDoc;
+  return {
+    baseMime,
+    isPdf,
+    isImage,
+    isSvg,
+    isCsv,
+    isHtml,
+    isText,
+    isVideo,
+    isActive,
+    // tipo del blob per "Apri in scheda" e per i visualizzatori PDF/immagine/video
+    blobType: isPdf ? "application/pdf" : isActive ? "text/plain" : String(contentType || "").trim() || "application/octet-stream",
+    // tipo del blob riservato all'<img> di un SVG (un'immagine non esegue script)
+    svgImageType: isImage && isSvg ? "image/svg+xml" : "",
+  };
 }
 
 /**

@@ -204,7 +204,8 @@ export function cleanText(s) {
 }
 
 const QUOTE_START = [
-  /^-{2,}\s*(original message|messaggio originale|forwarded message|messaggio inoltrato)?\s*-*\s*$/i,
+  /^-{2,}\s*(original message|messaggio originale|forwarded message|messaggio inoltrato)\s*-*\s*$/i,
+  /^-{2,}$/,
   /^(il giorno|in data)\b.{0,200}\bha scritto:?\s*$/i,
   /^on\b.{0,200}\bwrote:?\s*$/i,
   /^(da|from):\s.+$/i,
@@ -222,6 +223,8 @@ export function splitQuoted(text) {
     if (QUOTE_START.some((re) => re.test(l))) {
       // "Da:" conta solo se seguito a breve da "Inviato:/Sent:/Oggetto:/A:"
       if (/^(da|from):/i.test(l) && !lines.slice(i + 1, i + 5).some((x) => /^(inviato|sent|oggetto|subject|a|to|data|date):/i.test(x.trim()))) continue;
+      // una riga di soli trattini è spesso un separatore del testo: conta solo se seguita a breve da "Da:/From:/Inviato:/Data:"
+      if (/^-{2,}$/.test(l) && !lines.slice(i + 1, i + 5).some((x) => /^(da|from|inviato|sent|data|date):/i.test(x.trim()))) continue;
       const main = lines.slice(0, i).join("\n").trim();
       if (main.length < 3) continue;
       return { main, quoted: lines.slice(i).join("\n").trim() };
@@ -261,7 +264,9 @@ export function linkifyParts(s) {
 
 const ALLOWED = new Set(["p", "br", "b", "strong", "i", "em", "u", "s", "ul", "ol", "li", "table", "thead", "tbody", "tfoot", "tr", "td", "th", "blockquote", "pre", "code", "h1", "h2", "h3", "h4", "h5", "h6", "hr", "sub", "sup", "div", "span", "a", "font", "center", "small", "big"]);
 const BLOCKISH = new Set(["div", "center"]);
-const DROP = new Set(["script", "style", "head", "title", "meta", "link", "iframe", "object", "embed", "form", "input", "button", "select", "textarea", "svg", "math", "noscript"]);
+// form, button, select e textarea non sono qui: come gli altri tag non ammessi si tolgono tenendo il testo
+// (le pagine ASP.NET hanno tutto il contenuto dentro <form>)
+const DROP = new Set(["script", "style", "head", "title", "meta", "link", "iframe", "object", "embed", "input", "svg", "math", "noscript"]);
 
 /**
  * HTML del portale → DocumentFragment pulito.

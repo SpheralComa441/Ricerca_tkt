@@ -132,7 +132,11 @@ function updatesSection(ctx) {
       type: "button",
       class: "btn btn-small btn-primary",
       disabled: busy || !helper.available ? true : null,
-      title: helper.available ? "Scarica e applica subito l'ultima versione, poi riavvia l'estensione" : "Attiva prima l'helper locale (una sola volta)",
+      title: !helper.available
+        ? "Attiva prima l'helper locale (una sola volta)"
+        : helper.hasGit
+          ? "Aggiorna la cartella clone Git con git pull --ff-only (le modifiche locali non vengono sovrascritte), poi riavvia l'estensione"
+          : "Scarica e applica subito l'ultima versione, poi riavvia l'estensione",
       onclick: async () => {
         busy = true;
         applyBtn.disabled = true;
@@ -198,7 +202,8 @@ function updatesSection(ctx) {
             h("li", null, "Torna qui e clicca ", h("button", { type: "button", class: "linkbtn", onclick: async () => render(await ctx.getUpdateStatus(true)) }, "Verifica helper"), ". Da quel momento gli aggiornamenti sono automatici!"))),
       );
     } else if (helper.installDir) {
-      box.appendChild(h("div", { class: "hint", style: { marginTop: "0" } }, `Cartella aggiornata automaticamente: ${helper.installDir}`));
+      box.appendChild(h("div", { class: "hint", style: { marginTop: "0" } }, `Cartella aggiornata automaticamente: ${helper.installDir}` +
+        (helper.hasGit ? " (clone Git: si aggiorna con git pull --ff-only; se ci sono modifiche locali in conflitto l'aggiornamento si ferma e va fatto a mano con aggiorna.bat)" : "")));
     }
   }
 

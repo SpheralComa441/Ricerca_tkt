@@ -1,6 +1,8 @@
 # Native Messaging Host per l'aggiornamento automatico di Ricerca TKT (Windows PowerShell 5.1+ / 7+).
 # Riceve messaggi JSON incorniciati da 4 byte little-endian su stdin e risponde su stdout.
 # Sicurezza: scrive ESCLUSIVAMENTE nella cartella padre di questo script (mai percorsi arbitrari).
+# Il file deve restare solo ASCII: Windows PowerShell 5.1 legge gli script UTF-8 senza BOM con la
+# codifica ANSI del sistema. Le lettere accentate dei messaggi si scrivono con [char] (es. $eGrave).
 
 $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"
@@ -8,6 +10,7 @@ $WarningPreference = "SilentlyContinue"
 $InformationPreference = "SilentlyContinue"
 
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+$eGrave = [string][char]0x00E8
 $stdin = [Console]::OpenStandardInput()
 $stdout = [Console]::OpenStandardOutput()
 
@@ -76,7 +79,7 @@ function Copy-TreeClean([string]$srcDir, [string]$dstDir, [string[]]$preserveNam
     }
   }
 
-  # Rimuove file obsoleti non più presenti nella nuova versione (preservando i file protetti)
+  # Rimuove file obsoleti non piu' presenti nella nuova versione (preservando i file protetti)
   $preserveSet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
   foreach ($p in $preserveNames) { $null = $preserveSet.Add($p) }
 
@@ -87,6 +90,22 @@ function Copy-TreeClean([string]$srcDir, [string]$dstDir, [string[]]$preserveNam
     }
   }
   return $copied
+}
+
+# Rimette nella cartella di installazione la copia di sicurezza fatta da Apply-ZipBase64
+function Restore-InstallBackup([string]$bkDir, [string]$installDir) {
+  $bkExtDir = Join-Path $bkDir "extension"
+  $bkUpdaterDir = Join-Path $bkDir "updater"
+  $bkBat = Join-Path $bkDir "aggiorna.bat"
+  if (Test-Path -LiteralPath $bkExtDir) {
+    $null = Copy-TreeClean -srcDir $bkExtDir -dstDir (Join-Path $installDir "extension")
+  }
+  if (Test-Path -LiteralPath $bkUpdaterDir) {
+    $null = Copy-TreeClean -srcDir $bkUpdaterDir -dstDir (Join-Path $installDir "updater") -preserveNames @("it.ricercatkt.updater.json")
+  }
+  if (Test-Path -LiteralPath $bkBat) {
+    Copy-Item -LiteralPath $bkBat -Destination (Join-Path $installDir "aggiorna.bat") -Force
+  }
 }
 
 function Apply-ZipBase64([string]$zipBase64, [string]$installDir) {
@@ -102,13 +121,15 @@ function Apply-ZipBase64([string]$zipBase64, [string]$installDir) {
   $zipPath = Join-Path $tmpRoot "update.zip"
   $extractDir = Join-Path $tmpRoot "extract"
   $null = New-Item -ItemType Directory -Path $extractDir -Force
+  $keepTmp = $false
 
   try {
     [System.IO.File]::WriteAllBytes($zipPath, $zipBytes)
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $archive = [System.IO.Compression.ZipFile]::OpenRead($zipPath)
     try {
-      $extractFull = (Resolve-Path -LiteralPath $extractDir).Path.TrimEnd('\') + '\'
+      # Stessa normalizzazione (GetFullPath) usata qui sotto per ogni voce dell'archivio
+      $extractFull = [System.IO.Path]::GetFullPath($extractDir).TrimEnd('\') + '\'
       foreach ($entry in $archive.Entries) {
         $destPath = [System.IO.Path]::GetFullPath((Join-Path $extractDir $entry.FullName))
         if (-not $destPath.StartsWith($extractFull, [System.StringComparison]::OrdinalIgnoreCase)) {
@@ -144,17 +165,54 @@ function Apply-ZipBase64([string]$zipBase64, [string]$installDir) {
     $srcExtDir = Split-Path -Path $manifestHit.FullName -Parent
     $srcRepoRoot = Split-Path -Path $srcExtDir -Parent
     $dstExtDir = Join-Path $installDir "extension"
-    $count = Copy-TreeClean -srcDir $srcExtDir -dstDir $dstExtDir
-
     $srcUpdaterDir = Join-Path $srcRepoRoot "updater"
     $dstUpdaterDir = Join-Path $installDir "updater"
-    if (Test-Path -LiteralPath $srcUpdaterDir) {
-      $count += Copy-TreeClean -srcDir $srcUpdaterDir -dstDir $dstUpdaterDir -preserveNames @("it.ricercatkt.updater.json")
+    $srcBat = Join-Path $srcRepoRoot "aggiorna.bat"
+    $dstBat = Join-Path $installDir "aggiorna.bat"
+
+    # Copia di sicurezza della versione installata: se la copia si interrompe a meta' (file bloccato
+    # dall'antivirus, disco pieno, percorso troppo lungo) si rimette la versione precedente, invece di
+    # lasciare una cartella mista vecchio/nuovo che il browser non riesce piu' a caricare.
+    $bkDir = Join-Path $tmpRoot "backup"
+    $null = New-Item -ItemType Directory -Path $bkDir -Force
+    if (Test-Path -LiteralPath $dstExtDir) {
+      $null = Copy-TreeClean -srcDir $dstExtDir -dstDir (Join-Path $bkDir "extension")
+    }
+    if (Test-Path -LiteralPath $dstUpdaterDir) {
+      $null = Copy-TreeClean -srcDir $dstUpdaterDir -dstDir (Join-Path $bkDir "updater")
+    }
+    if (Test-Path -LiteralPath $dstBat) {
+      Copy-Item -LiteralPath $dstBat -Destination (Join-Path $bkDir "aggiorna.bat") -Force
     }
 
-    $srcBat = Join-Path $srcRepoRoot "aggiorna.bat"
-    if (Test-Path -LiteralPath $srcBat) {
-      Copy-Item -LiteralPath $srcBat -Destination (Join-Path $installDir "aggiorna.bat") -Force
+    try {
+      $count = Copy-TreeClean -srcDir $srcExtDir -dstDir $dstExtDir
+      if (Test-Path -LiteralPath $srcUpdaterDir) {
+        $count += Copy-TreeClean -srcDir $srcUpdaterDir -dstDir $dstUpdaterDir -preserveNames @("it.ricercatkt.updater.json")
+      }
+      if (Test-Path -LiteralPath $srcBat) {
+        Copy-Item -LiteralPath $srcBat -Destination $dstBat -Force
+      }
+    } catch {
+      $copyMsg = $_.Exception.Message
+      # Un blocco breve (antivirus, indicizzazione) di solito passa: si riprova una volta dopo una pausa
+      $restoreMsg = ""
+      foreach ($attempt in 1..2) {
+        try {
+          Restore-InstallBackup -bkDir $bkDir -installDir $installDir
+          $restoreMsg = ""
+          break
+        } catch {
+          $restoreMsg = $_.Exception.Message
+          if ($attempt -lt 2) { Start-Sleep -Seconds 2 }
+        }
+      }
+      if ($restoreMsg) {
+        # Ripristino non riuscito: la copia di sicurezza resta nella cartella temporanea per il recupero a mano
+        $keepTmp = $true
+        throw "Aggiornamento interrotto ($copyMsg) e ripristino non riuscito ($restoreMsg). La versione precedente $eGrave in: $bkDir"
+      }
+      throw "Aggiornamento non applicato, ripristinata la versione precedente: $copyMsg"
     }
 
     return @{
@@ -163,7 +221,9 @@ function Apply-ZipBase64([string]$zipBase64, [string]$installDir) {
       filesUpdated = $count
     }
   } finally {
-    Remove-Item -LiteralPath $tmpRoot -Recurse -Force -ErrorAction SilentlyContinue
+    if (-not $keepTmp) {
+      Remove-Item -LiteralPath $tmpRoot -Recurse -Force -ErrorAction SilentlyContinue
+    }
   }
 }
 
@@ -180,21 +240,40 @@ try {
     "ping" {
       Write-NativeMessage @{
         ok = $true
-        helperVersion = "1.0"
+        helperVersion = "1.1"
         installDir = $installDir
         hasGit = $hasGit
       }
     }
     "applyZip" {
-      $zipB64 = if ($msg -is [System.Collections.IDictionary]) { [string]$msg["zipBase64"] } else { [string]$msg.zipBase64 }
-      $res = Apply-ZipBase64 -zipBase64 $zipB64 -installDir $installDir
-      Write-NativeMessage $res
+      if ($hasGit) {
+        # In un clone Git lo ZIP sovrascriverebbe le modifiche locali e cancellerebbe i file non tracciati
+        Write-NativeMessage @{ ok = $false; error = "La cartella $eGrave un clone Git: aggiornamento ZIP non applicato (usa aggiorna.bat / git pull)." }
+      } else {
+        $zipB64 = if ($msg -is [System.Collections.IDictionary]) { [string]$msg["zipBase64"] } else { [string]$msg.zipBase64 }
+        $res = Apply-ZipBase64 -zipBase64 $zipB64 -installDir $installDir
+        Write-NativeMessage $res
+      }
     }
     "gitPull" {
       if (-not $hasGit) {
-        Write-NativeMessage @{ ok = $false; error = "La cartella non è un repository Git." }
+        Write-NativeMessage @{ ok = $false; error = "La cartella non $eGrave un repository Git." }
+      } elseif (-not (Get-Command git -CommandType Application -ErrorAction SilentlyContinue)) {
+        Write-NativeMessage @{ ok = $false; error = "Git non trovato: installa Git (nel PATH) oppure aggiorna la cartella con il tuo programma Git." }
       } else {
-        $out = & git -C $installDir pull --ff-only origin main 2>&1
+        # Windows PowerShell 5.1 trasforma ogni riga stderr di un comando rediretto (2>&1) in un errore e, con
+        # "Stop", la prima riga di git ("From https://github.com/...") interromperebbe tutto anche quando il pull
+        # riesce: durante git vale "Continue" e conta solo $LASTEXITCODE. Senza console git non deve mai restare
+        # in attesa di credenziali: GIT_TERMINAL_PROMPT=0 e GCM_INTERACTIVE=never lo fanno fallire subito.
+        $env:GIT_TERMINAL_PROMPT = "0"
+        $env:GCM_INTERACTIVE = "never"
+        $prevEap = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
+        try {
+          $out = @(& git -C $installDir pull --ff-only origin main 2>&1 | ForEach-Object { "$_" })
+        } finally {
+          $ErrorActionPreference = $prevEap
+        }
         if ($LASTEXITCODE -ne 0) {
           Write-NativeMessage @{ ok = $false; error = "git pull fallito: $($out -join ' ')" }
         } else {

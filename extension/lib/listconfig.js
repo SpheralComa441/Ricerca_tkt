@@ -98,7 +98,8 @@ export function parseFilters(src) {
     while (start >= 0 && idx - start < 40000) {
       const b = findBalanced(src, start);
       if (b > idx || b < 0) break;
-      start = src.lastIndexOf("{id:", start - 1);
+      // lastIndexOf con posizione -1 riparte da 0: senza il controllo un testo che inizia con "{id:" non finirebbe mai
+      start = start > 0 ? src.lastIndexOf("{id:", start - 1) : -1;
     }
     if (start < 0 || idx - start > 40000) continue;
     const bal = findBalanced(src, start);

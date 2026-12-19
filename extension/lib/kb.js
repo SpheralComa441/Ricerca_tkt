@@ -455,11 +455,13 @@ export function makeKb({ hda, log = () => {} } = {}) {
    * Ricerca KB su HDA Touch.
    * Con parole: cerca in parallelo su FullText (testo completo, con asterisco automatico se attivo)
    * e su Title (sottostringa), poi unisce senza doppioni così non si perde nessun articolo.
+   * → { rows, total, partial }: `partial` è "fulltext" (o "title") se quella delle due richieste non ha risposto
+   * e l'elenco viene solo dall'altra; null altrimenti. Se non rispondono entrambe, lancia l'errore di FullText.
    */
   async function search({ text = "", filters = null, autoWildcard = true, browseAll = false, page = 1, limit = 100, sort = null, signal } = {}, info = {}) {
     const rawText = String(text || "").trim();
     const ref = kbCodeFrom(rawText);
-    if (!rawText && !hasKbFilter(filters) && !browseAll) return { rows: [], total: 0 };
+    if (!rawText && !hasKbFilter(filters) && !browseAll) return { rows: [], total: 0, partial: null };
 
     const sSpec = sortSpec(sort);
     const start = (page - 1) * limit;
@@ -480,35 +482,43 @@ export function makeKb({ hda, log = () => {} } = {}) {
           signal,
         });
         rows = readRows(ft.rows);
-        return { rows, total: Math.max(ft.total || 0, rows.length) };
+        return { rows, total: Math.max(ft.total || 0, rows.length), partial: null };
       }
-      return { rows, total: Math.max(res.total || 0, rows.length) };
+      return { rows, total: Math.max(res.total || 0, rows.length), partial: null };
     }
 
     if (rawText && page === 1) {
       const ftConds = buildKbConditions({ text: rawText, filters, autoWildcard, textMode: "fulltext" });
       const titleConds = buildKbConditions({ text: rawText, filters, autoWildcard: false, textMode: "title" });
       info.conditions = ftConds;
-      const [ftRes, titleRes] = await Promise.all([
-        hda.listData("KBArticles", { conditions: ftConds, page: 1, start: 0, limit, sort: sSpec, signal }).catch((e) => {
-          if (e && (e.name === "AuthError" || e.name === "AbortError")) throw e;
-          log(`KB FullText: ${e.message}`);
-          return { rows: [], total: 0 };
-        }),
-        hda.listData("KBArticles", { conditions: titleConds, page: 1, start: 0, limit, sort: sSpec, signal }).catch((e) => {
-          if (e && (e.name === "AuthError" || e.name === "AbortError")) throw e;
-          log(`KB Title: ${e.message}`);
-          return { rows: [], total: 0 };
-        }),
+      // Accesso scaduto o richiesta annullata fermano subito la ricerca; gli altri errori di una delle due
+      // richieste si annotano e si prosegue con l'altra (risultato parziale, segnalato con `partial`)
+      const settle = (p, what) =>
+        p.then(
+          (value) => ({ value, error: null }),
+          (e) => {
+            if (e && (e.name === "AuthError" || e.name === "AbortError")) throw e;
+            log(`KB ${what}: ${e && e.message}`);
+            return { value: null, error: e || new Error(`KB ${what}: errore sconosciuto`) };
+          },
+        );
+      const [ft, ti] = await Promise.all([
+        settle(hda.listData("KBArticles", { conditions: ftConds, page: 1, start: 0, limit, sort: sSpec, signal }), "FullText"),
+        settle(hda.listData("KBArticles", { conditions: titleConds, page: 1, start: 0, limit, sort: sSpec, signal }), "Title"),
       ]);
+      // Nessuna delle due ha risposto: è un errore del portale, non "nessun articolo" (così non finisce in cache)
+      if (ft.error && ti.error) throw ft.error;
+      const partial = ft.error ? "fulltext" : ti.error ? "title" : null;
+      const ftRes = ft.value || { rows: [], total: 0 };
+      const titleRes = ti.value || { rows: [], total: 0 };
       const byId = new Map();
       for (const r of [...readRows(ftRes.rows), ...readRows(titleRes.rows)]) {
         if (!byId.has(r.id)) byId.set(r.id, r);
       }
       const rows = [...byId.values()];
       const total = Math.max(ftRes.total || 0, titleRes.total || 0, rows.length);
-      log(`KB Touch: ${rows.length} articoli (totale ${total})`);
-      return { rows, total };
+      log(`KB Touch: ${rows.length} articoli (totale ${total})${partial ? ` — solo ${partial === "fulltext" ? "Title" : "FullText"}` : ""}`);
+      return { rows, total, partial };
     }
 
     const conds = buildKbConditions({ text: rawText, filters, autoWildcard, textMode: rawText ? "fulltext" : "none" });
@@ -516,7 +526,7 @@ export function makeKb({ hda, log = () => {} } = {}) {
     const res = await hda.listData("KBArticles", { conditions: conds, page, start, limit, sort: sSpec, signal });
     const rows = readRows(res.rows);
     log(`KB Touch: ${rows.length} di ${res.total} articoli`);
-    return { rows, total: Math.max(res.total || 0, rows.length) };
+    return { rows, total: Math.max(res.total || 0, rows.length), partial: null };
   }
 
   /** Carica l'articolo completo (HTMLPreview + allegati) in sola lettura. */
