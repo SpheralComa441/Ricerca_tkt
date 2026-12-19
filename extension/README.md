@@ -20,7 +20,7 @@ Per motivi di sicurezza Chrome ed Edge non permettono a un'estensione caricata d
 2. Lo script rileva automaticamente l'ID dell'estensione su Edge e Chrome e registra l'helper `it.ricercatkt.updater` solo nel registro utente (`HKCU`).
 3. Da quel momento Ricerca TKT controlla da sola eventuali nuove versioni ogni 4 ore, le scarica, aggiorna i file e ricarica l'estensione automaticamente (oppure con un clic su **Aggiorna ora**), su qualsiasi PC senza bisogno di account o configurazioni extra.
 
-Se la cartella è un **clone Git**, l'helper non applica mai l'archivio ZIP: aggiorna solo con `git pull --ff-only origin main` (Git deve essere nel `PATH`), che non sovrascrive le modifiche locali. Se il pull non riesce (modifiche locali in conflitto, credenziali), l'aggiornamento si ferma con l'errore e va fatto a mano, ad es. con `aggiorna.bat`.
+Se la cartella è un **clone Git**, l'helper prova prima `git pull --ff-only origin main` (Git deve essere nel `PATH`), che aggiorna senza toccare le modifiche locali. Se il pull non riesce (per esempio in un clone aggiornato in passato con lo ZIP, Git assente o credenziali richieste) applica l'archivio ZIP come le versioni precedenti: in quel caso le modifiche locali ai file dell'estensione vengono sovrascritte. Chi modifica i file a mano nel clone è meglio che non attivi l'helper e aggiorni con `aggiorna.bat`.
 
 Per disattivare l'helper locale in qualsiasi momento esegui `updater\disattiva_autoaggiornamento.bat`.
 

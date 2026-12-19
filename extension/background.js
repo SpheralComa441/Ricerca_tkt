@@ -615,22 +615,32 @@ async function applyRemoteUpdate({ reopenApp = true, checkResult = null } = {}) 
     }
 
     let resp;
+    let gitError = "";
     if (helper.hasGit) {
-      // Cartella clone Git: mai lo ZIP, che sovrascriverebbe le modifiche locali e cancellerebbe i file
-      // non tracciati. git pull --ff-only invece si ferma (con errore) piuttosto che perdere lavoro.
-      resp = await sendNative({ action: "gitPull" });
-    } else {
-      const { zipBase64 } = await downloadRemoteZipBase64({ token: cfg.githubToken });
-      resp = await sendNative({
-        action: "applyZip",
-        zipBase64,
-        expectedVersion: (remote && remote.remoteVersion) || "",
-      });
+      // Cartella clone Git: prima git pull --ff-only, che aggiorna senza toccare le modifiche locali. Se non
+      // riesce si applica lo ZIP come nelle versioni precedenti, così l'aggiornamento non si ferma: succede per
+      // esempio in un clone aggiornato in passato con lo ZIP (i file risultano «modificati» e Git si rifiuta di
+      // proseguire), senza Git nel PATH o con credenziali richieste.
+      resp = await sendNative({ action: "gitPull" }).catch((e) => ({ ok: false, error: (e && e.message) || String(e) }));
+      if (!resp || !resp.ok) gitError = (resp && resp.error) || "git pull non riuscito";
+    }
+    if (!helper.hasGit || gitError) {
+      try {
+        const { zipBase64 } = await downloadRemoteZipBase64({ token: cfg.githubToken });
+        resp = await sendNative({
+          action: "applyZip",
+          zipBase64,
+          expectedVersion: (remote && remote.remoteVersion) || "",
+        });
+      } catch (zipErr) {
+        if (!gitError) throw zipErr;
+        return { ok: false, error: `${gitError} — anche l'archivio ZIP non è stato applicato: ${(zipErr && zipErr.message) || zipErr}` };
+      }
     }
 
     if (!resp || !resp.ok) {
       const error = (resp && resp.error) || "Errore durante l'applicazione dell'aggiornamento.";
-      return { ok: false, error: helper.hasGit ? `${error} (cartella clone Git: si aggiorna solo con git pull, ad es. aggiorna.bat)` : error };
+      return { ok: false, error: gitError ? `${gitError} — anche l'archivio ZIP non è stato applicato: ${error}` : error };
     }
 
     const appliedVersion = resp.version || (remote && remote.remoteVersion) || manifest.version;

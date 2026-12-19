@@ -135,7 +135,7 @@ function updatesSection(ctx) {
       title: !helper.available
         ? "Attiva prima l'helper locale (una sola volta)"
         : helper.hasGit
-          ? "Aggiorna la cartella clone Git con git pull --ff-only (le modifiche locali non vengono sovrascritte), poi riavvia l'estensione"
+          ? "Aggiorna la cartella clone Git con git pull --ff-only (se non riesce applica l'archivio ZIP come prima), poi riavvia l'estensione"
           : "Scarica e applica subito l'ultima versione, poi riavvia l'estensione",
       onclick: async () => {
         busy = true;
@@ -203,7 +203,7 @@ function updatesSection(ctx) {
       );
     } else if (helper.installDir) {
       box.appendChild(h("div", { class: "hint", style: { marginTop: "0" } }, `Cartella aggiornata automaticamente: ${helper.installDir}` +
-        (helper.hasGit ? " (clone Git: si aggiorna con git pull --ff-only; se ci sono modifiche locali in conflitto l'aggiornamento si ferma e va fatto a mano con aggiorna.bat)" : "")));
+        (helper.hasGit ? " (clone Git: si aggiorna con git pull --ff-only; se il pull non riesce si applica l'archivio ZIP, che sovrascrive le modifiche locali ai file dell'estensione)" : "")));
     }
   }
 

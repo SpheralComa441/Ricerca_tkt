@@ -246,14 +246,10 @@ try {
       }
     }
     "applyZip" {
-      if ($hasGit) {
-        # In un clone Git lo ZIP sovrascriverebbe le modifiche locali e cancellerebbe i file non tracciati
-        Write-NativeMessage @{ ok = $false; error = "La cartella $eGrave un clone Git: aggiornamento ZIP non applicato (usa aggiorna.bat / git pull)." }
-      } else {
-        $zipB64 = if ($msg -is [System.Collections.IDictionary]) { [string]$msg["zipBase64"] } else { [string]$msg.zipBase64 }
-        $res = Apply-ZipBase64 -zipBase64 $zipB64 -installDir $installDir
-        Write-NativeMessage $res
-      }
+      # Su un clone Git l'estensione prova prima gitPull e manda lo ZIP solo se il pull non riesce
+      $zipB64 = if ($msg -is [System.Collections.IDictionary]) { [string]$msg["zipBase64"] } else { [string]$msg.zipBase64 }
+      $res = Apply-ZipBase64 -zipBase64 $zipB64 -installDir $installDir
+      Write-NativeMessage $res
     }
     "gitPull" {
       if (-not $hasGit) {

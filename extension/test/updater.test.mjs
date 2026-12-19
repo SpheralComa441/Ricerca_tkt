@@ -228,7 +228,7 @@ test("background: due ListData di Touch nello stesso istante non si cancellano c
   assert.match(learnedText, /StatusFilter/);
 });
 
-test("background: con la cartella clone Git l'aggiornamento usa solo git pull, mai lo ZIP", async () => {
+test("background: con la cartella clone Git si prova prima git pull e, se riesce, niente ZIP", async () => {
   await loadBackground();
   bgNative.log.length = 0;
   bgFetchLog.length = 0;
@@ -244,21 +244,54 @@ test("background: con la cartella clone Git l'aggiornamento usa solo git pull, m
   assert.equal(bgFetchLog.filter((u) => /\/archive\/|\/zipball\//.test(u)).length, 0, "nessun download dello ZIP");
 });
 
-test("background: se git pull non riesce non si ripiega sullo ZIP e l'errore lo spiega", async () => {
+test("background: clone Git già aggiornato con lo ZIP (git pull rifiutato) → si applica lo ZIP come prima", async () => {
+  // Le versioni fino alla 5.5.5 applicavano lo ZIP anche sui cloni: i file risultano «modificati» e git pull si
+  // rifiuta di proseguire. Senza il ripiego l'aggiornamento automatico si fermerebbe per sempre.
   await loadBackground();
   bgNative.log.length = 0;
   bgFetchLog.length = 0;
   bgNative.handler = async (p) => {
     if (p.action === "ping") return { ok: true, helperVersion: "1.1", installDir: "C:\\RicercaTKT", hasGit: true };
     if (p.action === "gitPull") return { ok: false, error: "git pull fallito: error: Your local changes would be overwritten" };
-    return { ok: true, version: "5.6.0", filesUpdated: 12 };
+    if (p.action === "applyZip") return { ok: true, version: "5.6.0", filesUpdated: 12 };
+    return { ok: false, error: "non previsto" };
+  };
+  const r = await bgSend({ type: "updater:apply", reopenApp: false });
+  assert.equal(r.ok, true);
+  assert.equal(r.version, "5.6.0");
+  assert.equal(r.filesUpdated, 12);
+  assert.deepEqual(bgNative.log, ["ping", "gitPull", "applyZip"]);
+});
+
+test("background: clone Git, git pull e ZIP non riescono → l'errore riporta entrambi", async () => {
+  await loadBackground();
+  bgNative.log.length = 0;
+  bgFetchLog.length = 0;
+  bgNative.handler = async (p) => {
+    if (p.action === "ping") return { ok: true, helperVersion: "1.1", installDir: "C:\\RicercaTKT", hasGit: true };
+    if (p.action === "gitPull") return { ok: false, error: "git pull fallito: fatal: could not read Username" };
+    if (p.action === "applyZip") return { ok: false, error: "Aggiornamento non applicato, ripristinata la versione precedente: file bloccato" };
+    return { ok: false, error: "non previsto" };
   };
   const r = await bgSend({ type: "updater:apply", reopenApp: false });
   assert.equal(r.ok, false);
   assert.match(r.error, /git pull fallito/);
-  assert.match(r.error, /clone Git/);
-  assert.deepEqual(bgNative.log, ["ping", "gitPull"]);
-  assert.equal(bgFetchLog.filter((u) => /\/archive\/|\/zipball\//.test(u)).length, 0);
+  assert.match(r.error, /ripristinata la versione precedente/);
+  assert.deepEqual(bgNative.log, ["ping", "gitPull", "applyZip"]);
+});
+
+test("background: clone Git, l'helper non risponde a gitPull → si applica lo ZIP", async () => {
+  await loadBackground();
+  bgNative.log.length = 0;
+  bgNative.handler = async (p) => {
+    if (p.action === "ping") return { ok: true, helperVersion: "1.1", installDir: "C:\\RicercaTKT", hasGit: true };
+    if (p.action === "gitPull") return undefined; // nessuna risposta: sendNative rifiuta
+    if (p.action === "applyZip") return { ok: true, version: "5.6.0", filesUpdated: 3 };
+    return { ok: false, error: "non previsto" };
+  };
+  const r = await bgSend({ type: "updater:apply", reopenApp: false });
+  assert.equal(r.ok, true);
+  assert.deepEqual(bgNative.log, ["ping", "gitPull", "applyZip"]);
 });
 
 test("background: senza Git l'aggiornamento scarica lo ZIP e lo passa all'helper", async () => {
@@ -292,12 +325,13 @@ test("updater: gli script PowerShell restano solo ASCII (Windows PowerShell 5.1 
   }
 });
 
-test("updater: host.ps1 non applica lo ZIP su un clone Git e protegge git pull dall'errore su stderr", async () => {
+test("updater: host.ps1 applica lo ZIP anche su un clone Git (ripiego) e protegge git pull dall'errore su stderr", async () => {
   const { readFileSync } = await import("node:fs");
   const src = readFileSync(new URL("../../updater/host.ps1", import.meta.url), "utf8");
   const zipBranch = src.slice(src.indexOf('"applyZip" {'), src.indexOf('"gitPull" {'));
-  assert.match(zipBranch, /if \(\$hasGit\)/);
-  assert.ok(zipBranch.indexOf("$hasGit") < zipBranch.indexOf("Apply-ZipBase64"), "il controllo Git viene prima dello ZIP");
+  // nessun rifiuto sui cloni: l'estensione manda lo ZIP solo dopo un git pull non riuscito
+  assert.ok(!zipBranch.includes("$hasGit"), "applyZip non rifiuta i cloni Git");
+  assert.match(zipBranch, /Apply-ZipBase64 -zipBase64 \$zipB64 -installDir \$installDir/);
   const gitBranch = src.slice(src.indexOf('"gitPull" {'), src.indexOf("default {"));
   assert.match(gitBranch, /\$ErrorActionPreference = "Continue"/);
   assert.match(gitBranch, /GIT_TERMINAL_PROMPT = "0"/);
